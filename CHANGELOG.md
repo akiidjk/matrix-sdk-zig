@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Add experimental Matrix v1.19 homeserver discovery (`/.well-known/matrix/client` and `/_matrix/client/versions`) and explicit homeserver validation with opt-in loopback HTTP.
 - Add an experimental HTTP GET client with connection pooling, response limits, deadlines and opt-in redirects.
 
 - Parse borrowed Matrix identifiers and serialize them as JSON strings.

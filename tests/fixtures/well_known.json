@@ -1,0 +1,12 @@
+{
+  "m.homeserver": {
+    "base_url": "HTTPS://Matrix.Example.Org:8448/Synapse/Main/",
+    "org.example.homeserver_extra": "ignored"
+  },
+  "m.identity_server": {
+    "base_url": "https://identity.example.org"
+  },
+  "org.example.client_extension": {
+    "enabled": true
+  }
+}

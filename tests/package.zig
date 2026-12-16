@@ -132,4 +132,5 @@ test "identifiers serialize as Matrix strings" {
 
 test {
     _ = @import("http.zig");
+    _ = @import("discovery.zig");
 }
