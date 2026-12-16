@@ -655,3 +655,59 @@ test "typed discovery rejects ambiguous extension keys and non-string JSON" {
         ,
     }) |body| try std.testing.expectError(error.InvalidVersions, discovery.parseVersions(std.testing.allocator, body, body.len));
 }
+
+test "validateHomeserver forwards opt-in retry policy and keeps single attempt by default" {
+    const io = std.testing.io;
+    const allocator = std.testing.allocator;
+    const versions_fixture = @embedFile("fixtures/versions.json");
+
+    const handler = struct {
+        fn handle(_: std.Io, target: []const u8, w: *std.Io.Writer, state: *TestServer) !bool {
+            if (!std.mem.eql(u8, target, "/_matrix/client/versions")) return error.UnexpectedTarget;
+            const hit = state.target_hits.fetchAdd(1, .acq_rel) + 1;
+            if (hit == 1) {
+                try w.writeAll("HTTP/1.1 503 Service Unavailable\r\nContent-Length: 4\r\n\r\nbusy");
+                return true;
+            }
+            try w.print(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {d}\r\n\r\n{s}",
+                .{ versions_fixture.len, versions_fixture },
+            );
+            return true;
+        }
+    }.handle;
+
+    var server: TestServer = undefined;
+    try server.start(io, handler);
+    defer server.deinit();
+
+    var client = matrix.HttpClient.init(allocator, io);
+    defer client.deinit();
+
+    var url_buf: [128]u8 = undefined;
+    const url = try server.url(&url_buf, "");
+
+    // Default retry policy (.none) fails on first 503 with 1 request.
+    server.target_hits.store(0, .release);
+    {
+        var outcome = try discovery.validateHomeserver(&client, allocator, url, .{
+            .scheme_policy = .allow_loopback_http,
+        });
+        defer outcome.deinit(allocator);
+        try std.testing.expectEqual(discovery.ValidationOutcome{ .failed = .{ .http_status = 503 } }, outcome);
+        try std.testing.expectEqual(@as(usize, 1), server.target_hits.load(.acquire));
+    }
+
+    // Opt-in retry recovers from transient 503 on second attempt.
+    server.target_hits.store(0, .release);
+    {
+        var outcome = try discovery.validateHomeserver(&client, allocator, url, .{
+            .scheme_policy = .allow_loopback_http,
+            .retry = .{ .max_retries = 2, .initial_delay_ms = 0, .max_delay_ms = 0 },
+        });
+        defer outcome.deinit(allocator);
+        try std.testing.expect(outcome == .valid);
+        try std.testing.expect(outcome.valid.versions.supportsVersion("v1.19"));
+        try std.testing.expectEqual(@as(usize, 2), server.target_hits.load(.acquire));
+    }
+}

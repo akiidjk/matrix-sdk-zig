@@ -2,7 +2,7 @@
 
 A general-purpose Zig SDK for the [Matrix Client-Server API](https://spec.matrix.org/latest/client-server-api/). Apache-2.0.
 
-**M2 · Transport in progress.** Parse identifiers, inspect events, decode Matrix errors, make bounded HTTP GET requests with `HttpClient`, and discover or validate Matrix homeservers with `discovery`. Retry policy, login, messaging and encryption are planned. [Zatrix](https://github.com/akiidjk/zatrix) will be its first desktop consumer.
+**M2 · Transport in progress.** Parse identifiers, inspect events, decode Matrix errors, make bounded HTTP GET requests with `HttpClient` and opt-in `RetryPolicy`, and discover or validate Matrix homeservers with `discovery`. Login, messaging and encryption are planned. [Zatrix](https://github.com/akiidjk/zatrix) will be its first desktop consumer.
 
 ## Build
 
@@ -21,6 +21,19 @@ The package is named `matrix_sdk`. In a consumer's build function, given a depen
 const sdk = b.dependency("matrix_sdk", .{ .target = target, .optimize = optimize });
 app.addImport("matrix", sdk.module("matrix"));
 ```
+
+## HTTP retries
+
+GET requests make one attempt unless you enable retries. Pass `.retry = matrix.RetryPolicy.default` to allow up to three additional attempts per GET, including during discovery.
+
+```zig
+var client = matrix.HttpClient.init(allocator, io);
+defer client.deinit();
+var response = try client.get(allocator, url, .{ .retry = matrix.RetryPolicy.default });
+defer response.deinit(allocator);
+```
+
+All attempts and waits share the request deadline. A server delay above the policy cap returns the original response. A wait that cannot fit within the remaining time returns `error.Timeout`.
 
 ## Protocol
 

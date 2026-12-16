@@ -1,6 +1,6 @@
 # SDK architecture
 
-M1 provides offline protocol types and M2 adds the reusable HTTP GET transport (`HttpClient`) and homeserver discovery (`discovery`). Retry policy, authentication and session management remain planned. See [principles](docs/philosophy.md) and [ADR 1](docs/adr/001-boundaries.md).
+M1 provides offline protocol types and M2 adds the reusable HTTP GET transport (`HttpClient`), opt-in bounded retry policy (`RetryPolicy`) and homeserver discovery (`discovery`). Authentication and session management remain planned. See [principles](docs/philosophy.md) and [ADR 1](docs/adr/001-boundaries.md).
 
 ## Public layers
 
