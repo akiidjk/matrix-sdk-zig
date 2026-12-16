@@ -16,17 +16,13 @@ pub const Event = @import("Event.zig");
 pub const MatrixError = @import("MatrixError.zig");
 pub const HttpClient = @import("HttpClient.zig");
 pub const discovery = @import("discovery.zig");
-pub const JsonError = std.json.ParseError(std.json.Scanner) || error{NestingTooDeep};
+const json = @import("json.zig");
+pub const JsonError = json.Error;
 
 /// Owns the decoded tree. Call deinit after releasing all views.
 /// Limit nesting to 128 containers and keep number tokens lossless.
 pub fn parseJson(allocator: std.mem.Allocator, input: []const u8) JsonError!std.json.Parsed(std.json.Value) {
-    var scanner = std.json.Scanner.initCompleteInput(allocator, input);
-    defer scanner.deinit();
-    while (try scanner.next() != .end_of_document) {
-        if (scanner.stackHeight() > 128) return error.NestingTooDeep;
-    }
-    return std.json.parseFromSlice(std.json.Value, allocator, input, .{ .allocate = .alloc_always, .parse_numbers = false });
+    return json.parse(std.json.Value, allocator, input);
 }
 
 test {

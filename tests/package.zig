@@ -134,3 +134,12 @@ test {
     _ = @import("http.zig");
     _ = @import("discovery.zig");
 }
+
+test "typed views distinguish omitted fields from null and reject byte arrays as strings" {
+    const doc = try matrix.parseJson(std.testing.allocator,
+        \\[{"type":"x","content":{},"sender":null},{"type":"x","content":{},"event_id":null},{"type":"m.room.message","content":{"body":[65],"msgtype":"m.text"}},{"errcode":"M_UNKNOWN","error":[65]},{"errcode":"M_UNKNOWN","error":"","retry_after_ms":null},{"errcode":"M_UNKNOWN","error":"","retry_after_ms":"42"}]
+    );
+    defer doc.deinit();
+    for (doc.value.array.items[0..3]) |value| try std.testing.expectError(error.InvalidEvent, matrix.Event.fromValue(value));
+    for (doc.value.array.items[3..]) |value| try std.testing.expectError(error.InvalidErrorResponse, matrix.MatrixError.fromValue(400, value));
+}

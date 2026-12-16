@@ -142,6 +142,7 @@ test "parseWellKnownResponse distinguishes IGNORE, FAIL_PROMPT, FAIL_ERROR and v
         "{\"m.homeserver\":{\"base_url\":\"https://a.example\",\"base_url\":\"https://b.example\"}}",
         "{\"m.homeserver\":{\"base_url\":\"https://a.example\"}} trailing",
         &deep,
+        "{\"m.homeserver\":{\"base_url\":\"https://example.org\"},\"extra\":" ++ deep ++ "}",
     }) |body| {
         var outcome = try discovery.parseWellKnownResponse(allocator, 200, body, discovery.default_max_well_known_bytes);
         defer outcome.deinit(allocator);
@@ -166,6 +167,7 @@ test "parseWellKnownResponse distinguishes IGNORE, FAIL_PROMPT, FAIL_ERROR and v
         "{\"m.homeserver\":{}}",
         "{\"m.homeserver\":{\"base_url\":null}}",
         "{\"m.homeserver\":{\"base_url\":123}}",
+        "{\"m.homeserver\":{\"base_url\":[104,116,116,112]}}",
         "{\"m.homeserver\":{\"base_url\":true}}",
         "{\"m.homeserver\":{\"base_url\":\"\"}}",
     }) |body| {
@@ -719,4 +721,32 @@ test "discovery cleans up after every allocation failure" {
             try std.testing.expect(outcome == .valid);
         }
     }.run, .{ &client, url });
+}
+
+test "discovery skips large unknown arrays within a small allocation budget" {
+    const extra: [8192]u8 = @bitCast(@as([4096][2]u8, @splat("0,".*)));
+    var storage: [16384]u8 = undefined;
+    var buffer = std.heap.FixedBufferAllocator.init(&storage);
+    const allocator = buffer.allocator();
+    const versions = "{\"versions\":[\"v1.19\"],\"extra\":[" ++ extra ++ "0]}";
+    var result = try discovery.parseVersions(allocator, versions, versions.len);
+    defer result.deinit(allocator);
+    try std.testing.expect(result.supportsVersion("v1.19"));
+    const well_known = "{\"m.homeserver\":{\"base_url\":\"https://example.org\"},\"extra\":[" ++ extra ++ "0]}";
+    var outcome = try discovery.parseWellKnownResponse(allocator, 200, well_known, well_known.len);
+    defer outcome.deinit(allocator);
+    try std.testing.expectEqualStrings("https://example.org", outcome.homeserver_url);
+}
+
+test "typed discovery rejects ambiguous extension keys and non-string JSON" {
+    for ([_][]const u8{
+        \\{"versions":["v1"],"extra":{"a":1,"\u0061":2}}
+        ,
+        \\{"versions":["v1"],"extra":1,"extra":2}
+        ,
+        \\{"versions":[[118,49]]}
+        ,
+        \\{"versions":["v1"],"unstable_features":{"x":false,"x":true}}
+        ,
+    }) |body| try std.testing.expectError(error.InvalidVersions, discovery.parseVersions(std.testing.allocator, body, body.len));
 }

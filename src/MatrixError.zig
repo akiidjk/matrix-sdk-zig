@@ -1,6 +1,7 @@
 const std = @import("std");
 const MatrixError = @This();
 const Value = std.json.Value;
+const json = @import("json.zig");
 
 status: u16,
 errcode: []const u8,
@@ -10,16 +11,33 @@ raw: Value,
 
 pub const ParseError = error{InvalidErrorResponse};
 
+const ErrorResponse = struct {
+    errcode: json.String,
+    @"error": json.String,
+    retry_after_ms: RetryDelay = .{},
+};
+
+const RetryDelay = struct {
+    ms: ?u64 = null,
+
+    pub fn jsonParseFromValue(_: std.mem.Allocator, value: Value, _: std.json.ParseOptions) error{UnexpectedToken}!RetryDelay {
+        return .{ .ms = switch (value) {
+            .integer => |n| std.math.cast(u64, n) orelse return error.UnexpectedToken,
+            .number_string => |text| std.fmt.parseInt(u64, text, 10) catch return error.UnexpectedToken,
+            else => return error.UnexpectedToken,
+        } };
+    }
+};
+
 /// Borrows the JSON tree. HTTP Retry-After takes precedence over retry_after_ms.
 pub fn fromValue(status: u16, value: Value) ParseError!MatrixError {
-    if (value != .object) return error.InvalidErrorResponse;
-    const code = value.object.get("errcode") orelse return error.InvalidErrorResponse;
-    const message = value.object.get("error") orelse return error.InvalidErrorResponse;
-    if (code != .string or code.string.len == 0 or message != .string) return error.InvalidErrorResponse;
-    const retry = if (value.object.get("retry_after_ms")) |ms| switch (ms) {
-        .integer => std.math.cast(u64, ms.integer) orelse return error.InvalidErrorResponse,
-        .number_string => std.fmt.parseInt(u64, ms.number_string, 10) catch return error.InvalidErrorResponse,
-        else => return error.InvalidErrorResponse,
-    } else null;
-    return .{ .status = status, .errcode = code.string, .message = message.string, .retry_after_ms = retry, .raw = value };
+    const response = json.borrow(ErrorResponse, value) catch return error.InvalidErrorResponse;
+    if (response.errcode.bytes.len == 0) return error.InvalidErrorResponse;
+    return .{
+        .status = status,
+        .errcode = response.errcode.bytes,
+        .message = response.@"error".bytes,
+        .retry_after_ms = response.retry_after_ms.ms,
+        .raw = value,
+    };
 }

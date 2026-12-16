@@ -1,5 +1,5 @@
 const std = @import("std");
-const root = @import("root.zig");
+const json = @import("json.zig");
 const HttpClient = @import("HttpClient.zig");
 const ServerName = @import("ServerName.zig");
 
@@ -266,6 +266,40 @@ pub fn versionsUrl(
     return appendVersionsPath(allocator, normalized);
 }
 
+const WellKnownResponse = struct {
+    @"m.homeserver": HomeserverField = .{},
+
+    const HomeserverField = struct {
+        entry: ?Entry = null,
+        const Entry = struct { base_url: BaseUrl = .{} };
+
+        pub fn jsonParse(allocator: std.mem.Allocator, source: anytype, options: std.json.ParseOptions) std.json.ParseError(@TypeOf(source.*))!HomeserverField {
+            if (try source.peekNextTokenType() != .object_begin) {
+                try source.skipValue();
+                return .{};
+            }
+            return .{ .entry = try std.json.innerParse(Entry, allocator, source, options) };
+        }
+    };
+
+    const BaseUrl = struct {
+        bytes: []const u8 = "",
+
+        pub fn jsonParse(allocator: std.mem.Allocator, source: anytype, options: std.json.ParseOptions) std.json.ParseError(@TypeOf(source.*))!BaseUrl {
+            if (try source.peekNextTokenType() != .string) {
+                try source.skipValue();
+                return .{};
+            }
+            return .{ .bytes = try std.json.innerParse([]const u8, allocator, source, options) };
+        }
+    };
+};
+
+const VersionsResponse = struct {
+    versions: []const json.String,
+    unstable_features: std.json.ArrayHashMap(bool) = .{},
+};
+
 /// Evaluates an HTTP response from `/.well-known/matrix/client` per Matrix v1.19 §4.1.
 /// Ignores `Content-Type`, tolerates unknown fields and enforces HTTPS-only `m.homeserver.base_url`.
 /// Caller owns any `homeserver_url` returned in `WellKnownOutcome` and must call `deinit`.
@@ -280,22 +314,16 @@ pub fn parseWellKnownResponse(
     if (body.len == 0) return .{ .fail_prompt = .empty_body };
     if (body.len > max_bytes) return .{ .fail_prompt = .response_too_large };
 
-    const doc = root.parseJson(allocator, body) catch |err| switch (err) {
+    const doc = json.parse(WellKnownResponse, allocator, body) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => return .{ .fail_prompt = .invalid_json },
     };
     defer doc.deinit();
 
-    if (doc.value != .object) return .{ .fail_prompt = .invalid_json };
-    const homeserver_val = doc.value.object.get("m.homeserver") orelse return .{ .fail_prompt = .missing_homeserver };
-    if (homeserver_val != .object) return .{ .fail_prompt = .missing_homeserver };
+    const server = doc.value.@"m.homeserver".entry orelse return .{ .fail_prompt = .missing_homeserver };
+    if (server.base_url.bytes.len == 0) return .{ .fail_prompt = .missing_base_url };
 
-    const base_url_val = homeserver_val.object.get("base_url") orelse return .{ .fail_prompt = .missing_base_url };
-    if (base_url_val != .string or base_url_val.string.len == 0) {
-        return .{ .fail_prompt = .missing_base_url };
-    }
-
-    const normalized = validateBaseUrl(allocator, base_url_val.string, .https_only) catch |err| switch (err) {
+    const normalized = validateBaseUrl(allocator, server.base_url.bytes, .https_only) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         error.InvalidBaseUrl => return .{ .fail_error = .invalid_base_url },
         error.InsecureBaseUrl => return .{ .fail_error = .insecure_base_url },
@@ -313,68 +341,40 @@ pub fn parseVersions(
     if (body.len > max_bytes) return error.ResponseTooLarge;
     if (body.len == 0) return error.InvalidVersions;
 
-    const doc = root.parseJson(allocator, body) catch |err| switch (err) {
+    const doc = json.parse(VersionsResponse, allocator, body) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => return error.InvalidVersions,
     };
     defer doc.deinit();
 
-    if (doc.value != .object) return error.InvalidVersions;
-    const versions_val = doc.value.object.get("versions") orelse return error.InvalidVersions;
-    if (versions_val != .array or versions_val.array.items.len == 0) return error.InvalidVersions;
-
-    for (versions_val.array.items) |item| {
-        if (item != .string or item.string.len == 0 or std.mem.findScalar(u8, item.string, 0) != null) {
-            return error.InvalidVersions;
-        }
+    const versions = doc.value.versions;
+    if (versions.len == 0) return error.InvalidVersions;
+    const features = doc.value.unstable_features.map;
+    for (versions) |version| {
+        if (version.bytes.len == 0 or std.mem.findScalar(u8, version.bytes, 0) != null) return error.InvalidVersions;
+    }
+    for (features.keys()) |name| {
+        if (name.len == 0 or std.mem.findScalar(u8, name, 0) != null) return error.InvalidVersions;
     }
 
-    var unstable_map: ?std.json.ObjectMap = null;
-    if (doc.value.object.get("unstable_features")) |features_val| {
-        if (features_val != .object) return error.InvalidVersions;
-        var it = features_val.object.iterator();
-        while (it.next()) |entry| {
-            if (entry.key_ptr.*.len == 0 or std.mem.findScalar(u8, entry.key_ptr.*, 0) != null) {
-                return error.InvalidVersions;
-            }
-            if (entry.value_ptr.* != .bool) return error.InvalidVersions;
-        }
-        unstable_map = features_val.object;
+    const names = try allocator.alloc([]u8, versions.len);
+    errdefer allocator.free(names);
+    var copied: usize = 0;
+    errdefer for (names[0..copied]) |name| allocator.free(name);
+    for (versions, names) |version, *name| {
+        name.* = try allocator.dupe(u8, version.bytes);
+        copied += 1;
     }
 
-    const versions_slice = try allocator.alloc([]u8, versions_val.array.items.len);
-    var versions_filled: usize = 0;
-    errdefer {
-        for (versions_slice[0..versions_filled]) |item| allocator.free(item);
-        allocator.free(versions_slice);
+    const flags = try allocator.alloc(UnstableFeature, features.count());
+    errdefer allocator.free(flags);
+    var filled: usize = 0;
+    errdefer for (flags[0..filled]) |flag| allocator.free(flag.name);
+    for (features.keys(), features.values(), flags) |key, enabled, *flag| {
+        flag.* = .{ .name = try allocator.dupe(u8, key), .enabled = enabled };
+        filled += 1;
     }
-    for (versions_val.array.items) |item| {
-        versions_slice[versions_filled] = try allocator.dupe(u8, item.string);
-        versions_filled += 1;
-    }
-
-    const feature_count = if (unstable_map) |map| map.count() else 0;
-    const features_slice = try allocator.alloc(UnstableFeature, feature_count);
-    var features_filled: usize = 0;
-    errdefer {
-        for (features_slice[0..features_filled]) |feature| allocator.free(feature.name);
-        allocator.free(features_slice);
-    }
-    if (unstable_map) |map| {
-        var it = map.iterator();
-        while (it.next()) |entry| {
-            features_slice[features_filled] = .{
-                .name = try allocator.dupe(u8, entry.key_ptr.*),
-                .enabled = entry.value_ptr.bool,
-            };
-            features_filled += 1;
-        }
-    }
-
-    return .{
-        .versions = versions_slice,
-        .unstable_features = features_slice,
-    };
+    return .{ .versions = names, .unstable_features = flags };
 }
 
 /// Validates an explicit homeserver URL and verifies `GET <base_url>/_matrix/client/versions`.
