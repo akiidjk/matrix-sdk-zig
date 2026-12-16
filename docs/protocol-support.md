@@ -1,6 +1,6 @@
 # Client-Server conformance
 
-M1 targets Matrix v1.19. These are experimental codecs. The integration probe uses curl until the SDK has a transport.
+M1 targets Matrix v1.19. These are experimental codecs. The Synapse probe still uses curl pending M2 integration.
 
 | Scope | Implementation | Offline evidence | Local Synapse | Live |
 | --- | --- | --- | --- | --- |

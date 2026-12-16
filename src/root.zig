@@ -14,6 +14,7 @@ pub const DeviceId = identifiers.DeviceId;
 pub const Event = @import("Event.zig");
 
 pub const MatrixError = @import("MatrixError.zig");
+pub const HttpClient = @import("HttpClient.zig");
 pub const JsonError = std.json.ParseError(std.json.Scanner) || error{NestingTooDeep};
 
 /// Owns the decoded tree. Call deinit after releasing all views.

@@ -129,3 +129,7 @@ test "identifiers serialize as Matrix strings" {
         \\["@a:example.org","[::1]:443","!r:example.org","#chat:example.org","$x","DEV"]
     , encoded);
 }
+
+test {
+    _ = @import("http.zig");
+}

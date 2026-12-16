@@ -2,11 +2,11 @@
 
 A general-purpose Zig SDK for the [Matrix Client-Server API](https://spec.matrix.org/latest/client-server-api/). Apache-2.0.
 
-**M1 · Protocol.** Parse Matrix identifiers, inspect events and decode structured server errors offline. Discovery, login, messaging and encryption are planned. [Zatrix](https://github.com/akiidjk/zatrix) will be its first desktop consumer.
+**M2 · Transport in progress.** Parse identifiers, inspect events, decode Matrix errors and make bounded HTTP GET requests with the experimental `HttpClient`. Discovery, login, messaging and encryption are planned. [Zatrix](https://github.com/akiidjk/zatrix) will be its first desktop consumer.
 
 ## Build
 
-Use Zig 0.17.1 or the supported minimum 0.17.0. Offline checks require no server, Rust toolchain or credentials.
+Use Zig 0.17.1 or the supported minimum 0.17.0. Offline checks use loopback sockets and require no external server, Rust toolchain or credentials.
 
 ```sh
 zig build test
