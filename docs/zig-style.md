@@ -9,3 +9,5 @@ Accept allocators and std.Io from the caller where needed. Pair init/deinit and 
 Use explicit public error sets, inferred internal errors and typed diagnostics. Propagate allocation failure. Reserve assertions and unreachable for proven internal invariants. Never silence recoverable failures. Use scoped logs with sanitized fields.
 
 Document only what callers cannot infer, especially cancellation, failure, thread safety and ownership. Explain a surprising constraint once. Omit narration, banners and redundant docstrings.
+
+Decode known Matrix response shapes into typed structs. Keep dynamic JSON for unknown content and raw extensions that callers need to retain. Check token types where Zig accepts more representations than the protocol allows.

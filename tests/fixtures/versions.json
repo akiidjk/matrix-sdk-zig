@@ -1,0 +1,12 @@
+{
+  "versions": [
+    "r0.6.1",
+    "v1.1",
+    "v1.19"
+  ],
+  "unstable_features": {
+    "org.matrix.e2e_cross_signing": true,
+    "org.matrix.msc9999.disabled": false
+  },
+  "org.example.extra": "ignored"
+}
