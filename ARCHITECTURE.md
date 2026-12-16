@@ -1,6 +1,6 @@
 # SDK architecture
 
-M0 exposes package metadata. The boundaries below guide subsequent increments. See [principles](docs/philosophy.md) and [ADR 1](docs/adr/001-boundaries.md).
+M1 provides offline protocol types. Transport and session management remain planned. See [principles](docs/philosophy.md) and [ADR 1](docs/adr/001-boundaries.md).
 
 ## Public layers
 
