@@ -1,11 +1,12 @@
 # Feature status
 
-Only package metadata is implemented. Use [milestones](roadmap.md) for priorities and [protocol coverage](protocol-support.md) for endpoint evidence. Zatrix tracks its own UI.
+The offline protocol layer is experimental. Use [milestones](roadmap.md) for priorities and [protocol coverage](protocol-support.md) for endpoint evidence. Zatrix tracks its own UI.
 
 | Capability | SDK | Evidence or limitation |
 | --- | --- | --- |
 | Module import and version | Experimental | Offline consumer test |
-| Stateless protocol and raw HTTP | Planned | M1–M2 |
+| Identifiers, event envelopes and Matrix errors | Experimental | Offline fixtures and a Synapse error response |
+| Raw HTTP | Planned | M2 |
 | Account sessions, sync, local history and outbox | Planned | M3–M6 |
 | Encryption and media | Planned | M7–M8, crypto ABI proof only |
 | Relations, communities, search, push and calls | Planned | M9–M11 |

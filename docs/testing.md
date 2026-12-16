@@ -1,10 +1,12 @@
 # Verification
 
-Run `zig build check` for formatting and compilation, `zig build test` for offline tests, and `zig build ci` in Debug and with `-Doptimize=ReleaseSafe` for both. The M0 test imports the module as a consumer and checks version round-tripping.
+Run `zig build check` for formatting and compilation, `zig build test` for offline tests, and `zig build ci` in Debug and with `-Doptimize=ReleaseSafe` for both. Run `zig build test-unit` for inline SDK tests. The full offline suite also checks the public module from a separate consumer. It covers identifier boundaries, malformed events, ownership, extension preservation, allocation failures and JSON encoding.
+
+Run `zig build fuzz --fuzz=10000` for a bounded LLVM fuzz campaign on UserId. Plain `zig build test` exercises the seed corpus without mutation. The dedicated fuzz target selects LLVM because the native Debug backend produced an empty coverage table on Linux x86_64 with Zig 0.17.1.
 
 ## Disposable homeserver
 
-Run `zig build test-integration` on Linux with Docker Compose v2 or newer, sh, OpenSSL, curl and Python 3. This separate CI check starts digest-pinned PostgreSQL 18.6 and Synapse 1.167.0, checks the advertised client versions from the host, provisions two non-admin accounts and removes only its own project and volumes on exit. This verifies infrastructure. Protocol tests start with M1.
+Run `zig build test-integration` on Linux with Docker Compose v2 or newer, sh, OpenSSL, curl and Python 3. This separate CI check starts digest-pinned PostgreSQL 18.6 and Synapse 1.167.0, checks the advertised client versions from the host, provisions two non-admin accounts and removes only its own project and volumes on exit. It also calls whoami without credentials and checks that the SDK decodes the resulting HTTP 401 as M_MISSING_TOKEN. Curl supplies transport until M2.
 
 For persistent local debugging, run these from the root in one shell, keeping the same private password for subsequent restarts.
 
@@ -27,4 +29,4 @@ As capabilities land, add live checks on trusted main, nightly and release runs.
 
 ## Planned build steps
 
-Expose suites through Zig only when their first cases exist. Keep `test` offline. Add `test-unit`, `test-regression`, `test-live`, `test-crypto`, `test-interop`, `fuzz` and `bench` at the corresponding milestones. Require explicit configuration for live runs and fail clearly if it is missing. Run SDK unit tests from their own test root when the first inline test is added. A consumer test alone does not discover tests in imported modules.
+Expose suites through Zig only when their first cases exist. Keep `test` offline. Add `test-regression`, `test-live`, `test-crypto`, `test-interop` and `bench` at the corresponding milestones. Require explicit configuration for live runs and fail clearly if it is missing.

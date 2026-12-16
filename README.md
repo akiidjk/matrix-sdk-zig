@@ -2,7 +2,7 @@
 
 A general-purpose Zig SDK for the [Matrix Client-Server API](https://spec.matrix.org/latest/client-server-api/). Apache-2.0.
 
-**M0 · Foundations.** The package exports its semantic version. Discovery, login, messaging and encryption are planned. [Zatrix](https://github.com/akiidjk/zatrix) will be its first desktop consumer.
+**M1 · Protocol.** Parse Matrix identifiers, inspect events and decode structured server errors offline. Discovery, login, messaging and encryption are planned. [Zatrix](https://github.com/akiidjk/zatrix) will be its first desktop consumer.
 
 ## Build
 
@@ -22,6 +22,23 @@ const sdk = b.dependency("matrix_sdk", .{ .target = target, .optimize = optimize
 app.addImport("matrix", sdk.module("matrix"));
 ```
 
-Use `@import("matrix").version` in the consumer.
+## Protocol
+
+```zig
+const matrix = @import("matrix");
+
+const user = try matrix.UserId.parse("@alice:example.org");
+const server = user.server.bytes;
+```
+
+All identifiers borrow the original bytes. Use `UserId.parse` for newly issued identifiers and `UserId.parseHistorical` when reading existing users. Both preserve case. Identifiers serialize as JSON strings.
+
+```zig
+const doc = try matrix.parseJson(allocator, input);
+defer doc.deinit();
+const event = try matrix.Event.fromValue(doc.value);
+```
+
+The document owns the data. Keep it alive while using events and errors. For an array, decode each item independently. Unknown event types retain their JSON fields. For error responses use `matrix.MatrixError.fromValue(status, doc.value)`. Bound the input size before decoding. The decoder rejects duplicate keys and nesting above 128 containers and preserves numeric tokens in `std.json.Value.number_string`.
 
 [Architecture](ARCHITECTURE.md) · [Roadmap](docs/roadmap.md) · [Features](docs/features.md) · [Protocol coverage](docs/protocol-support.md) · [Tests](docs/testing.md) · [Contributing](CONTRIBUTING.md) · [Security](SECURITY.md) · [License](LICENSE)

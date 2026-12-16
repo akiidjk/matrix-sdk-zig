@@ -1,0 +1,11 @@
+[
+  {
+    "type": "m.room.message",
+    "event_id": "$event:example.org",
+    "sender": "@Alice:example.org",
+    "origin_server_ts": 1432735824653,
+    "content": {"msgtype": "m.text", "body": "Hello\nMatrix"}
+  },
+  {"type": "m.room.message", "content": {"msgtype": "m.text", "body": 1}},
+  {"type": "org.example.custom", "content": {"nested": [true, null, 42]}, "extra": "keep"}
+]
