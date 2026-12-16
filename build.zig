@@ -37,7 +37,7 @@ pub fn build(b: *std.Build) void {
     const integration = b.addSystemCommand(&.{"sh"});
     integration.addFileArg(b.path("infra/synapse/check.sh"));
     const probe = b.addExecutable(.{
-        .name = "synapse-error",
+        .name = "synapse-probe",
         .root_module = b.createModule(.{
             .root_source_file = b.path("tests/synapse.zig"),
             .target = target,
@@ -45,6 +45,7 @@ pub fn build(b: *std.Build) void {
             .imports = &.{.{ .name = "matrix", .module = matrix }},
         }),
     });
+    check.dependOn(&probe.step);
     integration.addArtifactArg(probe);
     b.step("test-integration", "Check disposable Synapse and PostgreSQL").dependOn(&integration.step);
     const ci = b.step("ci", "Run all offline checks");

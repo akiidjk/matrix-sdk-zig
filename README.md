@@ -12,7 +12,7 @@ Use Zig 0.17.1 or the supported minimum 0.17.0. Offline checks use loopback sock
 zig build test
 zig build ci
 zig build ci -Doptimize=ReleaseSafe
-zig build test-integration  # optional locally, needs Docker Compose and host tools
+zig build test-integration  # optional locally on Linux, needs Docker Compose, sh and OpenSSL
 ```
 
 The package is named `matrix_sdk`. In a consumer's build function, given a dependency of that name and a root module called `app`, expose the public module with
