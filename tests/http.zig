@@ -1,86 +1,13 @@
 const std = @import("std");
 const matrix = @import("matrix");
 
-const Handler = *const fn (io: std.Io, target: []const u8, writer: *std.Io.Writer, state: *ServerState) anyerror!bool;
-
-const ServerState = struct {
-    accepted: std.atomic.Value(usize) = .init(0),
-    requests: std.atomic.Value(usize) = .init(0),
-    target_hits: std.atomic.Value(usize) = .init(0),
-    stall_entered: std.Io.Event = .unset,
-    release_stall: std.Io.Event = .unset,
-    stall_exited: std.Io.Event = .unset,
-    last_target_len: std.atomic.Value(usize) = .init(0),
-    last_target_buf: [256]u8 = undefined,
-    handler: Handler,
-
-    fn recordTarget(self: *ServerState, target: []const u8) void {
-        const len = @min(target.len, self.last_target_buf.len);
-        @memcpy(self.last_target_buf[0..len], target[0..len]);
-        self.last_target_len.store(len, .release);
-    }
-
-    fn lastTarget(self: *const ServerState) []const u8 {
-        return self.last_target_buf[0..self.last_target_len.load(.acquire)];
-    }
-};
-
-fn readRequestTarget(reader: *std.Io.Reader, target_buf: []u8) !?[]const u8 {
-    var head: [4096]u8 = undefined;
-    var len: usize = 0;
-    while (true) {
-        if (len >= head.len) return error.RequestTooLarge;
-        var byte_buf: [1]u8 = undefined;
-        reader.readSliceAll(&byte_buf) catch |err| switch (err) {
-            error.EndOfStream => return if (len == 0) null else error.TruncatedRequest,
-            else => return err,
-        };
-        head[len] = byte_buf[0];
-        len += 1;
-        if (len >= 4 and std.mem.eql(u8, head[len - 4 .. len], "\r\n\r\n")) break;
-    }
-    const line_end = std.mem.find(u8, head[0..len], "\r\n") orelse return error.InvalidRequest;
-    var parts = std.mem.splitScalar(u8, head[0..line_end], ' ');
-    const method = parts.next() orelse return error.InvalidRequest;
-    if (!std.mem.eql(u8, method, "GET")) return error.UnexpectedMethod;
-    const target = parts.next() orelse return error.InvalidRequest;
-    if (target.len > target_buf.len) return error.TargetTooLong;
-    @memcpy(target_buf[0..target.len], target);
-    return target_buf[0..target.len];
-}
-
-fn serveLoop(server: *std.Io.net.Server, io: std.Io, state: *ServerState) void {
-    while (true) {
-        const stream = server.accept(io) catch return;
-        defer stream.close(io);
-        _ = state.accepted.fetchAdd(1, .acq_rel);
-
-        var read_buf: [2048]u8 = undefined;
-        var write_buf: [2048]u8 = undefined;
-        var reader = stream.reader(io, &read_buf);
-        var writer = stream.writer(io, &write_buf);
-
-        while (true) {
-            var target_buf: [256]u8 = undefined;
-            const target = (readRequestTarget(&reader.interface, &target_buf) catch break) orelse break;
-            _ = state.requests.fetchAdd(1, .acq_rel);
-            state.recordTarget(target);
-            const keep_alive = state.handler(io, target, &writer.interface, state) catch break;
-            writer.interface.flush() catch break;
-            if (!keep_alive) break;
-        }
-    }
-}
-
-fn makeUrl(buf: []u8, port: u16, path: []const u8) ![]const u8 {
-    return std.fmt.bufPrint(buf, "http://127.0.0.1:{d}{s}", .{ port, path });
-}
+const TestServer = @import("support/TestServer.zig");
 
 test "GET against explicit URL returns status, headers and owned body" {
     const io = std.testing.io;
     const allocator = std.testing.allocator;
     const handler = struct {
-        fn handle(_: std.Io, target: []const u8, w: *std.Io.Writer, _: *ServerState) !bool {
+        fn handle(_: std.Io, target: []const u8, w: *std.Io.Writer, _: *TestServer) !bool {
             if (std.mem.eql(u8, target, "/_matrix/client/versions?probe=1")) {
                 const body = "{\"versions\":[\"v1.19\"]}";
                 try w.print(
@@ -104,34 +31,31 @@ test "GET against explicit URL returns status, headers and owned body" {
         }
     }.handle;
 
-    var state: ServerState = .{ .handler = handler };
-    const addr = try std.Io.net.IpAddress.parseIp4("127.0.0.1", 0);
-    var server = try addr.listen(io, .{ .reuse_address = true });
-    defer server.deinit(io);
-    var server_task = try io.concurrent(serveLoop, .{ &server, io, &state });
-    defer server_task.cancel(io);
+    var server: TestServer = undefined;
+    try server.start(io, handler);
+    defer server.deinit();
 
     var client = matrix.HttpClient.init(allocator, io);
     defer client.deinit();
 
     var url_buf: [128]u8 = undefined;
-    const url = try makeUrl(&url_buf, server.socket.address.getPort(), "/_matrix/client/versions?probe=1");
+    const url = try server.url(&url_buf, "/_matrix/client/versions?probe=1");
     var response = try client.get(allocator, url, .{});
     defer response.deinit(allocator);
 
     try std.testing.expectEqual(@as(u16, 200), response.status);
     try std.testing.expectEqualStrings("{\"versions\":[\"v1.19\"]}", response.body);
     try std.testing.expectEqualStrings("application/json", response.content_type.?);
-    try std.testing.expectEqualStrings("/_matrix/client/versions?probe=1", state.lastTarget());
+    try std.testing.expectEqualStrings("/_matrix/client/versions?probe=1", server.lastTarget());
 
-    const empty_url = try makeUrl(&url_buf, server.socket.address.getPort(), "/empty");
+    const empty_url = try server.url(&url_buf, "/empty");
     var empty_resp = try client.get(allocator, empty_url, .{});
     defer empty_resp.deinit(allocator);
 
     try std.testing.expectEqual(@as(u16, 204), empty_resp.status);
     try std.testing.expectEqualStrings("", empty_resp.body);
 
-    const hints_url = try makeUrl(&url_buf, server.socket.address.getPort(), "/hints");
+    const hints_url = try server.url(&url_buf, "/hints");
     var final = try client.get(allocator, hints_url, .{});
     defer final.deinit(allocator);
     try std.testing.expectEqual(@as(u16, 200), final.status);
@@ -142,41 +66,37 @@ test "HttpClient reuses pooled keep-alive connection across sequential GET reque
     const io = std.testing.io;
     const allocator = std.testing.allocator;
     const handler = struct {
-        fn handle(_: std.Io, target: []const u8, w: *std.Io.Writer, _: *ServerState) !bool {
+        fn handle(_: std.Io, target: []const u8, w: *std.Io.Writer, _: *TestServer) !bool {
             try w.print("HTTP/1.1 200 OK\r\nContent-Length: {d}\r\n\r\n{s}", .{ target.len, target });
             return true;
         }
     }.handle;
 
-    var state: ServerState = .{ .handler = handler };
-    const addr = try std.Io.net.IpAddress.parseIp4("127.0.0.1", 0);
-    var server = try addr.listen(io, .{ .reuse_address = true });
-    defer server.deinit(io);
-    var server_task = try io.concurrent(serveLoop, .{ &server, io, &state });
-    defer server_task.cancel(io);
+    var server: TestServer = undefined;
+    try server.start(io, handler);
+    defer server.deinit();
 
     var client = matrix.HttpClient.init(allocator, io);
     defer client.deinit();
 
-    const port = server.socket.address.getPort();
     var url_buf: [128]u8 = undefined;
     for ([_][]const u8{ "/one", "/two", "/three" }) |path| {
-        const url = try makeUrl(&url_buf, port, path);
+        const url = try server.url(&url_buf, path);
         var resp = try client.get(allocator, url, .{});
         defer resp.deinit(allocator);
         try std.testing.expectEqual(@as(u16, 200), resp.status);
         try std.testing.expectEqualStrings(path, resp.body);
     }
 
-    try std.testing.expectEqual(@as(usize, 1), state.accepted.load(.acquire));
-    try std.testing.expectEqual(@as(usize, 3), state.requests.load(.acquire));
+    try std.testing.expectEqual(@as(usize, 1), server.accepted.load(.acquire));
+    try std.testing.expectEqual(@as(usize, 3), server.requests.load(.acquire));
 }
 
 test "bounded response enforces limits on fixed and chunked transfer encodings" {
     const io = std.testing.io;
     const allocator = std.testing.allocator;
     const handler = struct {
-        fn handle(_: std.Io, target: []const u8, w: *std.Io.Writer, _: *ServerState) !bool {
+        fn handle(_: std.Io, target: []const u8, w: *std.Io.Writer, _: *TestServer) !bool {
             if (std.mem.eql(u8, target, "/fixed-exact")) {
                 try w.writeAll("HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhello");
                 return true;
@@ -237,63 +157,59 @@ test "bounded response enforces limits on fixed and chunked transfer encodings" 
         }
     }.handle;
 
-    var state: ServerState = .{ .handler = handler };
-    const addr = try std.Io.net.IpAddress.parseIp4("127.0.0.1", 0);
-    var server = try addr.listen(io, .{ .reuse_address = true });
-    defer server.deinit(io);
-    var server_task = try io.concurrent(serveLoop, .{ &server, io, &state });
-    defer server_task.cancel(io);
+    var server: TestServer = undefined;
+    try server.start(io, handler);
+    defer server.deinit();
 
     var client = matrix.HttpClient.init(allocator, io);
     defer client.deinit();
 
-    const port = server.socket.address.getPort();
     var url_buf: [128]u8 = undefined;
 
     {
-        var resp = try client.get(allocator, try makeUrl(&url_buf, port, "/fixed-exact"), .{ .max_body_bytes = 5 });
+        var resp = try client.get(allocator, try server.url(&url_buf, "/fixed-exact"), .{ .max_body_bytes = 5 });
         defer resp.deinit(allocator);
         try std.testing.expectEqualStrings("hello", resp.body);
     }
     try std.testing.expectError(
         error.ResponseTooLarge,
-        client.get(allocator, try makeUrl(&url_buf, port, "/fixed-big"), .{ .max_body_bytes = 5 }),
+        client.get(allocator, try server.url(&url_buf, "/fixed-big"), .{ .max_body_bytes = 5 }),
     );
     {
-        var resp = try client.get(allocator, try makeUrl(&url_buf, port, "/chunked-exact"), .{ .max_body_bytes = 5 });
+        var resp = try client.get(allocator, try server.url(&url_buf, "/chunked-exact"), .{ .max_body_bytes = 5 });
         defer resp.deinit(allocator);
         try std.testing.expectEqualStrings("hello", resp.body);
     }
     try std.testing.expectError(
         error.ResponseTooLarge,
-        client.get(allocator, try makeUrl(&url_buf, port, "/chunked-big"), .{ .max_body_bytes = 5 }),
+        client.get(allocator, try server.url(&url_buf, "/chunked-big"), .{ .max_body_bytes = 5 }),
     );
     {
-        var resp = try client.get(allocator, try makeUrl(&url_buf, port, "/zero"), .{ .max_body_bytes = 0 });
+        var resp = try client.get(allocator, try server.url(&url_buf, "/zero"), .{ .max_body_bytes = 0 });
         defer resp.deinit(allocator);
         try std.testing.expectEqualStrings("", resp.body);
     }
     try std.testing.expectError(
         error.ResponseTooLarge,
-        client.get(allocator, try makeUrl(&url_buf, port, "/chunked-exact"), .{ .max_body_bytes = 0 }),
+        client.get(allocator, try server.url(&url_buf, "/chunked-exact"), .{ .max_body_bytes = 0 }),
     );
     {
-        var resp = try client.get(allocator, try makeUrl(&url_buf, port, "/eof-exact"), .{ .max_body_bytes = 5 });
+        var resp = try client.get(allocator, try server.url(&url_buf, "/eof-exact"), .{ .max_body_bytes = 5 });
         defer resp.deinit(allocator);
         try std.testing.expectEqualStrings("hello", resp.body);
     }
     try std.testing.expectError(
         error.ResponseTooLarge,
-        client.get(allocator, try makeUrl(&url_buf, port, "/eof-big"), .{ .max_body_bytes = 5 }),
+        client.get(allocator, try server.url(&url_buf, "/eof-big"), .{ .max_body_bytes = 5 }),
     );
     {
-        var resp = try client.get(allocator, try makeUrl(&url_buf, port, "/gzip-64"), .{ .max_body_bytes = 64 });
+        var resp = try client.get(allocator, try server.url(&url_buf, "/gzip-64"), .{ .max_body_bytes = 64 });
         defer resp.deinit(allocator);
         try std.testing.expectEqualStrings(&@as([64]u8, @splat('a')), resp.body);
     }
     try std.testing.expectError(
         error.ResponseTooLarge,
-        client.get(allocator, try makeUrl(&url_buf, port, "/gzip-64"), .{ .max_body_bytes = 32 }),
+        client.get(allocator, try server.url(&url_buf, "/gzip-64"), .{ .max_body_bytes = 32 }),
     );
 }
 
@@ -301,7 +217,7 @@ test "non-2xx responses preserve status, headers and body for MatrixError decodi
     const io = std.testing.io;
     const allocator = std.testing.allocator;
     const handler = struct {
-        fn handle(_: std.Io, target: []const u8, w: *std.Io.Writer, _: *ServerState) !bool {
+        fn handle(_: std.Io, target: []const u8, w: *std.Io.Writer, _: *TestServer) !bool {
             if (std.mem.eql(u8, target, "/whoami")) {
                 const body = "{\"errcode\":\"M_MISSING_TOKEN\",\"error\":\"Missing access token\"}";
                 try w.print(
@@ -337,21 +253,17 @@ test "non-2xx responses preserve status, headers and body for MatrixError decodi
         }
     }.handle;
 
-    var state: ServerState = .{ .handler = handler };
-    const addr = try std.Io.net.IpAddress.parseIp4("127.0.0.1", 0);
-    var server = try addr.listen(io, .{ .reuse_address = true });
-    defer server.deinit(io);
-    var server_task = try io.concurrent(serveLoop, .{ &server, io, &state });
-    defer server_task.cancel(io);
+    var server: TestServer = undefined;
+    try server.start(io, handler);
+    defer server.deinit();
 
     var client = matrix.HttpClient.init(allocator, io);
     defer client.deinit();
 
-    const port = server.socket.address.getPort();
     var url_buf: [128]u8 = undefined;
 
     {
-        var resp = try client.get(allocator, try makeUrl(&url_buf, port, "/whoami"), .{});
+        var resp = try client.get(allocator, try server.url(&url_buf, "/whoami"), .{});
         defer resp.deinit(allocator);
         try std.testing.expectEqual(@as(u16, 401), resp.status);
         const doc = try matrix.parseJson(allocator, resp.body);
@@ -363,7 +275,7 @@ test "non-2xx responses preserve status, headers and body for MatrixError decodi
     }
 
     {
-        var resp = try client.get(allocator, try makeUrl(&url_buf, port, "/limited"), .{});
+        var resp = try client.get(allocator, try server.url(&url_buf, "/limited"), .{});
         defer resp.deinit(allocator);
         try std.testing.expectEqual(@as(u16, 429), resp.status);
         try std.testing.expectEqualStrings("5", resp.retry_after.?);
@@ -374,7 +286,7 @@ test "non-2xx responses preserve status, headers and body for MatrixError decodi
     }
 
     {
-        var resp = try client.get(allocator, try makeUrl(&url_buf, port, "/gateway"), .{});
+        var resp = try client.get(allocator, try server.url(&url_buf, "/gateway"), .{});
         defer resp.deinit(allocator);
         try std.testing.expectEqual(@as(u16, 502), resp.status);
         try std.testing.expectEqualStrings("<html>bad gateway</html>", resp.body);
@@ -385,7 +297,7 @@ test "redirect handling is fail-closed by default and validates hops when enable
     const io = std.testing.io;
     const allocator = std.testing.allocator;
     const handler = struct {
-        fn handle(_: std.Io, target: []const u8, w: *std.Io.Writer, state: *ServerState) !bool {
+        fn handle(_: std.Io, target: []const u8, w: *std.Io.Writer, state: *TestServer) !bool {
             if (std.mem.eql(u8, target, "/hop1")) {
                 try w.writeAll(
                     "HTTP/1.1 302 Found\r\n" ++
@@ -429,61 +341,57 @@ test "redirect handling is fail-closed by default and validates hops when enable
         }
     }.handle;
 
-    var state: ServerState = .{ .handler = handler };
-    const addr = try std.Io.net.IpAddress.parseIp4("127.0.0.1", 0);
-    var server = try addr.listen(io, .{ .reuse_address = true });
-    defer server.deinit(io);
-    var server_task = try io.concurrent(serveLoop, .{ &server, io, &state });
-    defer server_task.cancel(io);
+    var server: TestServer = undefined;
+    try server.start(io, handler);
+    defer server.deinit();
 
     var client = matrix.HttpClient.init(allocator, io);
     defer client.deinit();
 
-    const port = server.socket.address.getPort();
     var url_buf: [128]u8 = undefined;
 
     // Default policy (.none): returns 302 directly without following.
     {
-        var resp = try client.get(allocator, try makeUrl(&url_buf, port, "/hop1"), .{});
+        var resp = try client.get(allocator, try server.url(&url_buf, "/hop1"), .{});
         defer resp.deinit(allocator);
         try std.testing.expectEqual(@as(u16, 302), resp.status);
         try std.testing.expectEqualStrings("moved", resp.body);
         try std.testing.expectEqualStrings("/hop2", resp.location.?);
-        try std.testing.expectEqual(@as(usize, 0), state.target_hits.load(.acquire));
+        try std.testing.expectEqual(@as(usize, 0), server.target_hits.load(.acquire));
     }
 
     // Opt-in follow with enough hops reaches /final.
     {
-        var resp = try client.get(allocator, try makeUrl(&url_buf, port, "/hop1"), .{ .redirects = .{ .follow = 2 } });
+        var resp = try client.get(allocator, try server.url(&url_buf, "/hop1"), .{ .redirects = .{ .follow = 2 } });
         defer resp.deinit(allocator);
         try std.testing.expectEqual(@as(u16, 200), resp.status);
         try std.testing.expectEqualStrings("ok", resp.body);
-        try std.testing.expectEqual(@as(usize, 1), state.target_hits.load(.acquire));
+        try std.testing.expectEqual(@as(usize, 1), server.target_hits.load(.acquire));
     }
 
     // Hop limit exceeded.
     try std.testing.expectError(
         error.TooManyRedirects,
-        client.get(allocator, try makeUrl(&url_buf, port, "/hop1"), .{ .redirects = .{ .follow = 1 } }),
+        client.get(allocator, try server.url(&url_buf, "/hop1"), .{ .redirects = .{ .follow = 1 } }),
     );
 
     // Invalid redirect targets.
     try std.testing.expectError(
         error.InvalidRedirect,
-        client.get(allocator, try makeUrl(&url_buf, port, "/missing-location"), .{ .redirects = .{ .follow = 2 } }),
+        client.get(allocator, try server.url(&url_buf, "/missing-location"), .{ .redirects = .{ .follow = 2 } }),
     );
     try std.testing.expectError(
         error.InvalidRedirect,
-        client.get(allocator, try makeUrl(&url_buf, port, "/bad-scheme"), .{ .redirects = .{ .follow = 2 } }),
+        client.get(allocator, try server.url(&url_buf, "/bad-scheme"), .{ .redirects = .{ .follow = 2 } }),
     );
     try std.testing.expectError(
         error.InvalidRedirect,
-        client.get(allocator, try makeUrl(&url_buf, port, "/userinfo"), .{ .redirects = .{ .follow = 2 } }),
+        client.get(allocator, try server.url(&url_buf, "/userinfo"), .{ .redirects = .{ .follow = 2 } }),
     );
 
     // Redirect with huge declared body does not stall draining before following.
     {
-        var resp = try client.get(allocator, try makeUrl(&url_buf, port, "/big-redirect"), .{
+        var resp = try client.get(allocator, try server.url(&url_buf, "/big-redirect"), .{
             .redirects = .{ .follow = 1 },
             .timeout = .{ .duration = .{ .raw = .fromMilliseconds(500), .clock = .awake } },
         });
@@ -497,27 +405,21 @@ test "deadline aborts stalled headers and stalled bodies and client remains reus
     const io = std.testing.io;
     const allocator = std.testing.allocator;
     const handler = struct {
-        fn handle(server_io: std.Io, target: []const u8, w: *std.Io.Writer, state: *ServerState) !bool {
+        fn handle(_: std.Io, target: []const u8, w: *std.Io.Writer, state: *TestServer) !bool {
             if (std.mem.eql(u8, target, "/stall-head")) {
-                state.stall_entered.set(server_io);
-                state.release_stall.wait(server_io) catch {};
-                state.stall_exited.set(server_io);
+                state.stall();
                 return false;
             }
             if (std.mem.eql(u8, target, "/stall-body")) {
                 try w.writeAll("HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\nhello");
                 try w.flush();
-                state.stall_entered.set(server_io);
-                state.release_stall.wait(server_io) catch {};
-                state.stall_exited.set(server_io);
+                state.stall();
                 return false;
             }
             if (std.mem.eql(u8, target, "/stall-chunked")) {
                 try w.writeAll("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n");
                 try w.flush();
-                state.stall_entered.set(server_io);
-                state.release_stall.wait(server_io) catch {};
-                state.stall_exited.set(server_io);
+                state.stall();
                 return false;
             }
             if (std.mem.eql(u8, target, "/ok")) {
@@ -528,50 +430,39 @@ test "deadline aborts stalled headers and stalled bodies and client remains reus
         }
     }.handle;
 
-    var state: ServerState = .{ .handler = handler };
-    const addr = try std.Io.net.IpAddress.parseIp4("127.0.0.1", 0);
-    var server = try addr.listen(io, .{ .reuse_address = true });
-    defer server.deinit(io);
-    var server_task = try io.concurrent(serveLoop, .{ &server, io, &state });
-    defer {
-        state.release_stall.set(io);
-        server_task.cancel(io);
-    }
+    var server: TestServer = undefined;
+    try server.start(io, handler);
+    defer server.deinit();
 
     var client = matrix.HttpClient.init(allocator, io);
     defer client.deinit();
 
-    const port = server.socket.address.getPort();
     var url_buf: [128]u8 = undefined;
     const short_timeout: std.Io.Timeout = .{ .duration = .{ .raw = .fromMilliseconds(200), .clock = .awake } };
 
     // Already expired deadline returns Timeout immediately.
     try std.testing.expectError(
         error.Timeout,
-        client.get(allocator, try makeUrl(&url_buf, port, "/ok"), .{
+        client.get(allocator, try server.url(&url_buf, "/ok"), .{
             .timeout = .{ .duration = .{ .raw = .zero, .clock = .awake } },
         }),
     );
 
     // Stalled before headers, stalled mid-fixed-body, and stalled mid-chunked-body all time out.
     for ([_][]const u8{ "/stall-head", "/stall-body", "/stall-chunked" }) |path| {
-        state.stall_entered.reset();
-        state.release_stall.reset();
-        state.stall_exited.reset();
         const start = std.Io.Clock.awake.now(io);
         try std.testing.expectError(
             error.Timeout,
-            client.get(allocator, try makeUrl(&url_buf, port, path), .{ .timeout = short_timeout }),
+            client.get(allocator, try server.url(&url_buf, path), .{ .timeout = short_timeout }),
         );
         const elapsed_ms = start.untilNow(io, .awake).toMilliseconds();
         try std.testing.expect(elapsed_ms < 2000);
         // Wait for the server handler to exit cleanly before resetting events for the next case.
-        state.release_stall.set(io);
-        try state.stall_exited.waitTimeout(io, .{ .duration = .{ .raw = .fromSeconds(2), .clock = .awake } });
+        try server.releaseStall();
     }
 
     // The same HttpClient stays usable after timeouts.
-    var resp = try client.get(allocator, try makeUrl(&url_buf, port, "/ok"), .{
+    var resp = try client.get(allocator, try server.url(&url_buf, "/ok"), .{
         .timeout = .{ .duration = .{ .raw = .fromSeconds(2), .clock = .awake } },
     });
     defer resp.deinit(allocator);
@@ -583,24 +474,21 @@ test "truncated Content-Length body fails instead of returning partial bytes" {
     const io = std.testing.io;
     const allocator = std.testing.allocator;
     const handler = struct {
-        fn handle(_: std.Io, _: []const u8, w: *std.Io.Writer, _: *ServerState) !bool {
+        fn handle(_: std.Io, _: []const u8, w: *std.Io.Writer, _: *TestServer) !bool {
             try w.writeAll("HTTP/1.1 200 OK\r\nContent-Length: 50\r\n\r\nshort");
             return false;
         }
     }.handle;
 
-    var state: ServerState = .{ .handler = handler };
-    const addr = try std.Io.net.IpAddress.parseIp4("127.0.0.1", 0);
-    var server = try addr.listen(io, .{ .reuse_address = true });
-    defer server.deinit(io);
-    var server_task = try io.concurrent(serveLoop, .{ &server, io, &state });
-    defer server_task.cancel(io);
+    var server: TestServer = undefined;
+    try server.start(io, handler);
+    defer server.deinit();
 
     var client = matrix.HttpClient.init(allocator, io);
     defer client.deinit();
 
     var url_buf: [128]u8 = undefined;
-    const url = try makeUrl(&url_buf, server.socket.address.getPort(), "/truncated");
+    const url = try server.url(&url_buf, "/truncated");
     try std.testing.expectError(error.TruncatedResponse, client.get(allocator, url, .{}));
 }
 
@@ -620,28 +508,21 @@ test "external cancellation interrupts a stalled request cleanly" {
     const io = std.testing.io;
     const allocator = std.testing.allocator;
     const handler = struct {
-        fn handle(server_io: std.Io, _: []const u8, _: *std.Io.Writer, state: *ServerState) !bool {
-            state.stall_entered.set(server_io);
-            state.release_stall.wait(server_io) catch {};
+        fn handle(_: std.Io, _: []const u8, _: *std.Io.Writer, state: *TestServer) !bool {
+            state.stall();
             return false;
         }
     }.handle;
 
-    var state: ServerState = .{ .handler = handler };
-    const addr = try std.Io.net.IpAddress.parseIp4("127.0.0.1", 0);
-    var server = try addr.listen(io, .{ .reuse_address = true });
-    defer server.deinit(io);
-    var server_task = try io.concurrent(serveLoop, .{ &server, io, &state });
-    defer {
-        state.release_stall.set(io);
-        server_task.cancel(io);
-    }
+    var server: TestServer = undefined;
+    try server.start(io, handler);
+    defer server.deinit();
 
     var client = matrix.HttpClient.init(allocator, io);
     defer client.deinit();
 
     var url_buf: [128]u8 = undefined;
-    const url = try makeUrl(&url_buf, server.socket.address.getPort(), "/stall");
+    const url = try server.url(&url_buf, "/stall");
 
     const Runner = struct {
         fn run(c: *matrix.HttpClient, alloc: std.mem.Allocator, target_url: []const u8) matrix.HttpClient.Error!matrix.HttpClient.Response {
@@ -649,23 +530,15 @@ test "external cancellation interrupts a stalled request cleanly" {
         }
     };
 
-    var req_future = try io.concurrent(Runner.run, .{ &client, allocator, url });
-    try state.stall_entered.waitTimeout(io, .{ .duration = .{ .raw = .fromSeconds(2), .clock = .awake } });
-    const result = req_future.cancel(io);
-    if (result) |resp| {
-        var owned = resp;
-        owned.deinit(allocator);
-        return error.TestUnexpectedResult;
-    } else |err| {
-        try std.testing.expectEqual(error.Canceled, err);
-    }
+    var future = try io.concurrent(Runner.run, .{ &client, allocator, url });
+    try server.expectCanceledAfterStall(&future, allocator);
 }
 
 test "Response owns its buffers independently of URL and HttpClient lifetime" {
     const io = std.testing.io;
     const allocator = std.testing.allocator;
     const handler = struct {
-        fn handle(_: std.Io, _: []const u8, w: *std.Io.Writer, _: *ServerState) !bool {
+        fn handle(_: std.Io, _: []const u8, w: *std.Io.Writer, _: *TestServer) !bool {
             try w.writeAll(
                 "HTTP/1.1 302 Found\r\n" ++
                     "Content-Type: text/plain\r\n" ++
@@ -677,15 +550,12 @@ test "Response owns its buffers independently of URL and HttpClient lifetime" {
         }
     }.handle;
 
-    var state: ServerState = .{ .handler = handler };
-    const addr = try std.Io.net.IpAddress.parseIp4("127.0.0.1", 0);
-    var server = try addr.listen(io, .{ .reuse_address = true });
-    defer server.deinit(io);
-    var server_task = try io.concurrent(serveLoop, .{ &server, io, &state });
-    defer server_task.cancel(io);
+    var server: TestServer = undefined;
+    try server.start(io, handler);
+    defer server.deinit();
 
     var url_buf: [128]u8 = undefined;
-    const url = try makeUrl(&url_buf, server.socket.address.getPort(), "/owned");
+    const url = try server.url(&url_buf, "/owned");
 
     var resp = blk: {
         var client = matrix.HttpClient.init(allocator, io);
@@ -705,7 +575,7 @@ test "Response owns its buffers independently of URL and HttpClient lifetime" {
 test "HttpClient cleans up response allocations after every allocation failure" {
     const io = std.testing.io;
     const handler = struct {
-        fn handle(_: std.Io, _: []const u8, w: *std.Io.Writer, _: *ServerState) !bool {
+        fn handle(_: std.Io, _: []const u8, w: *std.Io.Writer, _: *TestServer) !bool {
             try w.writeAll(
                 "HTTP/1.1 429 Too Many Requests\r\n" ++
                     "Content-Type: application/json\r\n" ++
@@ -717,18 +587,15 @@ test "HttpClient cleans up response allocations after every allocation failure" 
         }
     }.handle;
 
-    var state: ServerState = .{ .handler = handler };
-    const addr = try std.Io.net.IpAddress.parseIp4("127.0.0.1", 0);
-    var server = try addr.listen(io, .{ .reuse_address = true });
-    defer server.deinit(io);
-    var server_task = try io.concurrent(serveLoop, .{ &server, io, &state });
-    defer server_task.cancel(io);
+    var server: TestServer = undefined;
+    try server.start(io, handler);
+    defer server.deinit();
 
     var client = matrix.HttpClient.init(std.testing.allocator, io);
     defer client.deinit();
 
     var url_buf: [128]u8 = undefined;
-    const url = try makeUrl(&url_buf, server.socket.address.getPort(), "/oom");
+    const url = try server.url(&url_buf, "/oom");
 
     try std.testing.checkAllAllocationFailures(std.testing.allocator, struct {
         fn run(failing: std.mem.Allocator, c: *matrix.HttpClient, target_url: []const u8) !void {
@@ -742,35 +609,28 @@ test "redirect into stalled target enforces the single overall deadline" {
     const io = std.testing.io;
     const allocator = std.testing.allocator;
     const handler = struct {
-        fn handle(server_io: std.Io, target: []const u8, w: *std.Io.Writer, state: *ServerState) !bool {
+        fn handle(_: std.Io, target: []const u8, w: *std.Io.Writer, state: *TestServer) !bool {
             if (std.mem.eql(u8, target, "/to-stall")) {
                 try w.writeAll("HTTP/1.1 302 Found\r\nLocation: /stalled\r\nContent-Length: 0\r\n\r\n");
                 return true;
             }
             if (std.mem.eql(u8, target, "/stalled")) {
-                state.stall_entered.set(server_io);
-                state.release_stall.wait(server_io) catch {};
+                state.stall();
                 return false;
             }
             return error.UnexpectedTarget;
         }
     }.handle;
 
-    var state: ServerState = .{ .handler = handler };
-    const addr = try std.Io.net.IpAddress.parseIp4("127.0.0.1", 0);
-    var server = try addr.listen(io, .{ .reuse_address = true });
-    defer server.deinit(io);
-    var server_task = try io.concurrent(serveLoop, .{ &server, io, &state });
-    defer {
-        state.release_stall.set(io);
-        server_task.cancel(io);
-    }
+    var server: TestServer = undefined;
+    try server.start(io, handler);
+    defer server.deinit();
 
     var client = matrix.HttpClient.init(allocator, io);
     defer client.deinit();
 
     var url_buf: [128]u8 = undefined;
-    const url = try makeUrl(&url_buf, server.socket.address.getPort(), "/to-stall");
+    const url = try server.url(&url_buf, "/to-stall");
     try std.testing.expectError(
         error.Timeout,
         client.get(allocator, url, .{
