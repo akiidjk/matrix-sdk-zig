@@ -1,0 +1,57 @@
+version: 2
+
+project_name: matrix-sdk-zig
+
+before:
+  hooks:
+    - zig build ci
+
+# matrix-sdk-zig is a Zig library package consumed via build.zig.zon / zig fetch,
+# so releases publish the source archive, checksums, and changelog without binaries.
+builds:
+  - skip: true
+
+source:
+  enabled: true
+  name_template: "{{ .ProjectName }}-{{ .Version }}"
+  format: tar.gz
+
+checksum:
+  name_template: "checksums.txt"
+  algorithm: sha256
+
+changelog:
+  sort: asc
+  use: github
+  filters:
+    exclude:
+      - "^docs:"
+      - "^test:"
+      - "^chore:"
+      - "Merge pull request"
+      - "Merge branch"
+  groups:
+    - title: Features
+      regexp: '^.*?feat(\([[:word:]]+\))??!?:.+$'
+      order: 0
+    - title: Bug Fixes
+      regexp: '^.*?fix(\([[:word:]]+\))??!?:.+$'
+      order: 1
+    - title: Performance
+      regexp: '^.*?perf(\([[:word:]]+\))??!?:.+$'
+      order: 2
+    - title: Other
+      order: 999
+
+release:
+  github:
+    owner: akiidjk
+    name: matrix-sdk-zig
+  draft: false
+  prerelease: auto
+  footer: |
+    ## Install with Zig
+
+    ```sh
+    zig fetch --save https://github.com/akiidjk/matrix-sdk-zig/archive/refs/tags/{{ .Tag }}.tar.gz
+    ```
