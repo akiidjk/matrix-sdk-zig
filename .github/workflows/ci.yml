@@ -2,7 +2,15 @@ name: CI
 on:
   push:
     branches: [main]
+    paths: &code
+      - 'src/**'
+      - 'tests/**'
+      - 'infra/**'
+      - 'build.zig'
+      - 'build.zig.zon'
+      - '.github/workflows/ci.yml'
   pull_request:
+    paths: *code
 permissions:
   contents: read
 
