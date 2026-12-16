@@ -1,6 +1,6 @@
 # Verification
 
-Run `zig build check` for formatting and compilation, `zig build test` for offline tests, and `zig build ci` in Debug and with `-Doptimize=ReleaseSafe` for both. Run `zig build test-unit` for inline SDK tests. The full offline suite also checks the public module from a separate consumer. It covers identifier boundaries, malformed events, ownership, extension preservation, allocation failures and JSON encoding.
+Run `zig build check` for formatting and compilation, `zig build test` for offline tests, and `zig build ci` in Debug and with `-Doptimize=ReleaseSafe` for both. Run `zig build test-unit` for inline SDK tests. The full offline suite also checks the public module from a separate consumer. It covers identifier boundaries, malformed events, ownership, extension preservation, allocation failures, JSON encoding, and deterministic loopback HTTP GET behavior (connection reuse, bounded fixed/chunked/gzip responses, non-2xx preservation, redirects, deadlines and cancellation).
 
 Run `zig build fuzz --fuzz=10000` for a bounded LLVM fuzz campaign on UserId. Plain `zig build test` exercises the seed corpus without mutation. The dedicated fuzz target selects LLVM because the native Debug backend produced an empty coverage table on Linux x86_64 with Zig 0.17.1.
 

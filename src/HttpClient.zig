@@ -1,0 +1,426 @@
+const std = @import("std");
+const HttpClient = @This();
+
+const max_redirect_location_bytes: usize = 8192;
+
+pub const default_max_body_bytes: usize = 1024 * 1024;
+pub const default_timeout: std.Io.Timeout = .{ .duration = .{ .raw = .fromSeconds(30), .clock = .awake } };
+
+client: std.http.Client,
+
+pub const RedirectPolicy = union(enum) {
+    /// Do not follow redirects; return the 3xx response to the caller.
+    none,
+    /// Follow HTTP 301, 302, 303, 307 and 308 redirects up to the given hop count.
+    /// Rejects https-to-http downgrades, non-HTTP(S) schemes, embedded credentials,
+    /// and missing, malformed or oversized Location headers.
+    follow: u8,
+};
+
+pub const GetOptions = struct {
+    max_body_bytes: usize = default_max_body_bytes,
+    timeout: std.Io.Timeout = default_timeout,
+    redirects: RedirectPolicy = .none,
+};
+
+pub const Response = struct {
+    status: u16,
+    body: []u8,
+    content_type: ?[]u8 = null,
+    location: ?[]u8 = null,
+    retry_after: ?[]u8 = null,
+
+    /// Releases all buffers owned by this response using the allocator passed to `get`.
+    pub fn deinit(self: *Response, allocator: std.mem.Allocator) void {
+        allocator.free(self.body);
+        if (self.content_type) |value| allocator.free(value);
+        if (self.location) |value| allocator.free(value);
+        if (self.retry_after) |value| allocator.free(value);
+        self.* = undefined;
+    }
+};
+
+pub const Error = error{
+    InvalidUrl,
+    UnsupportedScheme,
+    ConnectionFailed,
+    TlsFailed,
+    InvalidResponse,
+    TruncatedResponse,
+    ResponseTooLarge,
+    UnsupportedContentEncoding,
+    TooManyRedirects,
+    InvalidRedirect,
+    InsecureRedirect,
+    Timeout,
+    Canceled,
+    ConcurrencyUnavailable,
+    OutOfMemory,
+};
+
+/// `allocator` must be thread-safe; it backs the underlying connection pool and TLS state.
+/// Keep the returned `HttpClient` at a stable address while in use until `deinit`.
+pub fn init(allocator: std.mem.Allocator, io: std.Io) HttpClient {
+    return .{ .client = .{ .allocator = allocator, .io = io } };
+}
+
+/// Closes pooled connections and releases client resources.
+/// All in-flight requests must complete before calling `deinit`.
+pub fn deinit(self: *HttpClient) void {
+    self.client.deinit();
+    self.* = undefined;
+}
+
+/// Performs an HTTP GET against an explicit http:// or https:// URL.
+/// Returns a caller-owned `Response` for final HTTP statuses, including non-2xx responses.
+/// Enforces a total deadline across connection, redirects and body reading when `options.timeout != .none`.
+/// Timed requests require a concurrent `std.Io` implementation.
+pub fn get(
+    self: *HttpClient,
+    allocator: std.mem.Allocator,
+    url: []const u8,
+    options: GetOptions,
+) Error!Response {
+    const initial_uri = try parseAndValidateUri(url);
+    const io = self.client.io;
+    const deadline = options.timeout.toTimestamp(io) orelse {
+        return self.executeGet(allocator, initial_uri, options);
+    };
+    if (deadline.durationFromNow(io).raw.nanoseconds <= 0) return error.Timeout;
+
+    const Event = union(enum) {
+        request: Error!Response,
+        timer: std.Io.Cancelable!void,
+    };
+    var queue_buf: [2]Event = undefined;
+    var select = std.Io.Select(Event).init(io, &queue_buf);
+    defer while (select.cancel()) |remaining| switch (remaining) {
+        .request => |res| if (res) |resp| {
+            var owned = resp;
+            owned.deinit(allocator);
+        } else |_| {},
+        .timer => {},
+    };
+
+    try select.concurrent(.request, executeGet, .{ self, allocator, initial_uri, options });
+    try select.concurrent(.timer, waitDeadline, .{ deadline, io });
+
+    return switch (try select.await()) {
+        .request => |result| result,
+        .timer => error.Timeout,
+    };
+}
+
+fn waitDeadline(deadline: std.Io.Clock.Timestamp, io: std.Io) std.Io.Cancelable!void {
+    return deadline.wait(io);
+}
+
+fn executeGet(
+    self: *HttpClient,
+    allocator: std.mem.Allocator,
+    initial_uri: std.Uri,
+    options: GetOptions,
+) Error!Response {
+    var current_uri = initial_uri;
+    var redirect_storage: [max_redirect_location_bytes]u8 = undefined;
+    var aux_buf: []u8 = &redirect_storage;
+    var redirects_remaining: ?u8 = switch (options.redirects) {
+        .none => null,
+        .follow => |max_hops| max_hops,
+    };
+
+    while (true) {
+        var req = self.client.request(.GET, current_uri, .{
+            .redirect_behavior = .unhandled,
+            .keep_alive = true,
+            .headers = .{
+                // Transport never attaches implicit credentials from URL components.
+                .authorization = .omit,
+            },
+        }) catch |err| return mapRequestError(err);
+        defer req.deinit();
+        errdefer if (req.connection) |conn| {
+            conn.closing = true;
+        };
+
+        req.sendBodiless() catch return mapWriteError(req.connection);
+
+        var response = req.receiveHead(&.{}) catch |err| return mapReceiveHeadError(err, req.connection);
+        // Interim responses such as 103 precede the final response on this connection.
+        while (response.head.status.class() == .informational) {
+            if (response.head.status == .switching_protocols) return error.InvalidResponse;
+            response = req.receiveHead(&.{}) catch |err| return mapReceiveHeadError(err, req.connection);
+        }
+        const head = &response.head;
+
+        // RFC 9112 §6.3: close connections that send conflicting framing headers.
+        if (head.transfer_encoding != .none and head.content_length != null) {
+            if (req.connection) |conn| conn.closing = true;
+        }
+
+        const status_code: u16 = @backingInt(head.status);
+
+        if (redirects_remaining) |*remaining| {
+            if (isRedirectStatus(head.status)) {
+                if (remaining.* == 0) return error.TooManyRedirects;
+                const location = head.location orelse return error.InvalidRedirect;
+                const next_uri = try resolveRedirect(current_uri, location, &aux_buf);
+                // Reuse the connection only when the redirect body is explicitly empty;
+                // never drain an untrusted redirect payload.
+                if (head.transfer_encoding == .none and head.content_length == 0) {
+                    _ = response.reader(&.{});
+                } else if (req.connection) |conn| {
+                    conn.closing = true;
+                }
+                current_uri = next_uri;
+                remaining.* -= 1;
+                continue;
+            }
+        }
+
+        // Duplicate metadata before initializing the body reader, which invalidates `head` slices.
+        const content_type = if (head.content_type) |value| try allocator.dupe(u8, value) else null;
+        errdefer if (content_type) |value| allocator.free(value);
+
+        const location = if (head.location) |value| try allocator.dupe(u8, value) else null;
+        errdefer if (location) |value| allocator.free(value);
+
+        const retry_after = if (findHeader(head.*, "retry-after")) |value| try allocator.dupe(u8, value) else null;
+        errdefer if (retry_after) |value| allocator.free(value);
+
+        if (head.status == .no_content or head.status == .not_modified) {
+            req.reader.state = .ready;
+            return .{
+                .status = status_code,
+                .body = &.{},
+                .content_type = content_type,
+                .location = location,
+                .retry_after = retry_after,
+            };
+        }
+
+        const content_encoding = head.content_encoding;
+        const transfer_encoding = head.transfer_encoding;
+        const content_length = head.content_length;
+
+        if (content_encoding == .identity and transfer_encoding == .none) {
+            if (content_length) |len| {
+                if (len > options.max_body_bytes) return error.ResponseTooLarge;
+            }
+        }
+
+        const decompress_buf: []u8 = switch (content_encoding) {
+            .identity => &.{},
+            .deflate, .gzip => try allocator.alloc(u8, std.compress.flate.max_window_len),
+            .zstd => try allocator.alloc(u8, std.compress.zstd.default_window_len),
+            .compress => return error.UnsupportedContentEncoding,
+        };
+        defer if (decompress_buf.len != 0) allocator.free(decompress_buf);
+
+        var transfer_buf: [256]u8 = undefined;
+        var decompress: std.http.Decompress = .{ .none = undefined };
+        const body_reader = response.readerDecompressing(&transfer_buf, &decompress, decompress_buf);
+
+        const effective_limit = @min(options.max_body_bytes, std.math.maxInt(usize) - 2);
+        const body = body_reader.allocRemaining(allocator, .limited(effective_limit)) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.StreamTooLong => return error.ResponseTooLarge,
+            error.ReadFailed => return mapBodyReadError(&response, content_encoding, &decompress, req.connection),
+        };
+        errdefer allocator.free(body);
+
+        if (content_encoding == .identity and (content_length != null or transfer_encoding == .chunked) and req.reader.state != .ready) {
+            return error.TruncatedResponse;
+        }
+
+        return .{
+            .status = status_code,
+            .body = body,
+            .content_type = content_type,
+            .location = location,
+            .retry_after = retry_after,
+        };
+    }
+}
+
+fn parseAndValidateUri(url: []const u8) Error!std.Uri {
+    const parsed = std.Uri.parse(url) catch return error.InvalidUrl;
+    const scheme = normalizeHttpScheme(parsed.scheme) orelse return error.UnsupportedScheme;
+    if (parsed.user != null or parsed.password != null) return error.InvalidUrl;
+    var host_buf: [std.Io.net.HostName.max_len]u8 = undefined;
+    _ = std.Io.net.HostName.fromUri(parsed, &host_buf) catch return error.InvalidUrl;
+    var normalized = parsed;
+    normalized.scheme = scheme;
+    return normalized;
+}
+
+fn resolveRedirect(current: std.Uri, location: []const u8, aux_buf: *[]u8) Error!std.Uri {
+    if (location.len == 0 or location.len > aux_buf.*.len) return error.InvalidRedirect;
+    for (location) |byte| {
+        if (byte == 0 or byte == '\r' or byte == '\n') return error.InvalidRedirect;
+    }
+    @memcpy(aux_buf.*[0..location.len], location);
+    const next = current.resolveInPlace(location.len, aux_buf) catch return error.InvalidRedirect;
+    const next_scheme = normalizeHttpScheme(next.scheme) orelse return error.InvalidRedirect;
+    if (std.mem.eql(u8, current.scheme, "https") and std.mem.eql(u8, next_scheme, "http")) {
+        return error.InsecureRedirect;
+    }
+    if (next.user != null or next.password != null) return error.InvalidRedirect;
+    var host_buf: [std.Io.net.HostName.max_len]u8 = undefined;
+    _ = std.Io.net.HostName.fromUri(next, &host_buf) catch return error.InvalidRedirect;
+    var normalized = next;
+    normalized.scheme = next_scheme;
+    return normalized;
+}
+
+fn normalizeHttpScheme(scheme: []const u8) ?[]const u8 {
+    if (std.ascii.eqlIgnoreCase(scheme, "http")) return "http";
+    if (std.ascii.eqlIgnoreCase(scheme, "https")) return "https";
+    return null;
+}
+
+fn isRedirectStatus(status: std.http.Status) bool {
+    return switch (status) {
+        .moved_permanently,
+        .found,
+        .see_other,
+        .temporary_redirect,
+        .permanent_redirect,
+        => true,
+        else => false,
+    };
+}
+
+fn findHeader(head: std.http.Client.Response.Head, name: []const u8) ?[]const u8 {
+    var it = head.iterateHeaders();
+    while (it.next()) |header| {
+        if (std.ascii.eqlIgnoreCase(header.name, name)) return header.value;
+    }
+    return null;
+}
+
+fn mapRequestError(err: std.http.Client.RequestError) Error {
+    return switch (err) {
+        error.OutOfMemory => error.OutOfMemory,
+        error.Canceled => error.Canceled,
+        error.UnsupportedUriScheme => error.UnsupportedScheme,
+        error.UriMissingHost, error.InvalidHostName => error.InvalidUrl,
+        error.TlsInitializationFailed, error.CertificateBundleLoadFailure => error.TlsFailed,
+        else => error.ConnectionFailed,
+    };
+}
+
+fn mapWriteError(connection: ?*const std.http.Client.Connection) Error {
+    if (connection) |conn| {
+        if (conn.stream_writer.err) |err| {
+            if (err == error.Canceled) return error.Canceled;
+        }
+    }
+    return error.ConnectionFailed;
+}
+
+fn mapReceiveHeadError(
+    err: std.http.Client.Request.ReceiveHeadError,
+    connection: ?*const std.http.Client.Connection,
+) Error {
+    return switch (err) {
+        error.OutOfMemory => error.OutOfMemory,
+        error.Canceled => error.Canceled,
+        error.ReadFailed => mapReadError(connection),
+        error.WriteFailed => mapWriteError(connection),
+        error.HttpContentEncodingUnsupported => error.UnsupportedContentEncoding,
+        error.HttpRequestTruncated, error.HttpConnectionClosing, error.HttpChunkTruncated => error.TruncatedResponse,
+        error.HttpHeadersInvalid, error.HttpHeadersOversize, error.HttpChunkInvalid => error.InvalidResponse,
+        error.UnsupportedUriScheme => error.UnsupportedScheme,
+        error.TlsInitializationFailed, error.CertificateBundleLoadFailure => error.TlsFailed,
+        error.TooManyHttpRedirects => error.TooManyRedirects,
+        error.HttpRedirectLocationMissing,
+        error.HttpRedirectLocationOversize,
+        error.HttpRedirectLocationInvalid,
+        error.RedirectRequiresResend,
+        => error.InvalidRedirect,
+        else => error.ConnectionFailed,
+    };
+}
+
+fn mapBodyReadError(
+    response: *const std.http.Client.Response,
+    content_encoding: std.http.ContentEncoding,
+    decompress: *const std.http.Decompress,
+    connection: ?*const std.http.Client.Connection,
+) Error {
+    if (connection) |conn| {
+        if (conn.stream_reader.err) |err| {
+            if (err == error.Canceled) return error.Canceled;
+        }
+    }
+    if (response.bodyErr()) |body_err| {
+        return switch (body_err) {
+            error.HttpChunkTruncated => error.TruncatedResponse,
+            error.HttpChunkInvalid, error.HttpHeadersOversize => error.InvalidResponse,
+        };
+    }
+    if (content_encoding != .identity) {
+        switch (decompress.*) {
+            .flate => |flate| if (flate.err != null) return error.InvalidResponse,
+            .zstd => |zstd| if (zstd.err != null) return error.InvalidResponse,
+            .none => {},
+        }
+    }
+    return mapReadError(connection);
+}
+
+fn mapReadError(connection: ?*const std.http.Client.Connection) Error {
+    if (connection) |conn| {
+        if (conn.stream_reader.err) |err| {
+            return if (err == error.Canceled) error.Canceled else error.ConnectionFailed;
+        }
+        if (conn.protocol == .tls) return error.TlsFailed;
+    }
+    return error.InvalidResponse;
+}
+
+test "parseAndValidateUri normalizes HTTP(S) schemes and rejects credentials and other schemes" {
+    const uri = try parseAndValidateUri("HTTPS://Example.org:8448/_matrix/client/versions");
+    try std.testing.expectEqualStrings("https", uri.scheme);
+    try std.testing.expectEqual(@as(?u16, 8448), uri.port);
+
+    try std.testing.expectError(error.InvalidUrl, parseAndValidateUri(""));
+    try std.testing.expectError(error.InvalidUrl, parseAndValidateUri("http:///no-host"));
+    try std.testing.expectError(error.InvalidUrl, parseAndValidateUri("https://alice:secret@example.org/"));
+    try std.testing.expectError(error.UnsupportedScheme, parseAndValidateUri("ws://example.org/"));
+    try std.testing.expectError(error.UnsupportedScheme, parseAndValidateUri("ftp://example.org/"));
+}
+
+test "resolveRedirect blocks https-to-http downgrades, bad schemes and credentials" {
+    const https_base = try parseAndValidateUri("https://example.org/a/b");
+    var storage: [256]u8 = undefined;
+
+    {
+        var aux: []u8 = &storage;
+        const resolved = try resolveRedirect(https_base, "../c?x=1", &aux);
+        try std.testing.expectEqualStrings("https", resolved.scheme);
+        try std.testing.expectEqualStrings("/c", resolved.path.percent_encoded);
+        try std.testing.expectEqualStrings("x=1", resolved.query.?.percent_encoded);
+    }
+    {
+        var aux: []u8 = &storage;
+        try std.testing.expectError(error.InsecureRedirect, resolveRedirect(https_base, "http://example.org/downgrade", &aux));
+    }
+    {
+        var aux: []u8 = &storage;
+        try std.testing.expectError(error.InvalidRedirect, resolveRedirect(https_base, "wss://example.org/socket", &aux));
+    }
+    {
+        var aux: []u8 = &storage;
+        try std.testing.expectError(error.InvalidRedirect, resolveRedirect(https_base, "https://u:p@example.org/leak", &aux));
+    }
+    {
+        var aux: []u8 = &storage;
+        try std.testing.expectError(error.InvalidRedirect, resolveRedirect(https_base, "", &aux));
+    }
+    {
+        var aux: []u8 = storage[0..4];
+        try std.testing.expectError(error.InvalidRedirect, resolveRedirect(https_base, "/too-long-for-buffer", &aux));
+    }
+}
