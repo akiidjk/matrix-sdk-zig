@@ -154,12 +154,14 @@ pub const DiscoverOptions = struct {
     max_versions_bytes: usize = default_max_versions_bytes,
     timeout: std.Io.Timeout = HttpClient.default_timeout,
     well_known_redirects: HttpClient.RedirectPolicy = default_well_known_redirects,
+    retry: HttpClient.RetryPolicy = .none,
 };
 
 pub const ValidateOptions = struct {
     scheme_policy: SchemePolicy = .https_only,
     max_versions_bytes: usize = default_max_versions_bytes,
     timeout: std.Io.Timeout = HttpClient.default_timeout,
+    retry: HttpClient.RetryPolicy = .none,
 };
 
 pub const WellKnownUrlError = error{ InvalidServerName, OutOfMemory };
@@ -406,6 +408,7 @@ pub fn discover(
         .max_versions_bytes = options.max_versions_bytes,
         .timeout = overall_timeout,
         .well_known_redirects = options.well_known_redirects,
+        .retry = options.retry,
     });
 }
 
@@ -420,7 +423,7 @@ fn validateHomeserverWith(
         error.InvalidBaseUrl => return .{ .failed = .invalid_base_url },
         error.InsecureBaseUrl => return .{ .failed = .insecure_base_url },
     };
-    return verifyNormalizedHomeserverWith(transport, allocator, normalized, options.max_versions_bytes, options.timeout);
+    return verifyNormalizedHomeserverWith(transport, allocator, normalized, options.max_versions_bytes, options.timeout, options.retry);
 }
 
 fn verifyNormalizedHomeserverWith(
@@ -429,6 +432,7 @@ fn verifyNormalizedHomeserverWith(
     normalized_base_url: []u8,
     max_versions_bytes: usize,
     timeout: std.Io.Timeout,
+    retry: HttpClient.RetryPolicy,
 ) ValidateError!ValidationOutcome {
     var owned_base_url: ?[]u8 = normalized_base_url;
     defer if (owned_base_url) |url| allocator.free(url);
@@ -440,6 +444,7 @@ fn verifyNormalizedHomeserverWith(
         .max_body_bytes = max_versions_bytes,
         .timeout = timeout,
         .redirects = .none,
+        .retry = retry,
     }) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         error.Canceled => return error.Canceled,
@@ -480,6 +485,7 @@ fn discoverWith(
         .max_body_bytes = options.max_well_known_bytes,
         .timeout = options.timeout,
         .redirects = options.well_known_redirects,
+        .retry = options.retry,
     }) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         error.Canceled => return error.Canceled,
@@ -508,6 +514,7 @@ fn discoverWith(
         base_url,
         options.max_versions_bytes,
         options.timeout,
+        options.retry,
     );
     return switch (validation) {
         .valid => |homeserver| .{ .discovered = homeserver },
@@ -616,6 +623,7 @@ const StubTransport = struct {
     steps: []const StubStep,
     index: usize = 0,
     observed_timeouts: [2]?std.Io.Timeout = .{ null, null },
+    observed_retries: [2]?HttpClient.RetryPolicy = .{ null, null },
 
     fn get(
         self: *@This(),
@@ -627,6 +635,7 @@ const StubTransport = struct {
         const step = self.steps[self.index];
         if (self.index < self.observed_timeouts.len) {
             self.observed_timeouts[self.index] = options.timeout;
+            self.observed_retries[self.index] = options.retry;
         }
         self.index += 1;
 
@@ -667,12 +676,15 @@ test "discovery preserves the base path and shares a deadline across both reques
     };
     var stub: StubTransport = .{ .steps = &steps };
     const deadline = std.Io.Timeout.toDeadline(.{ .duration = .{ .raw = .fromSeconds(10), .clock = .awake } }, std.testing.io);
-    var outcome = try stub.discover(.{ .timeout = deadline });
+    const retry: HttpClient.RetryPolicy = .{ .max_retries = 2, .initial_delay_ms = 50, .max_delay_ms = 200 };
+    var outcome = try stub.discover(.{ .timeout = deadline, .retry = retry });
     defer outcome.deinit(std.testing.allocator);
 
     try std.testing.expectEqual(@as(usize, 2), stub.index);
     try std.testing.expect(std.meta.eql(deadline, stub.observed_timeouts[0].?));
     try std.testing.expect(std.meta.eql(deadline, stub.observed_timeouts[1].?));
+    try std.testing.expectEqual(retry, stub.observed_retries[0].?);
+    try std.testing.expectEqual(retry, stub.observed_retries[1].?);
     try std.testing.expectEqualStrings("https://matrix.example.org:8448/Sub/Path", outcome.discovered.base_url);
     try std.testing.expect(outcome.discovered.versions.supportsVersion("v1.19"));
     try std.testing.expect(outcome.discovered.versions.supportsUnstableFeature("org.matrix.msc1"));

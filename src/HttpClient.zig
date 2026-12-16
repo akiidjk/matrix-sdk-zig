@@ -1,5 +1,6 @@
 const std = @import("std");
 const HttpClient = @This();
+pub const RetryPolicy = @import("RetryPolicy.zig");
 
 const max_redirect_location_bytes: usize = 8192;
 
@@ -21,6 +22,7 @@ pub const GetOptions = struct {
     max_body_bytes: usize = default_max_body_bytes,
     timeout: std.Io.Timeout = default_timeout,
     redirects: RedirectPolicy = .none,
+    retry: RetryPolicy = .none,
 };
 
 pub const Response = struct {
@@ -73,7 +75,7 @@ pub fn deinit(self: *HttpClient) void {
 
 /// Performs an HTTP GET against an explicit http:// or https:// URL.
 /// Returns a caller-owned `Response` for final HTTP statuses, including non-2xx responses.
-/// Enforces a total deadline across connection, redirects and body reading when `options.timeout != .none`.
+/// Enforces a total deadline across attempts, redirects, body reading and retry waits when `options.timeout != .none`.
 /// Timed requests require a concurrent `std.Io` implementation.
 pub fn get(
     self: *HttpClient,
@@ -84,8 +86,9 @@ pub fn get(
     const initial_uri = try parseAndValidateUri(url);
     const io = self.client.io;
     const deadline = options.timeout.toTimestamp(io) orelse {
-        return self.executeGet(allocator, initial_uri, options);
+        return self.executeGet(allocator, initial_uri, options, null);
     };
+    io.checkCancel() catch return error.Canceled;
     if (deadline.durationFromNow(io).raw.nanoseconds <= 0) return error.Timeout;
 
     const Event = union(enum) {
@@ -102,7 +105,7 @@ pub fn get(
         .timer => {},
     };
 
-    try select.concurrent(.request, executeGet, .{ self, allocator, initial_uri, options });
+    try select.concurrent(.request, executeGet, .{ self, allocator, initial_uri, options, deadline });
     try select.concurrent(.timer, waitDeadline, .{ deadline, io });
 
     return switch (try select.await()) {
@@ -115,7 +118,72 @@ fn waitDeadline(deadline: std.Io.Clock.Timestamp, io: std.Io) std.Io.Cancelable!
     return deadline.wait(io);
 }
 
+fn nextRandomU64(io: std.Io) u64 {
+    var value: u64 = undefined;
+    io.random(std.mem.asBytes(&value));
+    return value;
+}
+
+fn sleepBeforeRetry(io: std.Io, deadline: ?std.Io.Clock.Timestamp, delay_ms: u64) Error!void {
+    io.checkCancel() catch return error.Canceled;
+    if (deadline) |dl| {
+        const remaining_ns = dl.durationFromNow(io).raw.nanoseconds;
+        if (remaining_ns <= 0) return error.Timeout;
+        const delay_ns = @as(i96, delay_ms) * std.time.ns_per_ms;
+        if (delay_ns >= remaining_ns) return error.Timeout;
+    }
+    if (delay_ms == 0) return;
+    try io.sleep(.fromMilliseconds(@intCast(delay_ms)), .awake);
+    try io.checkCancel();
+    if (deadline) |dl| {
+        if (dl.durationFromNow(io).raw.nanoseconds <= 0) return error.Timeout;
+    }
+}
+
 fn executeGet(
+    self: *HttpClient,
+    allocator: std.mem.Allocator,
+    initial_uri: std.Uri,
+    options: GetOptions,
+    deadline: ?std.Io.Clock.Timestamp,
+) Error!Response {
+    const io = self.client.io;
+    const policy = options.retry;
+    const operation: RetryPolicy.Operation = .{ .method = .GET, .repeatable_body = true };
+    var retries_used: u8 = 0;
+
+    while (true) {
+        var response = self.executeAttempt(allocator, initial_uri, options) catch |err| {
+            if (retries_used >= policy.max_retries or !policy.shouldRetryError(operation, err)) {
+                return err;
+            }
+            const delay_ms = policy.backoffDelayMs(retries_used, nextRandomU64(io));
+            try sleepBeforeRetry(io, deadline, delay_ms);
+            retries_used += 1;
+            continue;
+        };
+        if (retries_used >= policy.max_retries or !RetryPolicy.isRetryableStatus(response.status)) return response;
+
+        const now_epoch_ms = std.Io.Clock.real.now(io).toMilliseconds();
+        const decision = policy.decideResponse(
+            allocator,
+            operation,
+            retries_used,
+            response,
+            now_epoch_ms,
+            nextRandomU64(io),
+        ) catch |err| {
+            response.deinit(allocator);
+            return err;
+        };
+        if (decision == .return_response) return response;
+        response.deinit(allocator);
+        try sleepBeforeRetry(io, deadline, decision.retry);
+        retries_used += 1;
+    }
+}
+
+fn executeAttempt(
     self: *HttpClient,
     allocator: std.mem.Allocator,
     initial_uri: std.Uri,
@@ -154,7 +222,8 @@ fn executeGet(
         const head = &response.head;
 
         // RFC 9112 §6.3: close connections that send conflicting framing headers.
-        if (head.transfer_encoding != .none and head.content_length != null) {
+        // RFC 9110 §15.5.9: avoid pooling connections that returned 408 Request Timeout.
+        if ((head.transfer_encoding != .none and head.content_length != null) or head.status == .request_timeout) {
             if (req.connection) |conn| conn.closing = true;
         }
 
@@ -423,4 +492,33 @@ test "resolveRedirect blocks https-to-http downgrades, bad schemes and credentia
         var aux: []u8 = storage[0..4];
         try std.testing.expectError(error.InvalidRedirect, resolveRedirect(https_base, "/too-long-for-buffer", &aux));
     }
+}
+
+test "retry cannot start after a delayed wakeup" {
+    const Clock = struct {
+        elapsed: i96 = 0,
+        fn now(ptr: ?*anyopaque, _: std.Io.Clock) std.Io.Timestamp {
+            const clock: *@This() = @ptrCast(@alignCast(ptr.?));
+            return .{ .nanoseconds = clock.elapsed };
+        }
+        fn sleep(ptr: ?*anyopaque, _: std.Io.Timeout) std.Io.Cancelable!void {
+            const clock: *@This() = @ptrCast(@alignCast(ptr.?));
+            clock.elapsed += 200 * std.time.ns_per_ms;
+        }
+        fn cancelSleep(_: ?*anyopaque, _: std.Io.Timeout) std.Io.Cancelable!void {
+            return error.Canceled;
+        }
+        fn checkCancel(_: ?*anyopaque) std.Io.Cancelable!void {}
+    };
+    var clock = Clock{};
+    var table = std.testing.io.vtable.*;
+    table.now = Clock.now;
+    table.sleep = Clock.sleep;
+    table.checkCancel = Clock.checkCancel;
+    const io: std.Io = .{ .userdata = &clock, .vtable = &table };
+    const timeout: std.Io.Timeout = .{ .duration = .{ .raw = .fromMilliseconds(100), .clock = .awake } };
+    try std.testing.expectError(error.Timeout, sleepBeforeRetry(io, timeout.toTimestamp(io), 50));
+    table.sleep = Clock.cancelSleep;
+    try std.testing.expectError(error.Canceled, sleepBeforeRetry(io, timeout.toTimestamp(io), 50));
+    try std.testing.expectError(error.Canceled, sleepBeforeRetry(io, null, 50));
 }
