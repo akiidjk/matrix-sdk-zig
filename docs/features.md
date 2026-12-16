@@ -5,9 +5,9 @@ The offline protocol layer, raw HTTP GET transport and homeserver discovery are 
 | Capability | SDK | Evidence or limitation |
 | --- | --- | --- |
 | Module import and version | Experimental | Offline consumer test |
-| Identifiers, event envelopes and Matrix errors | Experimental | Offline fixtures and a Synapse error response |
-| Raw HTTP | Experimental | Loopback tests cover reuse, response limits, redirects, deadlines, cancellation and opt-in bounded retries (`RetryPolicy`: single attempt by default, `Retry-After` over `retry_after_ms`, jittered backoff, non-retry on TLS/validation/cancellation/unsafe operations). Timed requests require concurrent `std.Io`. IPv6 literals are unsupported. |
-| Homeserver discovery | Experimental | Offline fixtures, state-machine tests and loopback `/_matrix/client/versions` checks cover Matrix v1.19 `IGNORE`/`FAIL_PROMPT`/`FAIL_ERROR`, base-path preservation, opt-in loopback HTTP and forwarded `RetryPolicy`. Homeserver scope only (no identity server). IPv6 literals remain unsupported at transport. |
+| Identifiers, event envelopes and Matrix errors | Experimental | Offline fixtures and a local Synapse 401 `M_MISSING_TOKEN` probe |
+| Raw HTTP | Experimental | Loopback tests cover reuse, response limits, redirects, deadlines, cancellation and opt-in bounded retries. The local Synapse probe reuses one client for both requests. Timed requests require concurrent `std.Io`. IPv6 literals are unsupported. |
+| Homeserver discovery | Experimental | Offline tests cover Matrix v1.19 discovery outcomes, base paths and retry forwarding. Local Synapse covers explicit loopback HTTP validation. Live HTTPS discovery remains unverified. Identity servers are out of scope. |
 | Account sessions, sync, local history and outbox | Planned | M3–M6 |
 | Encryption and media | Planned | M7–M8, crypto ABI proof only |
 | Relations, communities, search, push and calls | Planned | M9–M11 |

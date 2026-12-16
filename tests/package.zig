@@ -134,6 +134,7 @@ test {
     _ = @import("http.zig");
     _ = @import("retry.zig");
     _ = @import("discovery.zig");
+    _ = @import("synapse.zig");
 }
 
 test "typed views distinguish omitted fields from null and reject byte arrays as strings" {
