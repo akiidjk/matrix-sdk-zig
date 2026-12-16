@@ -596,290 +596,246 @@ fn mapTransportError(err: HttpClient.Error) TransportFailure {
     };
 }
 
-test "discoverWith orchestrates HTTPS well-known and /_matrix/client/versions end to end" {
-    const allocator = std.testing.allocator;
+const StubStep = struct {
+    expected_url: []const u8 = "https://example.org/.well-known/matrix/client",
+    expected_redirects: HttpClient.RedirectPolicy = default_well_known_redirects,
+    result: union(enum) {
+        ok: struct { status: u16, body: []const u8, content_type: ?[]const u8 = null },
+        err: HttpClient.Error,
+    },
+};
+const StubTransport = struct {
+    const valid_well_known: StubStep = .{
+        .result = .{ .ok = .{ .status = 200, .body = "{\"m.homeserver\":{\"base_url\":\"https://hs.example.org\"}}" } },
+    };
 
-    const StubStep = struct {
-        expected_url: []const u8,
-        expected_redirects: HttpClient.RedirectPolicy,
-        result: union(enum) {
-            ok: struct { status: u16, body: []const u8, content_type: ?[]const u8 = null },
-            err: HttpClient.Error,
+    fn discover(self: *StubTransport, options: DiscoverOptions) !Outcome {
+        return discoverWith(self, std.testing.allocator, try ServerName.parse("example.org"), options);
+    }
+
+    steps: []const StubStep,
+    index: usize = 0,
+    observed_timeouts: [2]?std.Io.Timeout = .{ null, null },
+
+    fn get(
+        self: *@This(),
+        alloc: std.mem.Allocator,
+        url: []const u8,
+        options: HttpClient.GetOptions,
+    ) HttpClient.Error!HttpClient.Response {
+        if (self.index >= self.steps.len) return error.ConnectionFailed;
+        const step = self.steps[self.index];
+        if (self.index < self.observed_timeouts.len) {
+            self.observed_timeouts[self.index] = options.timeout;
+        }
+        self.index += 1;
+
+        if (!std.mem.eql(u8, step.expected_url, url)) return error.InvalidUrl;
+        if (!std.meta.eql(step.expected_redirects, options.redirects)) return error.InvalidRedirect;
+
+        return switch (step.result) {
+            .err => |e| e,
+            .ok => |ok| blk: {
+                if (ok.body.len > options.max_body_bytes) return error.ResponseTooLarge;
+                const body = try alloc.dupe(u8, ok.body);
+                errdefer alloc.free(body);
+                const ct = if (ok.content_type) |val| try alloc.dupe(u8, val) else null;
+                break :blk .{ .status = ok.status, .body = body, .content_type = ct };
+            },
+        };
+    }
+};
+
+test "discovery preserves the base path and shares a deadline across both requests" {
+    const steps = [_]StubStep{
+        .{
+            .result = .{ .ok = .{
+                .status = 200,
+                .content_type = "text/plain",
+                .body = "{\"m.homeserver\":{\"base_url\":\"https://Matrix.Example.org:8448/Sub/Path/\"}}",
+            } },
+        },
+        .{
+            .expected_url = "https://matrix.example.org:8448/Sub/Path/_matrix/client/versions",
+            .expected_redirects = .none,
+            .result = .{ .ok = .{
+                .status = 200,
+                .content_type = "application/json",
+                .body = "{\"versions\":[\"v1.19\"],\"unstable_features\":{\"org.matrix.msc1\":true}}",
+            } },
         },
     };
-    const StubTransport = struct {
-        steps: []const StubStep,
-        index: usize = 0,
-        observed_timeouts: [2]?std.Io.Timeout = .{ null, null },
+    var stub: StubTransport = .{ .steps = &steps };
+    const deadline = std.Io.Timeout.toDeadline(.{ .duration = .{ .raw = .fromSeconds(10), .clock = .awake } }, std.testing.io);
+    var outcome = try stub.discover(.{ .timeout = deadline });
+    defer outcome.deinit(std.testing.allocator);
 
-        fn get(
-            self: *@This(),
-            alloc: std.mem.Allocator,
-            url: []const u8,
-            options: HttpClient.GetOptions,
-        ) HttpClient.Error!HttpClient.Response {
-            if (self.index >= self.steps.len) return error.ConnectionFailed;
-            const step = self.steps[self.index];
-            if (self.index < self.observed_timeouts.len) {
-                self.observed_timeouts[self.index] = options.timeout;
-            }
-            self.index += 1;
+    try std.testing.expectEqual(@as(usize, 2), stub.index);
+    try std.testing.expect(std.meta.eql(deadline, stub.observed_timeouts[0].?));
+    try std.testing.expect(std.meta.eql(deadline, stub.observed_timeouts[1].?));
+    try std.testing.expectEqualStrings("https://matrix.example.org:8448/Sub/Path", outcome.discovered.base_url);
+    try std.testing.expect(outcome.discovered.versions.supportsVersion("v1.19"));
+    try std.testing.expect(outcome.discovered.versions.supportsUnstableFeature("org.matrix.msc1"));
+}
 
-            if (!std.mem.eql(u8, step.expected_url, url)) return error.InvalidUrl;
-            if (!std.meta.eql(step.expected_redirects, options.redirects)) return error.InvalidRedirect;
+test "discovery ignores well-known 404 without checking versions" {
+    const steps = [_]StubStep{.{
+        .result = .{ .ok = .{ .status = 404, .body = "not found" } },
+    }};
+    var stub: StubTransport = .{ .steps = &steps };
+    var outcome = try stub.discover(.{});
+    defer outcome.deinit(std.testing.allocator);
+    try std.testing.expectEqual(@as(usize, 1), stub.index);
+    try std.testing.expectEqual(Outcome.ignore, outcome);
+}
 
-            return switch (step.result) {
-                .err => |e| e,
-                .ok => |ok| blk: {
-                    if (ok.body.len > options.max_body_bytes) return error.ResponseTooLarge;
-                    const body = try alloc.dupe(u8, ok.body);
-                    errdefer alloc.free(body);
-                    const ct = if (ok.content_type) |val| try alloc.dupe(u8, val) else null;
-                    break :blk .{ .status = ok.status, .body = body, .content_type = ct };
-                },
-            };
-        }
+test "discovery prompts on an insecure well-known redirect" {
+    const steps = [_]StubStep{.{
+        .result = .{ .err = error.InsecureRedirect },
+    }};
+    var stub: StubTransport = .{ .steps = &steps };
+    var outcome = try stub.discover(.{});
+    defer outcome.deinit(std.testing.allocator);
+    try std.testing.expectEqual(@as(usize, 1), stub.index);
+    try std.testing.expectEqual(Outcome{ .fail_prompt = .{ .transport = .insecure_redirect } }, outcome);
+}
+
+test "discovery rejects a plaintext homeserver URL" {
+    const steps = [_]StubStep{.{
+        .result = .{ .ok = .{ .status = 200, .body = "{\"m.homeserver\":{\"base_url\":\"http://matrix.example.org\"}}" } },
+    }};
+    var stub: StubTransport = .{ .steps = &steps };
+    var outcome = try stub.discover(.{});
+    defer outcome.deinit(std.testing.allocator);
+    try std.testing.expectEqual(@as(usize, 1), stub.index);
+    try std.testing.expectEqual(Outcome{ .fail_error = .insecure_base_url }, outcome);
+}
+
+test "discovery retains the versions HTTP failure status" {
+    const steps = [_]StubStep{
+        StubTransport.valid_well_known,
+        .{
+            .expected_url = "https://hs.example.org/_matrix/client/versions",
+            .expected_redirects = .none,
+            .result = .{ .ok = .{ .status = 503, .body = "unavailable" } },
+        },
     };
+    var stub: StubTransport = .{ .steps = &steps };
+    var outcome = try stub.discover(.{});
+    defer outcome.deinit(std.testing.allocator);
+    try std.testing.expectEqual(@as(usize, 2), stub.index);
+    try std.testing.expectEqual(Outcome{ .fail_error = .{ .http_status = 503 } }, outcome);
+}
 
-    const server = try ServerName.parse("example.org");
+test "discovery reports a TLS failure during versions validation" {
+    const steps = [_]StubStep{
+        StubTransport.valid_well_known,
+        .{
+            .expected_url = "https://hs.example.org/_matrix/client/versions",
+            .expected_redirects = .none,
+            .result = .{ .err = error.TlsFailed },
+        },
+    };
+    var stub: StubTransport = .{ .steps = &steps };
+    var outcome = try stub.discover(.{});
+    defer outcome.deinit(std.testing.allocator);
+    try std.testing.expectEqual(Outcome{ .fail_error = .{ .transport = .tls_failed } }, outcome);
+}
 
-    // 1. Happy path: text/plain well-known with base path -> verifies /_matrix/client/versions preserving path
-    {
-        const steps = [_]StubStep{
-            .{
-                .expected_url = "https://example.org/.well-known/matrix/client",
-                .expected_redirects = default_well_known_redirects,
-                .result = .{ .ok = .{
-                    .status = 200,
-                    .content_type = "text/plain",
-                    .body = "{\"m.homeserver\":{\"base_url\":\"https://Matrix.Example.org:8448/Sub/Path/\"}}",
-                } },
-            },
-            .{
-                .expected_url = "https://matrix.example.org:8448/Sub/Path/_matrix/client/versions",
-                .expected_redirects = .none,
-                .result = .{ .ok = .{
-                    .status = 200,
-                    .content_type = "application/json",
-                    .body = "{\"versions\":[\"v1.19\"],\"unstable_features\":{\"org.matrix.msc1\":true}}",
-                } },
-            },
-        };
-        var stub: StubTransport = .{ .steps = &steps };
-        const deadline = std.Io.Timeout.toDeadline(.{ .duration = .{ .raw = .fromSeconds(10), .clock = .awake } }, std.testing.io);
-        var outcome = try discoverWith(&stub, allocator, server, .{ .timeout = deadline });
-        defer outcome.deinit(allocator);
+test "discovery propagates cancellation during well-known lookup" {
+    const steps = [_]StubStep{.{
+        .result = .{ .err = error.Canceled },
+    }};
+    var stub: StubTransport = .{ .steps = &steps };
+    try std.testing.expectError(error.Canceled, stub.discover(.{}));
+}
 
-        try std.testing.expectEqual(@as(usize, 2), stub.index);
-        try std.testing.expect(std.meta.eql(deadline, stub.observed_timeouts[0].?));
-        try std.testing.expect(std.meta.eql(deadline, stub.observed_timeouts[1].?));
-        try std.testing.expectEqualStrings("https://matrix.example.org:8448/Sub/Path", outcome.discovered.base_url);
-        try std.testing.expect(outcome.discovered.versions.supportsVersion("v1.19"));
-        try std.testing.expect(outcome.discovered.versions.supportsUnstableFeature("org.matrix.msc1"));
-    }
-
-    // 2. Well-known 404 -> IGNORE without querying versions
-    {
-        const steps = [_]StubStep{.{
-            .expected_url = "https://example.org/.well-known/matrix/client",
-            .expected_redirects = default_well_known_redirects,
-            .result = .{ .ok = .{ .status = 404, .body = "not found" } },
-        }};
-        var stub: StubTransport = .{ .steps = &steps };
-        var outcome = try discoverWith(&stub, allocator, server, .{});
-        defer outcome.deinit(allocator);
-        try std.testing.expectEqual(@as(usize, 1), stub.index);
-        try std.testing.expectEqual(Outcome.ignore, outcome);
-    }
-
-    // 3. Well-known insecure redirect -> FAIL_PROMPT without querying versions
-    {
-        const steps = [_]StubStep{.{
-            .expected_url = "https://example.org/.well-known/matrix/client",
-            .expected_redirects = default_well_known_redirects,
-            .result = .{ .err = error.InsecureRedirect },
-        }};
-        var stub: StubTransport = .{ .steps = &steps };
-        var outcome = try discoverWith(&stub, allocator, server, .{});
-        defer outcome.deinit(allocator);
-        try std.testing.expectEqual(@as(usize, 1), stub.index);
-        try std.testing.expectEqual(Outcome{ .fail_prompt = .{ .transport = .insecure_redirect } }, outcome);
-    }
-
-    // 4. Well-known plaintext HTTP base_url -> FAIL_ERROR without querying versions
-    {
-        const steps = [_]StubStep{.{
-            .expected_url = "https://example.org/.well-known/matrix/client",
-            .expected_redirects = default_well_known_redirects,
-            .result = .{ .ok = .{ .status = 200, .body = "{\"m.homeserver\":{\"base_url\":\"http://matrix.example.org\"}}" } },
-        }};
-        var stub: StubTransport = .{ .steps = &steps };
-        var outcome = try discoverWith(&stub, allocator, server, .{});
-        defer outcome.deinit(allocator);
-        try std.testing.expectEqual(@as(usize, 1), stub.index);
-        try std.testing.expectEqual(Outcome{ .fail_error = .insecure_base_url }, outcome);
-    }
-
-    // 5. Versions HTTP 503 -> FAIL_ERROR preserving status
-    {
-        const steps = [_]StubStep{
-            .{
-                .expected_url = "https://example.org/.well-known/matrix/client",
-                .expected_redirects = default_well_known_redirects,
-                .result = .{ .ok = .{ .status = 200, .body = "{\"m.homeserver\":{\"base_url\":\"https://hs.example.org\"}}" } },
-            },
-            .{
-                .expected_url = "https://hs.example.org/_matrix/client/versions",
-                .expected_redirects = .none,
-                .result = .{ .ok = .{ .status = 503, .body = "unavailable" } },
-            },
-        };
-        var stub: StubTransport = .{ .steps = &steps };
-        var outcome = try discoverWith(&stub, allocator, server, .{});
-        defer outcome.deinit(allocator);
-        try std.testing.expectEqual(@as(usize, 2), stub.index);
-        try std.testing.expectEqual(Outcome{ .fail_error = .{ .http_status = 503 } }, outcome);
-    }
-
-    // 6. Versions TLS failure -> FAIL_ERROR preserving transport failure
-    {
-        const steps = [_]StubStep{
-            .{
-                .expected_url = "https://example.org/.well-known/matrix/client",
-                .expected_redirects = default_well_known_redirects,
-                .result = .{ .ok = .{ .status = 200, .body = "{\"m.homeserver\":{\"base_url\":\"https://hs.example.org\"}}" } },
-            },
-            .{
-                .expected_url = "https://hs.example.org/_matrix/client/versions",
-                .expected_redirects = .none,
-                .result = .{ .err = error.TlsFailed },
-            },
-        };
-        var stub: StubTransport = .{ .steps = &steps };
-        var outcome = try discoverWith(&stub, allocator, server, .{});
-        defer outcome.deinit(allocator);
-        try std.testing.expectEqual(Outcome{ .fail_error = .{ .transport = .tls_failed } }, outcome);
-    }
-
-    // 7. Cancellation and concurrency errors propagate directly from either step
-    {
-        const steps = [_]StubStep{.{
-            .expected_url = "https://example.org/.well-known/matrix/client",
-            .expected_redirects = default_well_known_redirects,
+test "discovery propagates cancellation during versions validation" {
+    const steps = [_]StubStep{
+        StubTransport.valid_well_known,
+        .{
+            .expected_url = "https://hs.example.org/_matrix/client/versions",
+            .expected_redirects = .none,
             .result = .{ .err = error.Canceled },
-        }};
-        var stub: StubTransport = .{ .steps = &steps };
-        try std.testing.expectError(error.Canceled, discoverWith(&stub, allocator, server, .{}));
-    }
-    {
-        const steps = [_]StubStep{
-            .{
-                .expected_url = "https://example.org/.well-known/matrix/client",
-                .expected_redirects = default_well_known_redirects,
-                .result = .{ .ok = .{ .status = 200, .body = "{\"m.homeserver\":{\"base_url\":\"https://hs.example.org\"}}" } },
-            },
-            .{
-                .expected_url = "https://hs.example.org/_matrix/client/versions",
-                .expected_redirects = .none,
-                .result = .{ .err = error.Canceled },
-            },
-        };
-        var stub: StubTransport = .{ .steps = &steps };
-        try std.testing.expectError(error.Canceled, discoverWith(&stub, allocator, server, .{}));
-    }
-    {
-        const steps = [_]StubStep{
-            .{
-                .expected_url = "https://example.org/.well-known/matrix/client",
-                .expected_redirects = default_well_known_redirects,
-                .result = .{ .ok = .{ .status = 200, .body = "{\"m.homeserver\":{\"base_url\":\"https://hs.example.org\"}}" } },
-            },
-            .{
-                .expected_url = "https://hs.example.org/_matrix/client/versions",
-                .expected_redirects = .none,
-                .result = .{ .err = error.ConcurrencyUnavailable },
-            },
-        };
-        var stub: StubTransport = .{ .steps = &steps };
-        try std.testing.expectError(error.ConcurrencyUnavailable, discoverWith(&stub, allocator, server, .{}));
-    }
+        },
+    };
+    var stub: StubTransport = .{ .steps = &steps };
+    try std.testing.expectError(error.Canceled, stub.discover(.{}));
+}
 
-    // 8. Well-known and versions ResponseTooLarge map to FAIL_PROMPT and FAIL_ERROR respectively
-    {
-        const steps = [_]StubStep{.{
-            .expected_url = "https://example.org/.well-known/matrix/client",
-            .expected_redirects = default_well_known_redirects,
+test "discovery propagates unavailable concurrency" {
+    const steps = [_]StubStep{
+        StubTransport.valid_well_known,
+        .{
+            .expected_url = "https://hs.example.org/_matrix/client/versions",
+            .expected_redirects = .none,
+            .result = .{ .err = error.ConcurrencyUnavailable },
+        },
+    };
+    var stub: StubTransport = .{ .steps = &steps };
+    try std.testing.expectError(error.ConcurrencyUnavailable, stub.discover(.{}));
+}
+
+test "discovery prompts on oversized well-known data" {
+    const steps = [_]StubStep{.{
+        .result = .{ .err = error.ResponseTooLarge },
+    }};
+    var stub: StubTransport = .{ .steps = &steps };
+    var outcome = try stub.discover(.{});
+    defer outcome.deinit(std.testing.allocator);
+    try std.testing.expectEqual(Outcome{ .fail_prompt = .response_too_large }, outcome);
+}
+
+test "discovery rejects oversized versions data" {
+    const steps = [_]StubStep{
+        StubTransport.valid_well_known,
+        .{
+            .expected_url = "https://hs.example.org/_matrix/client/versions",
+            .expected_redirects = .none,
             .result = .{ .err = error.ResponseTooLarge },
-        }};
-        var stub: StubTransport = .{ .steps = &steps };
-        var outcome = try discoverWith(&stub, allocator, server, .{});
-        defer outcome.deinit(allocator);
-        try std.testing.expectEqual(Outcome{ .fail_prompt = .response_too_large }, outcome);
-    }
-    {
-        const steps = [_]StubStep{
-            .{
-                .expected_url = "https://example.org/.well-known/matrix/client",
-                .expected_redirects = default_well_known_redirects,
-                .result = .{ .ok = .{ .status = 200, .body = "{\"m.homeserver\":{\"base_url\":\"https://hs.example.org\"}}" } },
-            },
-            .{
-                .expected_url = "https://hs.example.org/_matrix/client/versions",
-                .expected_redirects = .none,
-                .result = .{ .err = error.ResponseTooLarge },
-            },
-        };
-        var stub: StubTransport = .{ .steps = &steps };
-        var outcome = try discoverWith(&stub, allocator, server, .{});
-        defer outcome.deinit(allocator);
-        try std.testing.expectEqual(Outcome{ .fail_error = .response_too_large }, outcome);
-    }
+        },
+    };
+    var stub: StubTransport = .{ .steps = &steps };
+    var outcome = try stub.discover(.{});
+    defer outcome.deinit(std.testing.allocator);
+    try std.testing.expectEqual(Outcome{ .fail_error = .response_too_large }, outcome);
+}
 
-    // 9. Versions invalid schema and timeout map to FAIL_ERROR
-    {
-        const steps = [_]StubStep{
-            .{
-                .expected_url = "https://example.org/.well-known/matrix/client",
-                .expected_redirects = default_well_known_redirects,
-                .result = .{ .ok = .{ .status = 200, .body = "{\"m.homeserver\":{\"base_url\":\"https://hs.example.org\"}}" } },
-            },
-            .{
-                .expected_url = "https://hs.example.org/_matrix/client/versions",
-                .expected_redirects = .none,
-                .result = .{ .ok = .{ .status = 200, .body = "{\"versions\":[]}" } },
-            },
-        };
-        var stub: StubTransport = .{ .steps = &steps };
-        var outcome = try discoverWith(&stub, allocator, server, .{});
-        defer outcome.deinit(allocator);
-        try std.testing.expectEqual(Outcome{ .fail_error = .invalid_versions }, outcome);
-    }
-    {
-        const steps = [_]StubStep{
-            .{
-                .expected_url = "https://example.org/.well-known/matrix/client",
-                .expected_redirects = default_well_known_redirects,
-                .result = .{ .ok = .{ .status = 200, .body = "{\"m.homeserver\":{\"base_url\":\"https://hs.example.org\"}}" } },
-            },
-            .{
-                .expected_url = "https://hs.example.org/_matrix/client/versions",
-                .expected_redirects = .none,
-                .result = .{ .err = error.Timeout },
-            },
-        };
-        var stub: StubTransport = .{ .steps = &steps };
-        var outcome = try discoverWith(&stub, allocator, server, .{});
-        defer outcome.deinit(allocator);
-        try std.testing.expectEqual(Outcome{ .fail_error = .{ .transport = .timeout } }, outcome);
-    }
+test "discovery rejects an invalid versions schema" {
+    const steps = [_]StubStep{
+        StubTransport.valid_well_known,
+        .{
+            .expected_url = "https://hs.example.org/_matrix/client/versions",
+            .expected_redirects = .none,
+            .result = .{ .ok = .{ .status = 200, .body = "{\"versions\":[]}" } },
+        },
+    };
+    var stub: StubTransport = .{ .steps = &steps };
+    var outcome = try stub.discover(.{});
+    defer outcome.deinit(std.testing.allocator);
+    try std.testing.expectEqual(Outcome{ .fail_error = .invalid_versions }, outcome);
+}
 
-    // 10. Allocation failures clean up across the full two-step discovery flow
-    try std.testing.checkAllAllocationFailures(allocator, struct {
+test "discovery reports a versions timeout" {
+    const steps = [_]StubStep{
+        StubTransport.valid_well_known,
+        .{
+            .expected_url = "https://hs.example.org/_matrix/client/versions",
+            .expected_redirects = .none,
+            .result = .{ .err = error.Timeout },
+        },
+    };
+    var stub: StubTransport = .{ .steps = &steps };
+    var outcome = try stub.discover(.{});
+    defer outcome.deinit(std.testing.allocator);
+    try std.testing.expectEqual(Outcome{ .fail_error = .{ .transport = .timeout } }, outcome);
+}
+
+test "discovery releases both responses on allocation failure" {
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, struct {
         fn run(failing: std.mem.Allocator) !void {
             const steps = [_]StubStep{
                 .{
-                    .expected_url = "https://example.org/.well-known/matrix/client",
-                    .expected_redirects = default_well_known_redirects,
                     .result = .{ .ok = .{ .status = 200, .body = "{\"m.homeserver\":{\"base_url\":\"https://hs.example.org/p/\"}}" } },
                 },
                 .{
