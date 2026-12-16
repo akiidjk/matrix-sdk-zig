@@ -1,0 +1,21 @@
+server_name: matrix.test
+report_stats: false
+suppress_key_server_warning: true
+trusted_key_servers: []
+federation_domain_whitelist: []
+enable_registration: false
+signing_key_path: /data/matrix.test.signing.key
+media_store_path: /data/media_store
+listeners:
+  - port: 8008
+    type: http
+    tls: false
+    bind_addresses: ["0.0.0.0"]
+    resources:
+      - names: [client]
+database:
+  name: psycopg2
+  args:
+    host: database
+    user: synapse
+    database: synapse

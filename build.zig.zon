@@ -1,0 +1,7 @@
+.{
+    .name = .matrix_sdk,
+    .version = "0.1.0-dev",
+    .minimum_zig_version = "0.17.0",
+    .paths = .{ "build.zig", "build.zig.zon", "src", "tests", "infra", "LICENSE", "README.md" },
+    .fingerprint = 0x2717062b73285143,
+}

@@ -1,0 +1,17 @@
+# SDK architecture
+
+M0 exposes package metadata. The boundaries below guide subsequent increments. See [principles](docs/philosophy.md) and [ADR 1](docs/adr/001-boundaries.md).
+
+## Public layers
+
+- Protocol owns typed identifiers, event envelopes, tagged content and endpoint codecs. Decode content lazily when useful. Preserve valid unknown extensions, isolate malformed input, and keep borrowed bytes alive. No network or storage.
+- Raw client adds discovery, authentication and HTTP. Use caller-supplied std.Io and a reusable std.http.Client with a thread-safe allocator. Preserve HTTP status, Matrix errcode and relevant metadata separately from local errors. Discover supported login flows, including OAuth, SSO, legacy login and existing tokens.
+- Client owns one account and device session. Serialize state mutations and run independent work concurrently. Expose bounded, cancellable updates and coherent snapshots for lagging consumers. Never call subscribers under internal locks. Distinguish SDK support, build options, server capabilities, permissions and experiments.
+
+## Recovery
+
+Start with stable /sync. Validate each batch, process device messages, persist events, room state, account data and next_batch in one transaction, then publish. Record gaps from limited timelines. Reopening after failure must expose a coherent checkpoint. Prove replay across the separate crypto store before enabling encrypted sessions.
+
+The timeline reconciles local echoes with remote events, applies relations and redactions, and tracks receipts. Persist the outbox per device. Reuse a transaction ID only for the same operation. Respect Retry-After, jitter and deadlines. Retry only when both the operation and its body are safe to repeat. Cancellation interrupts backoff.
+
+Use in-memory storage for transient clients and SQLite for persistent accounts. Version migrations, test interrupted writes and refuse incompatible downgrades. Never reset keys implicitly. Let the caller supply a secret store. Decide local history, search index and attachment protection before storing decrypted data. Stream authenticated media with progress, cancellation, integrity checks and bounded eviction.
