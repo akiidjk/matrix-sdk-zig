@@ -2,12 +2,18 @@ version: 2
 
 project_name: matrix-sdk-zig
 
+report_sizes: true
+
+metadata:
+  mod_timestamp: "{{ .CommitTimestamp }}"
+
 before:
   hooks:
     - zig build ci
 
 # matrix-sdk-zig is a Zig library package consumed via build.zig.zon / zig fetch,
-# so releases publish the source archive, checksums, and changelog without binaries.
+# so releases publish the reproducible source archive, checksums, and changelog
+# without precompiled binaries.
 builds:
   - skip: true
 
@@ -20,38 +26,87 @@ checksum:
   name_template: "checksums.txt"
   algorithm: sha256
 
+snapshot:
+  version_template: "{{ incpatch .Version }}-next"
+
 changelog:
   sort: asc
   use: github
+  abbrev: 7
   filters:
     exclude:
-      - "^docs:"
-      - "^test:"
-      - "^chore:"
-      - "Merge pull request"
-      - "Merge branch"
+      - "^docs(\\(.*\\))?:"
+      - "^test(\\(.*\\))?:"
+      - "^chore(\\(.*\\))?:"
+      - "^ci(\\(.*\\))?:"
+      - "^style(\\(.*\\))?:"
+      - "^Merge pull request"
+      - "^Merge branch"
+      - "^Revert"
   groups:
-    - title: Features
-      regexp: '^.*?feat(\([[:word:]]+\))??!?:.+$'
+    - title: "Breaking Changes"
+      regexp: '^.*?(\([[:word:]-]+\))?!:.+$'
       order: 0
-    - title: Bug Fixes
-      regexp: '^.*?fix(\([[:word:]]+\))??!?:.+$'
+    - title: "Security"
+      regexp: '^.*?sec(\([[:word:]-]+\))?:.+$'
       order: 1
-    - title: Performance
-      regexp: '^.*?perf(\([[:word:]]+\))??!?:.+$'
+    - title: "Features"
+      regexp: '^.*?feat(\([[:word:]-]+\))?:.+$'
       order: 2
-    - title: Other
+    - title: "Bug Fixes"
+      regexp: '^.*?fix(\([[:word:]-]+\))?:.+$'
+      order: 3
+    - title: "Performance"
+      regexp: '^.*?perf(\([[:word:]-]+\))?:.+$'
+      order: 4
+    - title: "Refactoring"
+      regexp: '^.*?refactor(\([[:word:]-]+\))?:.+$'
+      order: 5
+    - title: "Dependencies & Build"
+      regexp: '^.*?(build|deps)(\([[:word:]-]+\))?:.+$'
+      order: 6
+    - title: "Other Changes"
       order: 999
 
 release:
   github:
     owner: akiidjk
     name: matrix-sdk-zig
+  name_template: "v{{ .Version }}"
   draft: false
   prerelease: auto
+  mode: replace
+  header: |
+    ## matrix-sdk-zig {{ .Tag }}
+
+    Zig Matrix client SDK library package.
+
+    > **Zig compatibility:** Tested with Zig `0.17.x`.
   footer: |
-    ## Install with Zig
+    ---
+
+    ### Install with Zig
 
     ```sh
     zig fetch --save https://github.com/akiidjk/matrix-sdk-zig/archive/refs/tags/{{ .Tag }}.tar.gz
     ```
+
+    ### Verify Integrity & Provenance
+
+    Verify the SHA-256 checksum of the release archive:
+
+    ```sh
+    sha256sum -c checksums.txt --ignore-missing
+    ```
+
+    Verify the GitHub SLSA build provenance attestation (requires [GitHub CLI](https://cli.github.com/)):
+
+    ```sh
+    gh attestation verify {{ .ProjectName }}-{{ .Version }}.tar.gz --repo akiidjk/matrix-sdk-zig
+    ```
+
+    ### Resources
+
+    - [Changelog](https://github.com/akiidjk/matrix-sdk-zig/blob/{{ .Tag }}/CHANGELOG.md)
+    - [Security Policy](https://github.com/akiidjk/matrix-sdk-zig/blob/{{ .Tag }}/SECURITY.md)
+    - [Issues & Discussions](https://github.com/akiidjk/matrix-sdk-zig/issues)
