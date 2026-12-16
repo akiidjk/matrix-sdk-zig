@@ -1,0 +1,30 @@
+# Verification
+
+Run `zig build check` for formatting and compilation, `zig build test` for offline tests, and `zig build ci` in Debug and with `-Doptimize=ReleaseSafe` for both. The M0 test imports the module as a consumer and checks version round-tripping.
+
+## Disposable homeserver
+
+Run `zig build test-integration` on Linux with Docker Compose v2 or newer, sh, OpenSSL, curl and Python 3. This separate CI check starts digest-pinned PostgreSQL 18.6 and Synapse 1.167.0, checks the advertised client versions from the host, provisions two non-admin accounts and removes only its own project and volumes on exit. This verifies infrastructure. Protocol tests start with M1.
+
+For persistent local debugging, run these from the root in one shell, keeping the same private password for subsequent restarts.
+
+```sh
+export POSTGRES_PASSWORD="$(openssl rand -hex 32)"
+docker compose -f infra/synapse/compose.yml -p matrix-local up -d --wait
+docker compose -f infra/synapse/compose.yml -p matrix-local port synapse 8008
+docker compose -f infra/synapse/compose.yml -p matrix-local down
+```
+
+Only loopback HTTP is published on a dynamic port. The database is private to Compose. Use synthetic data. Never use this configuration for deployment. Live tests require a separately authorized TLS homeserver, isolated users, devices, private rooms, run IDs and cleanup. Do not send live credentials to fork builds. Destructive and load tests stay local to isolated environments.
+
+## Adding coverage
+
+Keep Zig unit tests beside their code. Add external contract, regression and integration tests as behaviors land. Include valid, malformed and unknown events, round trips, cancellation, allocation failures, timeouts, rate limits, interrupted commits and local echo ordering. Use deterministic clocks, deadlines and reproducible fuzz seeds. Promote minimized failures to regressions. Never retry a flaky test to mask failure. Document owner and exit criteria for quarantines.
+
+Study [libQuotient](https://github.com/quotient-im/libQuotient/blob/0.9.6.1/quotest/quotest.cpp), [mtxclient](https://github.com/Nheko-Reborn/mtxclient/blob/v0.10.1/tests/events.cpp) and [mautrix-go](https://github.com/mautrix/go/blob/v0.33.0/client_retry_test.go) for those cases. Use [Complement](https://github.com/matrix-org/complement) for scenario research. Evaluate [Complement-Crypto](https://github.com/matrix-org/complement-crypto) at M7. Interoperability is incremental and optional. No federation suite.
+
+As capabilities land, add live checks on trusted main, nightly and release runs. Add extended fuzzing, benchmarks and 24–72 hour soak runs periodically and before release. Track allocation counts, sync cost and memory growth. Target 95% lines for codecs and types, 90% for state, storage and overall, 85% for networking once tooling is validated. Require behavioral evidence independently of percentages.
+
+## Planned build steps
+
+Expose suites through Zig only when their first cases exist. Keep `test` offline. Add `test-unit`, `test-regression`, `test-live`, `test-crypto`, `test-interop`, `fuzz` and `bench` at the corresponding milestones. Require explicit configuration for live runs and fail clearly if it is missing. Run SDK unit tests from their own test root when the first inline test is added. A consumer test alone does not discover tests in imported modules.
