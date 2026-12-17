@@ -599,7 +599,14 @@ fn mapTransportError(err: HttpClient.Error) TransportFailure {
         error.InsecureRedirect => .insecure_redirect,
         error.Timeout => .timeout,
         error.InvalidUrl, error.UnsupportedScheme => .unsupported_host,
-        error.ResponseTooLarge, error.Canceled, error.ConcurrencyUnavailable, error.OutOfMemory => unreachable,
+        error.InvalidHeader,
+        error.UnsupportedOptions,
+        error.InsecureCredentials,
+        error.ResponseTooLarge,
+        error.Canceled,
+        error.ConcurrencyUnavailable,
+        error.OutOfMemory,
+        => unreachable,
     };
 }
 

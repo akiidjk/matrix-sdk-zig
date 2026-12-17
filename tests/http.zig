@@ -639,3 +639,648 @@ test "redirect into stalled target enforces the single overall deadline" {
         }),
     );
 }
+
+test "POST sends borrowed bytes, JSON content type and custom headers with connection reuse" {
+    const io = std.testing.io;
+    const allocator = std.testing.allocator;
+    const handler = struct {
+        fn handle(_: std.Io, target: []const u8, w: *std.Io.Writer, state: *TestServer) !bool {
+            if (std.mem.eql(u8, target, "/_matrix/client/v3/login")) {
+                if (!std.mem.eql(u8, state.lastMethod(), "POST")) return error.UnexpectedMethod;
+                const resp_body = "{\"user_id\":\"@synthetic:example.test\"}";
+                try w.print(
+                    "HTTP/1.1 200 OK\r\n" ++
+                        "Content-Type: application/json\r\n" ++
+                        "Content-Length: {d}\r\n\r\n{s}",
+                    .{ resp_body.len, resp_body },
+                );
+                return true;
+            }
+            if (std.mem.eql(u8, target, "/empty-post")) {
+                if (!std.mem.eql(u8, state.lastMethod(), "POST")) return error.UnexpectedMethod;
+                try w.writeAll("HTTP/1.1 204 No Content\r\n\r\n");
+                return true;
+            }
+            if (std.mem.eql(u8, target, "/large-post")) {
+                if (!std.mem.eql(u8, state.lastMethod(), "POST")) return error.UnexpectedMethod;
+                try w.writeAll("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok");
+                return true;
+            }
+            if (std.mem.eql(u8, target, "/custom-ct")) {
+                if (!std.mem.eql(u8, state.lastMethod(), "POST")) return error.UnexpectedMethod;
+                try w.writeAll("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok");
+                return true;
+            }
+            if (std.mem.eql(u8, target, "/_matrix/client/v3/account/whoami")) {
+                if (!std.mem.eql(u8, state.lastMethod(), "GET")) return error.UnexpectedMethod;
+                const resp_body = "{\"user_id\":\"@synthetic:example.test\"}";
+                try w.print(
+                    "HTTP/1.1 200 OK\r\n" ++
+                        "Content-Type: application/json\r\n" ++
+                        "Content-Length: {d}\r\n\r\n{s}",
+                    .{ resp_body.len, resp_body },
+                );
+                return true;
+            }
+            return error.UnexpectedTarget;
+        }
+    }.handle;
+
+    var server: TestServer = undefined;
+    try server.start(io, handler);
+    defer server.deinit();
+
+    var client = matrix.HttpClient.init(allocator, io);
+    defer client.deinit();
+
+    var url_buf: [128]u8 = undefined;
+
+    // JSON POST with custom headers and explicit Authorization on loopback (opt-in).
+    {
+        var req_body = "{\"type\":\"m.login.dummy\",\"session\":\"synthetic_session\"}".*;
+        var auth_value = "Bearer synthetic_token_001".*;
+        const headers = [_]matrix.HttpClient.Header{
+            .{ .name = "Authorization", .value = &auth_value },
+            .{ .name = "Accept", .value = "application/json" },
+            .{ .name = "User-Agent", .value = "MatrixSdkTest/0.1" },
+            .{ .name = "X-Trace-Id", .value = "trace-42" },
+        };
+        const url = try server.url(&url_buf, "/_matrix/client/v3/login");
+        var resp = try client.post(allocator, url, &req_body, .{
+            .content_type = matrix.HttpClient.json_content_type,
+            .headers = &headers,
+            .credential_policy = .allow_loopback_http,
+        });
+        defer resp.deinit(allocator);
+
+        // Zero caller-owned request buffers to verify Response does not borrow them.
+        @memset(&req_body, 0);
+        @memset(&auth_value, 0);
+
+        try std.testing.expectEqual(@as(u16, 200), resp.status);
+        try std.testing.expectEqualStrings("{\"user_id\":\"@synthetic:example.test\"}", resp.body);
+        try std.testing.expectEqualStrings("application/json", resp.content_type.?);
+        try std.testing.expectEqualStrings("POST", server.lastMethod());
+        try std.testing.expectEqualStrings("{\"type\":\"m.login.dummy\",\"session\":\"synthetic_session\"}", server.lastBody());
+        try std.testing.expectEqualStrings("application/json", server.lastHeader("content-type").?);
+        try std.testing.expectEqual(@as(usize, 1), server.countHeader("content-type"));
+        try std.testing.expectEqualStrings("54", server.lastHeader("content-length").?);
+        try std.testing.expectEqualStrings("Bearer synthetic_token_001", server.lastHeader("authorization").?);
+        try std.testing.expectEqual(@as(usize, 1), server.countHeader("authorization"));
+        try std.testing.expectEqualStrings("application/json", server.lastHeader("accept").?);
+        try std.testing.expectEqualStrings("MatrixSdkTest/0.1", server.lastHeader("user-agent").?);
+        try std.testing.expectEqual(@as(usize, 1), server.countHeader("user-agent"));
+        try std.testing.expectEqualStrings("trace-42", server.lastHeader("x-trace-id").?);
+    }
+
+    // Authenticated GET reuses the same pooled connection and transmits Authorization and custom User-Agent once.
+    {
+        const headers = [_]matrix.HttpClient.Header{
+            .{ .name = "Authorization", .value = "Bearer synthetic_token_002" },
+            .{ .name = "User-Agent", .value = "MatrixSdkTest/0.2" },
+        };
+        const url = try server.url(&url_buf, "/_matrix/client/v3/account/whoami");
+        var resp = try client.get(allocator, url, .{
+            .headers = &headers,
+            .credential_policy = .allow_loopback_http,
+        });
+        defer resp.deinit(allocator);
+
+        try std.testing.expectEqual(@as(u16, 200), resp.status);
+        try std.testing.expectEqualStrings("GET", server.lastMethod());
+        try std.testing.expectEqualStrings("", server.lastBody());
+        try std.testing.expectEqualStrings("Bearer synthetic_token_002", server.lastHeader("authorization").?);
+        try std.testing.expectEqual(@as(usize, 1), server.countHeader("authorization"));
+        try std.testing.expectEqualStrings("MatrixSdkTest/0.2", server.lastHeader("user-agent").?);
+        try std.testing.expectEqual(@as(usize, 1), server.countHeader("user-agent"));
+    }
+
+    // Empty body POST sends Content-Length: 0 and omits Content-Type when unset.
+    {
+        const url = try server.url(&url_buf, "/empty-post");
+        var resp = try client.post(allocator, url, "", .{});
+        defer resp.deinit(allocator);
+
+        try std.testing.expectEqual(@as(u16, 204), resp.status);
+        try std.testing.expectEqualStrings("", resp.body);
+        try std.testing.expectEqualStrings("0", server.lastHeader("content-length").?);
+        try std.testing.expectEqual(@as(?[]const u8, null), server.lastHeader("content-type"));
+        try std.testing.expectEqualStrings("", server.lastBody());
+    }
+
+    // Multi-buffer borrowed POST body transmits exact bytes verbatim.
+    {
+        var large_body: [4096]u8 = undefined;
+        for (&large_body, 0..) |*byte, i| {
+            byte.* = @intCast('a' + (i % 26));
+        }
+        const url = try server.url(&url_buf, "/large-post");
+        var resp = try client.post(allocator, url, &large_body, .{
+            .content_type = "application/octet-stream",
+        });
+        defer resp.deinit(allocator);
+
+        try std.testing.expectEqual(@as(u16, 200), resp.status);
+        try std.testing.expectEqualStrings("4096", server.lastHeader("content-length").?);
+        try std.testing.expectEqualStrings(&large_body, server.lastBody());
+    }
+
+    // Content-Type provided in headers works when PostOptions.content_type is null.
+    {
+        const url = try server.url(&url_buf, "/custom-ct");
+        var resp = try client.post(allocator, url, "{}", .{
+            .headers = &.{.{ .name = "Content-Type", .value = "application/json; charset=utf-8" }},
+        });
+        defer resp.deinit(allocator);
+
+        try std.testing.expectEqual(@as(u16, 200), resp.status);
+        try std.testing.expectEqualStrings("application/json; charset=utf-8", server.lastHeader("content-type").?);
+        try std.testing.expectEqual(@as(usize, 1), server.countHeader("content-type"));
+    }
+
+    // All 5 sequential GET/POST requests reused one keep-alive TCP connection.
+    try std.testing.expectEqual(@as(usize, 1), server.accepted.load(.acquire));
+    try std.testing.expectEqual(@as(usize, 5), server.requests.load(.acquire));
+}
+
+test "POST never retries or follows redirects and preserves non-2xx responses" {
+    const io = std.testing.io;
+    const allocator = std.testing.allocator;
+    const handler = struct {
+        fn handle(_: std.Io, target: []const u8, w: *std.Io.Writer, state: *TestServer) !bool {
+            _ = state.target_hits.fetchAdd(1, .acq_rel);
+            if (std.mem.eql(u8, target, "/redirect-307")) {
+                try w.writeAll(
+                    "HTTP/1.1 307 Temporary Redirect\r\n" ++
+                        "Location: /other\r\n" ++
+                        "Content-Length: 5\r\n\r\nmoved",
+                );
+                return true;
+            }
+            if (std.mem.eql(u8, target, "/rate-limited")) {
+                const body = "{\"errcode\":\"M_LIMIT_EXCEEDED\",\"error\":\"Slow down\",\"retry_after_ms\":0}";
+                try w.print(
+                    "HTTP/1.1 429 Too Many Requests\r\n" ++
+                        "Retry-After: 0\r\n" ++
+                        "Content-Type: application/json\r\n" ++
+                        "Content-Length: {d}\r\n\r\n{s}",
+                    .{ body.len, body },
+                );
+                return true;
+            }
+            if (std.mem.eql(u8, target, "/unavailable")) {
+                try w.writeAll("HTTP/1.1 503 Service Unavailable\r\nContent-Length: 4\r\n\r\nbusy");
+                return true;
+            }
+            if (std.mem.eql(u8, target, "/unauthorized")) {
+                const body = "{\"errcode\":\"M_FORBIDDEN\",\"error\":\"Invalid credentials\"}";
+                try w.print(
+                    "HTTP/1.1 401 Unauthorized\r\n" ++
+                        "Content-Type: application/json\r\n" ++
+                        "Content-Length: {d}\r\n\r\n{s}",
+                    .{ body.len, body },
+                );
+                return true;
+            }
+            if (std.mem.eql(u8, target, "/drop")) {
+                return false;
+            }
+            if (std.mem.eql(u8, target, "/truncated")) {
+                try w.writeAll("HTTP/1.1 200 OK\r\nContent-Length: 50\r\n\r\nshort");
+                return false;
+            }
+            return error.UnexpectedTarget;
+        }
+    }.handle;
+
+    var server: TestServer = undefined;
+    try server.start(io, handler);
+    defer server.deinit();
+
+    var client = matrix.HttpClient.init(allocator, io);
+    defer client.deinit();
+
+    var url_buf: [128]u8 = undefined;
+
+    // 307 redirect is returned directly without following.
+    server.target_hits.store(0, .release);
+    {
+        var resp = try client.post(allocator, try server.url(&url_buf, "/redirect-307"), "{}", .{
+            .content_type = matrix.HttpClient.json_content_type,
+        });
+        defer resp.deinit(allocator);
+        try std.testing.expectEqual(@as(u16, 307), resp.status);
+        try std.testing.expectEqualStrings("/other", resp.location.?);
+        try std.testing.expectEqualStrings("moved", resp.body);
+        try std.testing.expectEqual(@as(usize, 1), server.target_hits.load(.acquire));
+    }
+
+    // 429 and 503 are never automatically replayed on POST.
+    server.target_hits.store(0, .release);
+    {
+        var resp = try client.post(allocator, try server.url(&url_buf, "/rate-limited"), "{}", .{
+            .content_type = matrix.HttpClient.json_content_type,
+        });
+        defer resp.deinit(allocator);
+        try std.testing.expectEqual(@as(u16, 429), resp.status);
+        try std.testing.expectEqualStrings("0", resp.retry_after.?);
+        try std.testing.expectEqual(@as(usize, 1), server.target_hits.load(.acquire));
+    }
+    server.target_hits.store(0, .release);
+    {
+        var resp = try client.post(allocator, try server.url(&url_buf, "/unavailable"), "{}", .{
+            .content_type = matrix.HttpClient.json_content_type,
+        });
+        defer resp.deinit(allocator);
+        try std.testing.expectEqual(@as(u16, 503), resp.status);
+        try std.testing.expectEqual(@as(usize, 1), server.target_hits.load(.acquire));
+    }
+
+    // Non-2xx JSON body stays decodable via MatrixError.
+    server.target_hits.store(0, .release);
+    {
+        var resp = try client.post(allocator, try server.url(&url_buf, "/unauthorized"), "{}", .{
+            .content_type = matrix.HttpClient.json_content_type,
+        });
+        defer resp.deinit(allocator);
+        try std.testing.expectEqual(@as(u16, 401), resp.status);
+        const doc = try matrix.parseJson(allocator, resp.body);
+        defer doc.deinit();
+        const failure = try matrix.MatrixError.fromValue(resp.status, doc.value);
+        try std.testing.expectEqualStrings("M_FORBIDDEN", failure.errcode);
+        try std.testing.expectEqual(@as(usize, 1), server.target_hits.load(.acquire));
+    }
+
+    // Transport failures on POST are never replayed.
+    server.target_hits.store(0, .release);
+    try std.testing.expectError(
+        error.TruncatedResponse,
+        client.post(allocator, try server.url(&url_buf, "/truncated"), "{}", .{
+            .content_type = matrix.HttpClient.json_content_type,
+        }),
+    );
+    try std.testing.expectEqual(@as(usize, 1), server.target_hits.load(.acquire));
+
+    server.target_hits.store(0, .release);
+    const drop_result = client.post(allocator, try server.url(&url_buf, "/drop"), "{}", .{
+        .content_type = matrix.HttpClient.json_content_type,
+    });
+    try std.testing.expect(drop_result == error.ConnectionFailed or drop_result == error.TruncatedResponse);
+    try std.testing.expectEqual(@as(usize, 1), server.target_hits.load(.acquire));
+}
+
+test "unsafe headers, overrides, duplicates, redirect forwarding and plaintext credentials are rejected before network" {
+    const io = std.testing.io;
+    const allocator = std.testing.allocator;
+    const handler = struct {
+        fn handle(_: std.Io, _: []const u8, _: *std.Io.Writer, _: *TestServer) !bool {
+            return error.UnexpectedRequest;
+        }
+    }.handle;
+
+    var server: TestServer = undefined;
+    try server.start(io, handler);
+    defer server.deinit();
+
+    var client = matrix.HttpClient.init(allocator, io);
+    defer client.deinit();
+
+    var url_buf: [128]u8 = undefined;
+    const url = try server.url(&url_buf, "/never-reached");
+
+    // Unsafe header names.
+    for ([_][]const u8{
+        "",
+        "X Bad",
+        "X\tBad",
+        "X:Bad",
+        ":method",
+        "X-Bad\r\nInject",
+        "X-Bad\r",
+        "X-Bad\n",
+        "X-Bad\x00",
+        "X(Bad)",
+        "X-B\xc3\xa4d",
+    }) |bad_name| {
+        const hdrs = [_]matrix.HttpClient.Header{.{ .name = bad_name, .value = "ok" }};
+        try std.testing.expectError(error.InvalidHeader, client.get(allocator, url, .{ .headers = &hdrs }));
+        try std.testing.expectError(error.InvalidHeader, client.post(allocator, url, "{}", .{ .headers = &hdrs }));
+    }
+
+    // Unsafe header values.
+    for ([_][]const u8{
+        "ok\r\nX-Inject: 1",
+        "ok\r",
+        "ok\n",
+        "ok\x00null",
+        "ok\x07bell",
+        "ok\x7fdel",
+        "caf\xc3\xa9",
+        " leading",
+        "trailing ",
+        "\tleading",
+        "trailing\t",
+        "Bearer ",
+    }) |bad_value| {
+        const hdrs = [_]matrix.HttpClient.Header{.{ .name = "X-Test", .value = bad_value }};
+        try std.testing.expectError(error.InvalidHeader, client.get(allocator, url, .{ .headers = &hdrs }));
+        try std.testing.expectError(error.InvalidHeader, client.post(allocator, url, "{}", .{ .headers = &hdrs }));
+    }
+
+    // Empty values on required-value headers.
+    for ([_][]const u8{ "Authorization", "Cookie", "Content-Type", "User-Agent" }) |name| {
+        const hdrs = [_]matrix.HttpClient.Header{.{ .name = name, .value = "" }};
+        try std.testing.expectError(error.InvalidHeader, client.get(allocator, url, .{
+            .headers = &hdrs,
+            .credential_policy = .allow_loopback_http,
+        }));
+        try std.testing.expectError(error.InvalidHeader, client.post(allocator, url, "{}", .{
+            .headers = &hdrs,
+            .credential_policy = .allow_loopback_http,
+        }));
+    }
+
+    // Invalid PostOptions.content_type values.
+    for ([_][]const u8{
+        "",
+        "   ",
+        "json",
+        "/json",
+        "application/",
+        "application/json\r\nEvil: 1",
+        "application/json\x00",
+        " application/json",
+        "application/json ",
+    }) |bad_ct| {
+        try std.testing.expectError(error.InvalidHeader, client.post(allocator, url, "{}", .{
+            .content_type = bad_ct,
+        }));
+    }
+
+    // Forbidden framing/routing/transport-controlled header overrides.
+    for ([_][]const u8{
+        "Host",
+        "host",
+        "Content-Length",
+        "content-length",
+        "Transfer-Encoding",
+        "Connection",
+        "Keep-Alive",
+        "Upgrade",
+        "TE",
+        "Trailer",
+        "Expect",
+        "Proxy-Connection",
+        "Proxy-Authorization",
+        "Accept-Encoding",
+    }) |forbidden| {
+        const hdrs = [_]matrix.HttpClient.Header{.{ .name = forbidden, .value = "value" }};
+        try std.testing.expectError(error.InvalidHeader, client.get(allocator, url, .{
+            .headers = &hdrs,
+            .credential_policy = .allow_loopback_http,
+        }));
+        try std.testing.expectError(error.InvalidHeader, client.post(allocator, url, "{}", .{
+            .headers = &hdrs,
+            .credential_policy = .allow_loopback_http,
+        }));
+    }
+
+    // Conflicting duplicate headers (case-insensitive) and Content-Type conflict.
+    {
+        const dup_auth = [_]matrix.HttpClient.Header{
+            .{ .name = "Authorization", .value = "Bearer tok1" },
+            .{ .name = "authorization", .value = "Bearer tok2" },
+        };
+        try std.testing.expectError(error.InvalidHeader, client.get(allocator, url, .{
+            .headers = &dup_auth,
+            .credential_policy = .allow_loopback_http,
+        }));
+        try std.testing.expectError(error.InvalidHeader, client.post(allocator, url, "{}", .{
+            .headers = &dup_auth,
+            .credential_policy = .allow_loopback_http,
+        }));
+
+        const dup_custom = [_]matrix.HttpClient.Header{
+            .{ .name = "X-Custom", .value = "one" },
+            .{ .name = "x-custom", .value = "two" },
+        };
+        try std.testing.expectError(error.InvalidHeader, client.get(allocator, url, .{ .headers = &dup_custom }));
+        try std.testing.expectError(error.InvalidHeader, client.post(allocator, url, "{}", .{ .headers = &dup_custom }));
+
+        const ct_header = [_]matrix.HttpClient.Header{
+            .{ .name = "Content-Type", .value = "application/json" },
+        };
+        try std.testing.expectError(error.InvalidHeader, client.post(allocator, url, "{}", .{
+            .content_type = matrix.HttpClient.json_content_type,
+            .headers = &ct_header,
+        }));
+    }
+
+    // Custom headers are incompatible with redirect following (never forwarded on redirects).
+    {
+        const custom = [_]matrix.HttpClient.Header{.{ .name = "X-Test", .value = "1" }};
+        try std.testing.expectError(error.UnsupportedOptions, client.get(allocator, url, .{
+            .redirects = .{ .follow = 1 },
+            .headers = &custom,
+        }));
+        try std.testing.expectError(error.UnsupportedOptions, client.get(allocator, url, .{
+            .redirects = .{ .follow = 0 },
+            .headers = &custom,
+        }));
+        const auth = [_]matrix.HttpClient.Header{.{ .name = "Authorization", .value = "Bearer tok" }};
+        try std.testing.expectError(error.UnsupportedOptions, client.get(allocator, url, .{
+            .redirects = .{ .follow = 2 },
+            .headers = &auth,
+            .credential_policy = .allow_loopback_http,
+        }));
+    }
+
+    // Credentials on plaintext HTTP are rejected by default even on loopback.
+    for ([_]matrix.HttpClient.Header{
+        .{ .name = "Authorization", .value = "Bearer synthetic_token" },
+        .{ .name = "authorization", .value = "Bearer synthetic_token" },
+        .{ .name = "Cookie", .value = "sid=synthetic" },
+    }) |cred| {
+        const hdrs = [_]matrix.HttpClient.Header{cred};
+        try std.testing.expectError(error.InsecureCredentials, client.get(allocator, url, .{ .headers = &hdrs }));
+        try std.testing.expectError(error.InsecureCredentials, client.post(allocator, url, "{}", .{ .headers = &hdrs }));
+        try std.testing.expectError(error.InsecureCredentials, client.get(allocator, "http://localhost:8008/x", .{ .headers = &hdrs }));
+    }
+
+    // Non-loopback plaintext HTTP is rejected even when .allow_loopback_http is set.
+    {
+        const auth = [_]matrix.HttpClient.Header{.{ .name = "Authorization", .value = "Bearer synthetic_token" }};
+        for ([_][]const u8{
+            "http://matrix.example.org/_matrix/client/v3/account/whoami",
+            "http://192.168.1.10:8008/_matrix/client/v3/login",
+            "http://127.0.0.1.example.org:8008/x",
+            "http://localhost.example.org:8008/x",
+            "http://0.0.0.0:8008/x",
+            "http://127.1:8008/x",
+            "http://0177.0.0.1:8008/x",
+            "http://%6cocalhost:8008/x",
+        }) |non_loopback| {
+            try std.testing.expectError(error.InsecureCredentials, client.get(allocator, non_loopback, .{
+                .headers = &auth,
+                .credential_policy = .allow_loopback_http,
+            }));
+            try std.testing.expectError(error.InsecureCredentials, client.post(allocator, non_loopback, "{}", .{
+                .headers = &auth,
+                .credential_policy = .allow_loopback_http,
+            }));
+        }
+    }
+
+    // Invalid and non-HTTP URLs are rejected before connecting on POST too.
+    try std.testing.expectError(error.InvalidUrl, client.post(allocator, "http://user:pass@127.0.0.1/", "{}", .{}));
+    try std.testing.expectError(error.InvalidUrl, client.post(allocator, "http://127.0.0.1:8008/bad\r\nX: 1", "{}", .{}));
+    try std.testing.expectError(error.UnsupportedScheme, client.post(allocator, "ftp://127.0.0.1/", "{}", .{}));
+
+    // None of the rejected requests ever opened a socket connection.
+    try std.testing.expectEqual(@as(usize, 0), server.accepted.load(.acquire));
+}
+
+test "POST enforces response limits, deadline, cancellation, cleanup and OOM recovery" {
+    const io = std.testing.io;
+    const allocator = std.testing.allocator;
+    const handler = struct {
+        fn handle(_: std.Io, target: []const u8, w: *std.Io.Writer, state: *TestServer) !bool {
+            if (std.mem.eql(u8, target, "/big")) {
+                try w.writeAll("HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\n0123456789");
+                return true;
+            }
+            if (std.mem.eql(u8, target, "/stall")) {
+                state.stall();
+                return false;
+            }
+            if (std.mem.eql(u8, target, "/ok")) {
+                try w.writeAll(
+                    "HTTP/1.1 200 OK\r\n" ++
+                        "Content-Type: application/json\r\n" ++
+                        "Location: /next\r\n" ++
+                        "Retry-After: 2\r\n" ++
+                        "Content-Length: 2\r\n\r\n{}",
+                );
+                return true;
+            }
+            return error.UnexpectedTarget;
+        }
+    }.handle;
+
+    var server: TestServer = undefined;
+    try server.start(io, handler);
+    defer server.deinit();
+
+    var client = matrix.HttpClient.init(allocator, io);
+    defer client.deinit();
+
+    var url_buf: [128]u8 = undefined;
+
+    // Oversized POST response fails with ResponseTooLarge and leaves client reusable.
+    try std.testing.expectError(
+        error.ResponseTooLarge,
+        client.post(allocator, try server.url(&url_buf, "/big"), "{}", .{
+            .content_type = matrix.HttpClient.json_content_type,
+            .max_body_bytes = 4,
+        }),
+    );
+
+    // Already expired deadline returns Timeout immediately.
+    try std.testing.expectError(
+        error.Timeout,
+        client.post(allocator, try server.url(&url_buf, "/ok"), "{}", .{
+            .timeout = .{ .duration = .{ .raw = .zero, .clock = .awake } },
+        }),
+    );
+
+    // Stalled POST times out within deadline and cleans up connection.
+    {
+        const start = std.Io.Clock.awake.now(io);
+        try std.testing.expectError(
+            error.Timeout,
+            client.post(allocator, try server.url(&url_buf, "/stall"), "{}", .{
+                .content_type = matrix.HttpClient.json_content_type,
+                .timeout = .{ .duration = .{ .raw = .fromMilliseconds(200), .clock = .awake } },
+            }),
+        );
+        const elapsed_ms = start.untilNow(io, .awake).toMilliseconds();
+        try std.testing.expect(elapsed_ms < 2000);
+        try server.releaseStall();
+    }
+
+    // External cancellation interrupts a stalled POST cleanly.
+    {
+        const stall_url = try server.url(&url_buf, "/stall");
+        const Runner = struct {
+            fn run(c: *matrix.HttpClient, alloc: std.mem.Allocator, target_url: []const u8) matrix.HttpClient.Error!matrix.HttpClient.Response {
+                return c.post(alloc, target_url, "{}", .{
+                    .content_type = matrix.HttpClient.json_content_type,
+                    .timeout = .none,
+                });
+            }
+        };
+        var future = try io.concurrent(Runner.run, .{ &client, allocator, stall_url });
+        try server.expectCanceledAfterStall(&future, allocator);
+        try server.releaseStall();
+    }
+
+    // Client remains usable and cleans up response allocations across every allocation failure.
+    const ok_url = try server.url(&url_buf, "/ok");
+    try std.testing.checkAllAllocationFailures(allocator, struct {
+        fn run(failing: std.mem.Allocator, c: *matrix.HttpClient, target_url: []const u8) !void {
+            var resp = try c.post(failing, target_url, "{\"a\":1}", .{
+                .content_type = matrix.HttpClient.json_content_type,
+            });
+            defer resp.deinit(failing);
+            try std.testing.expectEqual(@as(u16, 200), resp.status);
+            try std.testing.expectEqualStrings("{}", resp.body);
+        }
+    }.run, .{ &client, ok_url });
+}
+
+test "HTTPS allows Authorization under default https_only credential policy" {
+    const io = std.testing.io;
+    const allocator = std.testing.allocator;
+    const Probe = struct {
+        saw_tls: std.atomic.Value(bool) = .init(false),
+        fn run(listener: *std.Io.net.Server, probe_io: std.Io, self: *@This()) void {
+            const stream = listener.accept(probe_io) catch return;
+            defer stream.close(probe_io);
+            var read_buf: [64]u8 = undefined;
+            var reader = stream.reader(probe_io, &read_buf);
+            var first: [3]u8 = undefined;
+            reader.interface.readSliceAll(&first) catch return;
+            if (first[0] == 0x16 and first[1] == 0x03) {
+                self.saw_tls.store(true, .release);
+            }
+            var write_buf: [64]u8 = undefined;
+            var writer = stream.writer(probe_io, &write_buf);
+            writer.interface.writeAll("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok") catch return;
+            writer.interface.flush() catch {};
+        }
+    };
+    var probe: Probe = .{};
+    const addr = try std.Io.net.IpAddress.parseIp4("127.0.0.1", 0);
+    var listener = try addr.listen(io, .{ .reuse_address = true });
+    defer listener.deinit(io);
+    var task = try io.concurrent(Probe.run, .{ &listener, io, &probe });
+    defer task.cancel(io);
+
+    var client = matrix.HttpClient.init(allocator, io);
+    defer client.deinit();
+
+    var url_buf: [128]u8 = undefined;
+    const https_url = try std.fmt.bufPrint(&url_buf, "https://127.0.0.1:{d}/auth", .{listener.socket.address.getPort()});
+    const auth = [_]matrix.HttpClient.Header{.{ .name = "Authorization", .value = "Bearer synthetic_token" }};
+
+    // Passes credential validation under default .https_only and starts TLS handshake.
+    try std.testing.expectError(
+        error.TlsFailed,
+        client.post(allocator, https_url, "{}", .{
+            .content_type = matrix.HttpClient.json_content_type,
+            .headers = &auth,
+            .timeout = .{ .duration = .{ .raw = .fromSeconds(2), .clock = .awake } },
+        }),
+    );
+    try std.testing.expect(probe.saw_tls.load(.acquire));
+}
