@@ -26,6 +26,10 @@ const ProbeError = error{
     HomeserverValidationFailed,
     UnexpectedHttpStatus,
     UnexpectedMatrixError,
+    UnexpectedLoginFlowsStatus,
+    InvalidLoginFlows,
+    PasswordLoginUnsupported,
+    LoginFlowsFailed,
 } || matrix.HttpClient.Error || matrix.JsonError || matrix.MatrixError.ParseError;
 
 fn probeHomeserver(
@@ -64,6 +68,28 @@ fn probeHomeserver(
         },
     };
 
+    // Same client, deadline and loopback opt-in; getLoginFlows sends no credentials and follows no redirects.
+    var login = try matrix.auth.getLoginFlows(&client, allocator, homeserver.base_url, .{
+        .scheme_policy = .allow_loopback_http,
+        .max_body_bytes = options.max_body_bytes,
+        .timeout = deadline,
+    });
+    defer login.deinit(allocator);
+
+    switch (login) {
+        .flows => |flows| if (!flows.supportsPassword()) return error.PasswordLoginUnsupported,
+        .failed => |reason| return switch (reason) {
+            .matrix_error, .http_status => error.UnexpectedLoginFlowsStatus,
+            .response_too_large => error.ResponseTooLarge,
+            .invalid_login_flows => error.InvalidLoginFlows,
+            .transport => |transport_err| switch (transport_err) {
+                .timeout => error.Timeout,
+                else => error.LoginFlowsFailed,
+            },
+            .invalid_base_url, .insecure_base_url => error.InvalidHomeserverUrl,
+        },
+    }
+
     const whoami_url = try std.fmt.allocPrint(allocator, "{s}/_matrix/client/v3/account/whoami", .{homeserver.base_url});
     defer allocator.free(whoami_url);
 
@@ -99,20 +125,20 @@ test "synapse probe CLI requires a single explicit base URL argument" {
 const TestServer = @import("support/TestServer.zig");
 const versions_body = "{\"versions\":[\"v1.19\"]}";
 const missing_token_body = "{\"errcode\":\"M_MISSING_TOKEN\",\"error\":\"Missing access token\"}";
+// Mirrors the pinned local Synapse plus an unknown type the probe must tolerate.
+const login_flows_body = "{\"flows\":[{\"type\":\"m.login.application_service\"},{\"type\":\"m.login.password\"},{\"type\":\"org.example.custom\"}]}";
 
-fn reply(w: *std.Io.Writer, status: []const u8, body: []const u8) !bool {
-    try w.print("HTTP/1.1 {s}\r\nContent-Type: application/json\r\nContent-Length: {d}\r\n\r\n{s}", .{ status, body.len, body });
-    return true;
-}
+const reply = TestServer.replyJson;
 
 fn healthyHomeserver(_: std.Io, target: []const u8, w: *std.Io.Writer, _: *TestServer) !bool {
     const path = std.mem.cutPrefix(u8, target, "/Synapse/Local") orelse target;
     if (std.mem.eql(u8, path, "/_matrix/client/versions")) return reply(w, "200 OK", @embedFile("fixtures/versions.json"));
+    if (std.mem.eql(u8, path, "/_matrix/client/v3/login")) return reply(w, "200 OK", login_flows_body);
     if (std.mem.eql(u8, path, "/_matrix/client/v3/account/whoami")) return reply(w, "401 Unauthorized", missing_token_body);
     return error.UnexpectedTarget;
 }
 
-test "synapse probe validates /versions and checks 401 M_MISSING_TOKEN on one reusable HttpClient" {
+test "synapse probe validates /versions, password login flow and 401 M_MISSING_TOKEN on one reusable HttpClient" {
     const io = std.testing.io;
     const allocator = std.testing.allocator;
     var server: TestServer = undefined;
@@ -123,7 +149,7 @@ test "synapse probe validates /versions and checks 401 M_MISSING_TOKEN on one re
     {
         const url = try server.url(&url_buf, "");
         try probeHomeserver(allocator, io, url, .{});
-        try std.testing.expectEqual(@as(usize, 2), server.requests.load(.acquire));
+        try std.testing.expectEqual(@as(usize, 3), server.requests.load(.acquire));
         try std.testing.expectEqual(@as(usize, 1), server.accepted.load(.acquire));
         try std.testing.expectEqualStrings("/_matrix/client/v3/account/whoami", server.lastTarget());
     }
@@ -232,6 +258,9 @@ test "synapse probe verifies actual HTTP 401 and M_MISSING_TOKEN on whoami" {
             if (std.mem.endsWith(u8, target, "/_matrix/client/versions")) {
                 return reply(w, "200 OK", versions_body);
             }
+            if (std.mem.endsWith(u8, target, "/_matrix/client/v3/login")) {
+                return reply(w, "200 OK", "{\"flows\":[{\"type\":\"m.login.password\"}]}");
+            }
             if (std.mem.eql(u8, target, "/ok-200/_matrix/client/v3/account/whoami")) {
                 return reply(w, "200 OK", missing_token_body);
             }
@@ -273,11 +302,57 @@ test "synapse probe verifies actual HTTP 401 and M_MISSING_TOKEN on whoami" {
     try std.testing.expectError(error.InvalidErrorResponse, probeHomeserver(allocator, io, try server.url(&url_buf, "/bad-shape"), .{}));
     try std.testing.expectError(
         error.ResponseTooLarge,
-        probeHomeserver(allocator, io, try server.url(&url_buf, "/oversized"), .{ .max_body_bytes = 32 }),
+        probeHomeserver(allocator, io, try server.url(&url_buf, "/oversized"), .{ .max_body_bytes = missing_token_body.len }),
     );
+    try std.testing.expectEqualStrings("/oversized/_matrix/client/v3/account/whoami", server.lastTarget());
 }
 
-test "synapse probe enforces bounded timeout across versions and whoami" {
+test "synapse probe requires a 200 login flow list with m.login.password before calling whoami" {
+    const io = std.testing.io;
+    const allocator = std.testing.allocator;
+
+    const handler = struct {
+        fn handle(_: std.Io, target: []const u8, w: *std.Io.Writer, _: *TestServer) !bool {
+            if (std.mem.endsWith(u8, target, "/_matrix/client/versions")) return reply(w, "200 OK", versions_body);
+            if (std.mem.eql(u8, target, "/no-password/_matrix/client/v3/login")) {
+                return reply(w, "200 OK", "{\"flows\":[{\"type\":\"m.login.application_service\"},{\"type\":\"m.login.sso\"}]}");
+            }
+            if (std.mem.eql(u8, target, "/empty/_matrix/client/v3/login")) return reply(w, "200 OK", "{\"flows\":[]}");
+            if (std.mem.eql(u8, target, "/matrix-error/_matrix/client/v3/login")) {
+                return reply(w, "403 Forbidden", "{\"errcode\":\"M_FORBIDDEN\",\"error\":\"Forbidden\"}");
+            }
+            if (std.mem.eql(u8, target, "/redirect/_matrix/client/v3/login")) {
+                try w.writeAll("HTTP/1.1 302 Found\r\nLocation: /other\r\nContent-Length: 0\r\n\r\n");
+                return true;
+            }
+            if (std.mem.eql(u8, target, "/bad-shape/_matrix/client/v3/login")) return reply(w, "200 OK", "{\"flows\":\"m.login.password\"}");
+            if (std.mem.eql(u8, target, "/oversized/_matrix/client/v3/login")) return reply(w, "200 OK", login_flows_body);
+            return error.UnexpectedTarget;
+        }
+    }.handle;
+
+    var server: TestServer = undefined;
+    try server.start(io, handler);
+    defer server.deinit();
+
+    var url_buf: [128]u8 = undefined;
+    const cases = [_]struct { path: []const u8, err: anyerror, options: ProbeOptions = .{} }{
+        .{ .path = "/no-password", .err = error.PasswordLoginUnsupported },
+        .{ .path = "/empty", .err = error.PasswordLoginUnsupported },
+        .{ .path = "/matrix-error", .err = error.UnexpectedLoginFlowsStatus },
+        .{ .path = "/redirect", .err = error.UnexpectedLoginFlowsStatus },
+        .{ .path = "/bad-shape", .err = error.InvalidLoginFlows },
+        .{ .path = "/oversized", .err = error.ResponseTooLarge, .options = .{ .max_body_bytes = versions_body.len } },
+    };
+    for (cases) |case| {
+        server.requests.store(0, .release);
+        try std.testing.expectError(case.err, probeHomeserver(allocator, io, try server.url(&url_buf, case.path), case.options));
+        try std.testing.expectEqual(@as(usize, 2), server.requests.load(.acquire));
+        try std.testing.expect(std.mem.endsWith(u8, server.lastTarget(), "/_matrix/client/v3/login"));
+    }
+}
+
+test "synapse probe enforces bounded timeout across versions, login flows and whoami" {
     const io = std.testing.io;
     const allocator = std.testing.allocator;
 
@@ -287,8 +362,15 @@ test "synapse probe enforces bounded timeout across versions and whoami" {
                 state.stall();
                 return false;
             }
-            if (std.mem.eql(u8, target, "/stall-whoami/_matrix/client/versions")) {
+            if (std.mem.endsWith(u8, target, "/_matrix/client/versions")) {
                 return reply(w, "200 OK", versions_body);
+            }
+            if (std.mem.eql(u8, target, "/stall-login/_matrix/client/v3/login")) {
+                state.stall();
+                return false;
+            }
+            if (std.mem.eql(u8, target, "/stall-whoami/_matrix/client/v3/login")) {
+                return reply(w, "200 OK", login_flows_body);
             }
             if (std.mem.eql(u8, target, "/stall-whoami/_matrix/client/v3/account/whoami")) {
                 state.stall();
@@ -310,6 +392,12 @@ test "synapse probe enforces bounded timeout across versions and whoami" {
     try std.testing.expectError(
         error.Timeout,
         probeHomeserver(allocator, io, try server.url(&url_buf, "/stall-versions"), short_timeout),
+    );
+    try server.releaseStall();
+
+    try std.testing.expectError(
+        error.Timeout,
+        probeHomeserver(allocator, io, try server.url(&url_buf, "/stall-login"), short_timeout),
     );
     try server.releaseStall();
 

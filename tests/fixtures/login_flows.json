@@ -1,0 +1,38 @@
+{
+  "flows": [
+    {
+      "type": "m.login.password",
+      "org.example.hint": "ignored"
+    },
+    {
+      "get_login_token": true,
+      "type": "m.login.token",
+      "org.example.token_meta": 42
+    },
+    {
+      "identity_providers": [
+        {
+          "id": "oidc-github",
+          "name": "GitHub",
+          "icon": "mxc://example.org/github-icon",
+          "brand": "github",
+          "org.example.idp_extra": true
+        },
+        {
+          "id": "corp-saml",
+          "name": "Company SSO"
+        }
+      ],
+      "oauth_aware_preferred": true,
+      "type": "m.login.sso",
+      "org.example.sso_extra": [1, 2]
+    },
+    {
+      "type": "org.example.custom_login",
+      "get_login_token": "not-a-bool",
+      "identity_providers": "not-an-array",
+      "oauth_aware_preferred": "not-a-bool"
+    }
+  ],
+  "org.example.extra": "ignored"
+}

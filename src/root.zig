@@ -17,6 +17,7 @@ pub const MatrixError = @import("MatrixError.zig");
 pub const RetryPolicy = @import("RetryPolicy.zig");
 pub const HttpClient = @import("HttpClient.zig");
 pub const discovery = @import("discovery.zig");
+pub const auth = @import("auth.zig");
 const json = @import("json.zig");
 pub const JsonError = json.Error;
 
