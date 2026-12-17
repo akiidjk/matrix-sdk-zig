@@ -19,8 +19,11 @@ pub fn build(b: *std.Build) void {
         .imports = &.{.{ .name = "matrix", .module = matrix }},
     });
     consumer.addImport("expected", metadata);
-    const check = b.step("check", "Check formatting and compile the package tests");
-    const fmt = b.addFmt(.{ .paths = &.{ b.path("src"), b.path("tests"), b.path("build.zig"), b.path("build.zig.zon") }, .check = true });
+    const check = b.step("check", "Check formatting and compile tests and examples");
+    const fmt = b.addFmt(.{
+        .paths = &.{ b.path("src"), b.path("tests"), b.path("examples"), b.path("build.zig"), b.path("build.zig.zon") },
+        .check = true,
+    });
     check.dependOn(&fmt.step);
     const test_step = b.step("test", "Run offline tests");
     const unit = b.addTest(.{ .root_module = matrix });
@@ -34,6 +37,48 @@ pub fn build(b: *std.Build) void {
     check.dependOn(&tests.step);
     test_step.dependOn(&b.addRunArtifact(tests).step);
     b.getInstallStep().dependOn(&tests.step);
+
+    const examples = b.step("examples", "Compile SDK examples");
+    check.dependOn(examples);
+    const example_wiring: ExampleWiring = .{
+        .b = b,
+        .target = target,
+        .optimize = optimize,
+        .matrix = matrix,
+        .examples = examples,
+        .check = check,
+        .test_step = test_step,
+    };
+    const discover_exe = example_wiring.add(.{
+        .name = "example-discover",
+        .source = "examples/discover.zig",
+        .description = "Discover a Matrix homeserver (pass -- <server-name>)",
+        .passthru_args = true,
+    });
+    const event_exe = example_wiring.add(.{
+        .name = "example-event",
+        .source = "examples/event.zig",
+        .description = "Run the offline synthetic event example",
+    });
+
+    const smoke_event = b.addRunArtifact(event_exe);
+    smoke_event.expectStdOutEqual(
+        \\event 0: type=m.room.message id=$msg1:example.org sender_server=example.org content=message(msgtype=m.notice)
+        \\event 1: type=org.example.status id=$evt2:example.org sender_server=example.org content=unknown seq=1
+        \\event 2: skipped (InvalidEvent)
+        \\
+    );
+    smoke_event.expectStdErrEqual("");
+    test_step.dependOn(&smoke_event.step);
+
+    for ([_][]const u8{ "bad host", "@alice:example.org" }) |arg| {
+        const smoke_discover_invalid = b.addRunArtifact(discover_exe);
+        smoke_discover_invalid.addArg(arg);
+        smoke_discover_invalid.expectExitCode(2);
+        smoke_discover_invalid.expectStdOutEqual("");
+        smoke_discover_invalid.expectStdErrEqual("error: invalid server name\n");
+        test_step.dependOn(&smoke_discover_invalid.step);
+    }
     const integration = b.addSystemCommand(&.{"sh"});
     integration.addFileArg(b.path("infra/synapse/check.sh"));
     const probe = b.addExecutable(.{
@@ -52,3 +97,41 @@ pub fn build(b: *std.Build) void {
     ci.dependOn(check);
     ci.dependOn(test_step);
 }
+
+const ExampleWiring = struct {
+    b: *std.Build,
+    target: std.Build.ResolvedTarget,
+    optimize: std.builtin.OptimizeMode,
+    matrix: *std.Build.Module,
+    examples: *std.Build.Step,
+    check: *std.Build.Step,
+    test_step: *std.Build.Step,
+
+    fn add(self: ExampleWiring, spec: struct {
+        name: []const u8,
+        source: []const u8,
+        description: []const u8,
+        passthru_args: bool = false,
+    }) *std.Build.Step.Compile {
+        const mod = self.b.createModule(.{
+            .root_source_file = self.b.path(spec.source),
+            .target = self.target,
+            .optimize = self.optimize,
+            .imports = &.{.{ .name = "matrix", .module = self.matrix }},
+        });
+        const exe = self.b.addExecutable(.{
+            .name = spec.name,
+            .root_module = mod,
+        });
+        self.examples.dependOn(&exe.step);
+
+        const run = self.b.addRunArtifact(exe);
+        if (spec.passthru_args) run.addPassthruArgs();
+        self.b.step(spec.name, spec.description).dependOn(&run.step);
+
+        const example_tests = self.b.addTest(.{ .root_module = mod });
+        self.check.dependOn(&example_tests.step);
+        self.test_step.dependOn(&self.b.addRunArtifact(example_tests).step);
+        return exe;
+    }
+};
