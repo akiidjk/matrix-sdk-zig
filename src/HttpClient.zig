@@ -11,6 +11,9 @@ pub const Header = std.http.Header;
 
 client: std.http.Client,
 
+/// Guards only `Authorization` and `Cookie` headers against plaintext `http://` transmission.
+/// Use HTTPS for sensitive data in request bodies and other custom headers.
+/// This policy does not inspect their contents.
 pub const CredentialPolicy = enum {
     /// Require `https://` when sending credential headers (`Authorization`, `Cookie`).
     /// Rejects plaintext `http://` even on loopback hosts.
