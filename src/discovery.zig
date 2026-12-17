@@ -2,6 +2,7 @@ const std = @import("std");
 const json = @import("json.zig");
 const HttpClient = @import("HttpClient.zig");
 const ServerName = @import("ServerName.zig");
+const transport_error = @import("transport_error.zig");
 
 pub const default_max_well_known_bytes: usize = 64 * 1024;
 pub const default_max_versions_bytes: usize = 64 * 1024;
@@ -19,18 +20,7 @@ pub const SchemePolicy = enum {
     allow_loopback_http,
 };
 
-pub const TransportFailure = enum {
-    connection_failed,
-    tls_failed,
-    invalid_response,
-    truncated_response,
-    unsupported_content_encoding,
-    too_many_redirects,
-    invalid_redirect,
-    insecure_redirect,
-    timeout,
-    unsupported_host,
-};
+pub const TransportFailure = transport_error.TransportFailure;
 
 pub const PromptReason = union(enum) {
     http_status: u16,
@@ -450,7 +440,7 @@ fn verifyNormalizedHomeserverWith(
         error.Canceled => return error.Canceled,
         error.ConcurrencyUnavailable => return error.ConcurrencyUnavailable,
         error.ResponseTooLarge => return .{ .failed = .response_too_large },
-        else => return .{ .failed = .{ .transport = mapTransportError(err) } },
+        else => return .{ .failed = .{ .transport = transport_error.map(err) } },
     };
     defer response.deinit(allocator);
 
@@ -491,7 +481,7 @@ fn discoverWith(
         error.Canceled => return error.Canceled,
         error.ConcurrencyUnavailable => return error.ConcurrencyUnavailable,
         error.ResponseTooLarge => return .{ .fail_prompt = .response_too_large },
-        else => return .{ .fail_prompt = .{ .transport = mapTransportError(err) } },
+        else => return .{ .fail_prompt = .{ .transport = transport_error.map(err) } },
     };
     defer wk_response.deinit(allocator);
 
@@ -585,29 +575,6 @@ fn isLoopbackHost(host: []const u8) bool {
         return ip4.bytes[0] == 127;
     } else |_| {}
     return false;
-}
-
-fn mapTransportError(err: HttpClient.Error) TransportFailure {
-    return switch (err) {
-        error.ConnectionFailed => .connection_failed,
-        error.TlsFailed => .tls_failed,
-        error.InvalidResponse => .invalid_response,
-        error.TruncatedResponse => .truncated_response,
-        error.UnsupportedContentEncoding => .unsupported_content_encoding,
-        error.TooManyRedirects => .too_many_redirects,
-        error.InvalidRedirect => .invalid_redirect,
-        error.InsecureRedirect => .insecure_redirect,
-        error.Timeout => .timeout,
-        error.InvalidUrl, error.UnsupportedScheme => .unsupported_host,
-        error.InvalidHeader,
-        error.UnsupportedOptions,
-        error.InsecureCredentials,
-        error.ResponseTooLarge,
-        error.Canceled,
-        error.ConcurrencyUnavailable,
-        error.OutOfMemory,
-        => unreachable,
-    };
 }
 
 const StubStep = struct {

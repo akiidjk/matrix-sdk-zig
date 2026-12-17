@@ -100,6 +100,11 @@ pub fn url(self: *const TestServer, buf: []u8, path: []const u8) ![]const u8 {
     return std.fmt.bufPrint(buf, "http://127.0.0.1:{d}{s}", .{ self.listener.socket.address.getPort(), path });
 }
 
+pub fn replyJson(w: *std.Io.Writer, status: []const u8, body: []const u8) !bool {
+    try w.print("HTTP/1.1 {s}\r\nContent-Type: application/json\r\nContent-Length: {d}\r\n\r\n{s}", .{ status, body.len, body });
+    return true;
+}
+
 pub fn stall(self: *TestServer) void {
     self.stall_entered.set(self.io);
     self.release_stall.wait(self.io) catch {};
