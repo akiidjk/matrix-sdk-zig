@@ -787,7 +787,11 @@ test "login flow parsing and requests clean up after every allocation failure" {
     const handler = struct {
         fn handle(_: std.Io, target: []const u8, w: *std.Io.Writer, _: *TestServer) !bool {
             if (std.mem.eql(u8, target, "/ok/_matrix/client/v3/login")) {
-                return TestServer.replyJson(w, "200 OK", fixture);
+                // Keep the live-socket OOM response well below HttpClient's 256-byte transfer buffer
+                // so TCP read chunking cannot vary allocation counts across FailingAllocator runs.
+                // Multi-flow fixture OOM coverage runs deterministically in parseLoginFlows above
+                // and in src/auth.zig's StubTransport unit test.
+                return TestServer.replyJson(w, "200 OK", "{\"flows\":[{\"type\":\"m.login.password\"}]}");
             }
             if (std.mem.eql(u8, target, "/err/_matrix/client/v3/login")) {
                 const body = "{\"errcode\":\"M_LIMIT_EXCEEDED\",\"error\":\"Slow down\",\"retry_after_ms\":500}";

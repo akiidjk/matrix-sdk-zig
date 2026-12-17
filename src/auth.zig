@@ -620,3 +620,37 @@ test "getLoginFlows classifies transport, cancellation, concurrency and non-200 
         try std.testing.expectEqual(@as(u16, 204), outcome.failed.http_status);
     }
 }
+
+test "getLoginFlows cleans up after every allocation failure with deterministic transport" {
+    const rich_flows_body =
+        \\{"flows":[
+        \\  {"type":"m.login.password"},
+        \\  {"type":"m.login.token","get_login_token":true},
+        \\  {"type":"m.login.sso","oauth_aware_preferred":true,"identity_providers":[
+        \\    {"id":"oidc-github","name":"GitHub","icon":"mxc://example.org/icon","brand":"github"},
+        \\    {"id":"corp-saml","name":"Company SSO"}
+        \\  ]},
+        \\  {"type":"org.example.custom_login"}
+        \\]}
+    ;
+    const rate_limit_body = "{\"errcode\":\"M_LIMIT_EXCEEDED\",\"error\":\"Slow down\",\"retry_after_ms\":500}";
+
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, struct {
+        fn run(failing: std.mem.Allocator) !void {
+            var ok_stub: StubTransport = .{
+                .result = .{ .ok = .{ .status = 200, .body = rich_flows_body } },
+            };
+            var ok_outcome = try getLoginFlowsWith(&ok_stub, failing, "https://hs.example.org", .{});
+            defer ok_outcome.deinit(failing);
+            try std.testing.expect(ok_outcome == .flows);
+            try std.testing.expectEqual(@as(usize, 4), ok_outcome.flows.flows.len);
+
+            var err_stub: StubTransport = .{
+                .result = .{ .ok = .{ .status = 429, .body = rate_limit_body } },
+            };
+            var err_outcome = try getLoginFlowsWith(&err_stub, failing, "https://hs.example.org", .{});
+            defer err_outcome.deinit(failing);
+            try std.testing.expect(err_outcome == .failed and err_outcome.failed == .matrix_error);
+        }
+    }.run, .{});
+}
