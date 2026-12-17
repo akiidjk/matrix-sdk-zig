@@ -594,9 +594,17 @@ test "retry respects server delay and enforces a single overall deadline across 
 test "external cancellation interrupts retry backoff and in-flight requests without retrying" {
     const io = std.testing.io;
     const allocator = std.testing.allocator;
+    const BackoffDiag = struct {
+        var iter_start_ms: std.atomic.Value(i64) = .init(0);
+        var req2_elapsed_ms: std.atomic.Value(i64) = .init(-1);
+    };
     const handler = struct {
         fn handle(handler_io: std.Io, target: []const u8, w: *std.Io.Writer, state: *TestServer) !bool {
             if (std.mem.eql(u8, target, "/backoff")) {
+                if (state.requests.load(.acquire) >= 2) {
+                    const now_ms = std.Io.Clock.awake.now(handler_io).toMilliseconds();
+                    BackoffDiag.req2_elapsed_ms.store(now_ms - BackoffDiag.iter_start_ms.load(.acquire), .release);
+                }
                 try w.writeAll("HTTP/1.1 429 Too Many Requests\r\nRetry-After: 5\r\nContent-Length: 0\r\n\r\n");
                 try w.flush();
                 state.stall_entered.set(handler_io);
@@ -636,15 +644,24 @@ test "external cancellation interrupts retry backoff and in-flight requests with
     for ([_]std.Io.Timeout{
         .none,
         .{ .duration = .{ .raw = .fromSeconds(10), .clock = .awake } },
-    }) |timeout| {
+    }, 0..) |timeout, iter| {
         server.requests.store(0, .release);
         server.stall_entered.reset();
+        BackoffDiag.req2_elapsed_ms.store(-1, .release);
         const url = try server.url(&url_buf, "/backoff");
         const start = std.Io.Clock.awake.now(io);
+        BackoffDiag.iter_start_ms.store(start.toMilliseconds(), .release);
         var future = try io.concurrent(Runner.run, .{ &client, allocator, url, timeout });
         try server.expectCanceledAfterStall(&future, allocator);
         const elapsed_ms = start.untilNow(io, .awake).toMilliseconds();
-        try std.testing.expectEqual(@as(usize, 1), server.requests.load(.acquire));
+        const requests = server.requests.load(.acquire);
+        if (requests != 1 or elapsed_ms >= 2000) {
+            std.debug.print(
+                "\n[backoff-cancel-diag] iter={d} requests={d} elapsed_ms={d} req2_elapsed_ms={d}\n",
+                .{ iter, requests, elapsed_ms, BackoffDiag.req2_elapsed_ms.load(.acquire) },
+            );
+        }
+        try std.testing.expectEqual(@as(usize, 1), requests);
         try std.testing.expect(elapsed_ms < 2000);
     }
 
