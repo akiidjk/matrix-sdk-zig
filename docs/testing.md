@@ -8,7 +8,7 @@ Run `zig build fuzz --fuzz=10000` for a bounded LLVM fuzz campaign on UserId. Pl
 
 Run `zig build test-integration` on Linux with Docker Compose v2 or newer, sh and OpenSSL. The script starts digest-pinned PostgreSQL 18.6 and Synapse 1.167.0, provisions two disposable non-admin accounts and removes its own project and volumes on exit. The Synapse healthcheck uses curl inside the container.
 
-The [SDK probe](../tests/synapse.zig) uses one `HttpClient` and a shared 10-second deadline. It validates the explicit loopback URL through `/_matrix/client/versions`, then calls `/_matrix/client/v3/account/whoami` without credentials and checks for HTTP 401 with `M_MISSING_TOKEN`. Live HTTPS discovery remains unverified.
+The [SDK probe](../tests/synapse.zig) uses one `HttpClient` and a shared 10-second deadline. It validates the explicit loopback URL through `/_matrix/client/versions`, then calls `/_matrix/client/v3/account/whoami` without credentials and checks for HTTP 401 with `M_MISSING_TOKEN`.
 
 For persistent local debugging, run these from the root in one shell, keeping the same private password for subsequent restarts.
 
@@ -19,7 +19,20 @@ docker compose -f infra/synapse/compose.yml -p matrix-local port synapse 8008
 docker compose -f infra/synapse/compose.yml -p matrix-local down
 ```
 
-Only loopback HTTP is published on a dynamic port. The database is private to Compose. Use synthetic data. Never use this configuration for deployment. Live tests require a separately authorized TLS homeserver, isolated users, devices, private rooms, run IDs and cleanup. Do not send live credentials to fork builds. Destructive and load tests stay local to isolated environments.
+Only loopback HTTP is published on a dynamic port. The database is private to Compose. Use synthetic data. Never use this configuration for deployment. Live tests involving accounts require a separately authorized TLS homeserver, isolated users, devices, private rooms, run IDs and cleanup. Do not send live credentials to fork builds. Destructive and load tests stay local to isolated environments.
+
+## Public discovery
+
+Run either command manually to print the discovered homeserver URL and advertised versions. These examples make unauthenticated HTTPS requests to `/.well-known/matrix/client` and `/_matrix/client/versions`. Keep public network requests out of the offline test and CI suites.
+
+```sh
+zig build example-discover -- matrix.org
+zig build example-discover -- mozilla.org
+```
+
+On 2026-12-17, `matrix.org` delegated to `https://matrix-client.matrix.org`. The well-known request to `mozilla.org` returned a 301 redirect to `www.mozilla.org`, which delegated to `https://mozilla.modular.im`. The SDK follows up to five well-known redirects by default.
+
+Both servers advertised 25 versions through `v1.17`. This check confirmed HTTPS discovery on both servers. Neither advertised the SDK target, `v1.19`. Public server responses can change.
 
 ## Adding coverage
 

@@ -5,6 +5,7 @@ on:
     paths: &code
       - 'src/**'
       - 'tests/**'
+      - 'examples/**'
       - 'infra/**'
       - 'build.zig'
       - 'build.zig.zon'
