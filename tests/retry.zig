@@ -594,9 +594,17 @@ test "retry respects server delay and enforces a single overall deadline across 
 test "external cancellation interrupts retry backoff and in-flight requests without retrying" {
     const io = std.testing.io;
     const allocator = std.testing.allocator;
+    const BackoffDiag = struct {
+        var iter_start_ms: std.atomic.Value(i64) = .init(0);
+        var req2_elapsed_ms: std.atomic.Value(i64) = .init(-1);
+    };
     const handler = struct {
         fn handle(handler_io: std.Io, target: []const u8, w: *std.Io.Writer, state: *TestServer) !bool {
             if (std.mem.eql(u8, target, "/backoff")) {
+                if (state.requests.load(.acquire) >= 2) {
+                    const now_ms = std.Io.Clock.awake.now(handler_io).toMilliseconds();
+                    BackoffDiag.req2_elapsed_ms.store(now_ms - BackoffDiag.iter_start_ms.load(.acquire), .release);
+                }
                 try w.writeAll("HTTP/1.1 429 Too Many Requests\r\nRetry-After: 5\r\nContent-Length: 0\r\n\r\n");
                 try w.flush();
                 state.stall_entered.set(handler_io);
@@ -636,16 +644,25 @@ test "external cancellation interrupts retry backoff and in-flight requests with
     for ([_]std.Io.Timeout{
         .none,
         .{ .duration = .{ .raw = .fromSeconds(10), .clock = .awake } },
-    }) |timeout| {
+    }, 0..) |timeout, iter| {
         server.requests.store(0, .release);
         server.stall_entered.reset();
+        BackoffDiag.req2_elapsed_ms.store(-1, .release);
         const url = try server.url(&url_buf, "/backoff");
         const start = std.Io.Clock.awake.now(io);
+        BackoffDiag.iter_start_ms.store(start.toMilliseconds(), .release);
         var future = try io.concurrent(Runner.run, .{ &client, allocator, url, timeout });
         try server.expectCanceledAfterStall(&future, allocator);
         const elapsed_ms = start.untilNow(io, .awake).toMilliseconds();
+        const requests = server.requests.load(.acquire);
+        if (requests != 1 or elapsed_ms >= 2000) {
+            std.debug.print(
+                "\n[backoff-cancel-diag] iter={d} requests={d} elapsed_ms={d} req2_elapsed_ms={d}\n",
+                .{ iter, requests, elapsed_ms, BackoffDiag.req2_elapsed_ms.load(.acquire) },
+            );
+        }
+        try std.testing.expectEqual(@as(usize, 1), requests);
         try std.testing.expect(elapsed_ms < 2000);
-        try std.testing.expectEqual(@as(usize, 1), server.requests.load(.acquire));
     }
 
     // Cancel while stalled mid-request never triggers a retry.
@@ -658,6 +675,126 @@ test "external cancellation interrupts retry backoff and in-flight requests with
         var future = try io.concurrent(Runner.run, .{ &client, allocator, url, .none });
         try server.expectCanceledAfterStall(&future, allocator);
         try std.testing.expectEqual(@as(usize, 1), server.requests.load(.acquire));
+    }
+}
+
+test "external cancellation during long Retry-After stays fast even when io.sleep is uninterruptible" {
+    const base_io = std.testing.io;
+    const allocator = std.testing.allocator;
+
+    const UninterruptibleSleep = struct {
+        var sleep_entered: std.Io.Event = .unset;
+        var track_entry: std.atomic.Value(bool) = .init(false);
+
+        fn sleep(userdata: ?*anyopaque, timeout: std.Io.Timeout) std.Io.Cancelable!void {
+            if (track_entry.load(.acquire)) {
+                sleep_entered.set(base_io);
+            }
+            const prev = base_io.swapCancelProtection(.blocked);
+            defer _ = base_io.swapCancelProtection(prev);
+            base_io.vtable.sleep(userdata, timeout) catch unreachable;
+        }
+    };
+
+    var wrapped_vtable = base_io.vtable.*;
+    wrapped_vtable.sleep = UninterruptibleSleep.sleep;
+    const wrapped_io: std.Io = .{ .userdata = base_io.userdata, .vtable = &wrapped_vtable };
+
+    const handler = struct {
+        fn handle(handler_io: std.Io, target: []const u8, w: *std.Io.Writer, state: *TestServer) !bool {
+            if (std.mem.eql(u8, target, "/backoff")) {
+                try w.writeAll("HTTP/1.1 429 Too Many Requests\r\nRetry-After: 5\r\nContent-Length: 0\r\n\r\n");
+                try w.flush();
+                state.stall_entered.set(handler_io);
+                return true;
+            }
+            if (std.mem.eql(u8, target, "/respect-delay")) {
+                const hit = state.target_hits.fetchAdd(1, .acq_rel) + 1;
+                if (hit == 1) {
+                    const body = "{\"errcode\":\"M_LIMIT_EXCEEDED\",\"error\":\"Wait\",\"retry_after_ms\":80}";
+                    try w.print(
+                        "HTTP/1.1 429 Too Many Requests\r\nContent-Type: application/json\r\nContent-Length: {d}\r\n\r\n{s}",
+                        .{ body.len, body },
+                    );
+                    return true;
+                }
+                try w.writeAll("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok");
+                return true;
+            }
+            return error.UnexpectedTarget;
+        }
+    }.handle;
+
+    var server: TestServer = undefined;
+    try server.start(base_io, handler);
+    defer server.deinit();
+
+    var client = matrix.HttpClient.init(allocator, wrapped_io);
+    defer client.deinit();
+
+    var url_buf: [128]u8 = undefined;
+    const Runner = struct {
+        fn run(
+            c: *matrix.HttpClient,
+            alloc: std.mem.Allocator,
+            target_url: []const u8,
+            timeout: std.Io.Timeout,
+        ) matrix.HttpClient.Error!matrix.HttpClient.Response {
+            return c.get(alloc, target_url, .{
+                .timeout = timeout,
+                .retry = .{ .max_retries = 3, .initial_delay_ms = 100, .max_delay_ms = 1000 },
+            });
+        }
+    };
+
+    for ([_]std.Io.Timeout{
+        .none,
+        .{ .duration = .{ .raw = .fromSeconds(10), .clock = .awake } },
+    }) |timeout| {
+        server.requests.store(0, .release);
+        server.stall_entered.reset();
+        UninterruptibleSleep.sleep_entered.reset();
+        UninterruptibleSleep.track_entry.store(true, .release);
+        defer UninterruptibleSleep.track_entry.store(false, .release);
+
+        const url = try server.url(&url_buf, "/backoff");
+        const start = std.Io.Clock.awake.now(base_io);
+        var future = try base_io.concurrent(Runner.run, .{ &client, allocator, url, timeout });
+        const stall_res = server.stall_entered.waitTimeout(base_io, .{
+            .duration = .{ .raw = .fromSeconds(2), .clock = .awake },
+        });
+        const sleep_res = UninterruptibleSleep.sleep_entered.waitTimeout(base_io, .{
+            .duration = .{ .raw = .fromSeconds(2), .clock = .awake },
+        });
+        if (future.cancel(base_io)) |result| {
+            var owned = result;
+            owned.deinit(allocator);
+            try stall_res;
+            try sleep_res;
+            return error.TestUnexpectedResult;
+        } else |err| {
+            try stall_res;
+            try sleep_res;
+            try std.testing.expectEqual(error.Canceled, err);
+        }
+        const elapsed_ms = start.untilNow(base_io, .awake).toMilliseconds();
+        try std.testing.expectEqual(@as(usize, 1), server.requests.load(.acquire));
+        try std.testing.expect(elapsed_ms < 2000);
+    }
+
+    // Even with uninterruptible sleep slices, normal Retry-After / retry_after_ms delays are still honored.
+    server.target_hits.store(0, .release);
+    UninterruptibleSleep.track_entry.store(false, .release);
+    {
+        const start = std.Io.Clock.awake.now(base_io);
+        var resp = try client.get(allocator, try server.url(&url_buf, "/respect-delay"), .{
+            .retry = .{ .max_retries = 2, .initial_delay_ms = 0, .max_delay_ms = 0 },
+        });
+        defer resp.deinit(allocator);
+        const elapsed_ms = start.untilNow(base_io, .awake).toMilliseconds();
+        try std.testing.expectEqual(@as(u16, 200), resp.status);
+        try std.testing.expectEqual(@as(usize, 2), server.target_hits.load(.acquire));
+        try std.testing.expect(elapsed_ms >= 75);
     }
 }
 
