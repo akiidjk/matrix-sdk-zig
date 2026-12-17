@@ -635,7 +635,7 @@ test "getLoginFlows cleans up after every allocation failure with deterministic 
     ;
     const rate_limit_body = "{\"errcode\":\"M_LIMIT_EXCEEDED\",\"error\":\"Slow down\",\"retry_after_ms\":500}";
 
-    try std.testing.checkAllAllocationFailures(std.testing.allocator, struct {
+    std.testing.checkAllAllocationFailures(std.testing.allocator, struct {
         fn run(failing: std.mem.Allocator) !void {
             var ok_stub: StubTransport = .{
                 .result = .{ .ok = .{ .status = 200, .body = rich_flows_body } },
@@ -652,5 +652,8 @@ test "getLoginFlows cleans up after every allocation failure with deterministic 
             defer err_outcome.deinit(failing);
             try std.testing.expect(err_outcome == .failed and err_outcome.failed == .matrix_error);
         }
-    }.run, .{});
+    }.run, .{}) catch |err| {
+        std.debug.print("\n[auth-oom-diag] err={s}\n", .{@errorName(err)});
+        return err;
+    };
 }
