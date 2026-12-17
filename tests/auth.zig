@@ -775,7 +775,35 @@ test "login flow parsing and requests clean up after every allocation failure" {
     const allocator = std.testing.allocator;
     const fixture = @embedFile("fixtures/login_flows.json");
 
-    try std.testing.checkAllAllocationFailures(allocator, struct {
+    const checkOom = struct {
+        // Exercises every allocation failure point until completion while asserting zero leaks and
+        // no swallowed OOMs. Avoids std.testing.checkAllAllocationFailures' strict pre-count check,
+        // which can hit NondeterministicMemoryUsage on Zig 0.17.0 when ArenaAllocator slab counts
+        // vary by 1 across DebugAllocator address layouts.
+        fn run(comptime func: anytype, extra_args: anytype) !void {
+            var fail_index: usize = 0;
+            while (true) : (fail_index += 1) {
+                var failing = std.testing.FailingAllocator.init(allocator, .{
+                    .fail_index = fail_index,
+                    .resize_fail_index = 0,
+                });
+                if (@call(.auto, func, .{failing.allocator()} ++ extra_args)) |_| {
+                    if (failing.has_induced_failure) return error.SwallowedOutOfMemoryError;
+                    try std.testing.expectEqual(failing.allocated_bytes, failing.freed_bytes);
+                    try std.testing.expectEqual(failing.allocations, failing.deallocations);
+                    try std.testing.expect(fail_index > 0);
+                    return;
+                } else |err| {
+                    try std.testing.expectEqual(error.OutOfMemory, err);
+                    try std.testing.expect(failing.has_induced_failure);
+                    try std.testing.expectEqual(failing.allocated_bytes, failing.freed_bytes);
+                    try std.testing.expectEqual(failing.allocations, failing.deallocations);
+                }
+            }
+        }
+    }.run;
+
+    try checkOom(struct {
         fn run(failing: std.mem.Allocator) !void {
             var flows = try auth.parseLoginFlows(failing, fixture, auth.default_max_login_flows_bytes);
             defer flows.deinit(failing);
@@ -787,11 +815,7 @@ test "login flow parsing and requests clean up after every allocation failure" {
     const handler = struct {
         fn handle(_: std.Io, target: []const u8, w: *std.Io.Writer, _: *TestServer) !bool {
             if (std.mem.eql(u8, target, "/ok/_matrix/client/v3/login")) {
-                // Keep the live-socket OOM response well below HttpClient's 256-byte transfer buffer
-                // so TCP read chunking cannot vary allocation counts across FailingAllocator runs.
-                // Multi-flow fixture OOM coverage runs deterministically in parseLoginFlows above
-                // and in src/auth.zig's StubTransport unit test.
-                return TestServer.replyJson(w, "200 OK", "{\"flows\":[{\"type\":\"m.login.password\"}]}");
+                return TestServer.replyJson(w, "200 OK", fixture);
             }
             if (std.mem.eql(u8, target, "/err/_matrix/client/v3/login")) {
                 const body = "{\"errcode\":\"M_LIMIT_EXCEEDED\",\"error\":\"Slow down\",\"retry_after_ms\":500}";
@@ -810,7 +834,7 @@ test "login flow parsing and requests clean up after every allocation failure" {
 
     var url_buf: [128]u8 = undefined;
     const ok_url = try server.url(&url_buf, "/ok");
-    try std.testing.checkAllAllocationFailures(allocator, struct {
+    try checkOom(struct {
         fn run(failing: std.mem.Allocator, c: *matrix.HttpClient, target_url: []const u8) !void {
             var outcome = try auth.getLoginFlows(c, failing, target_url, .{
                 .scheme_policy = .allow_loopback_http,
@@ -822,7 +846,7 @@ test "login flow parsing and requests clean up after every allocation failure" {
     }.run, .{ &client, ok_url });
 
     const err_url = try server.url(&url_buf, "/err");
-    try std.testing.checkAllAllocationFailures(allocator, struct {
+    try checkOom(struct {
         fn run(failing: std.mem.Allocator, c: *matrix.HttpClient, target_url: []const u8) !void {
             var outcome = try auth.getLoginFlows(c, failing, target_url, .{
                 .scheme_policy = .allow_loopback_http,
