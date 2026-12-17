@@ -22,6 +22,19 @@ const sdk = b.dependency("matrix_sdk", .{ .target = target, .optimize = optimize
 app.addImport("matrix", sdk.module("matrix"));
 ```
 
+## Examples
+
+Compile all examples or run them individually:
+
+```sh
+zig build examples
+zig build example-event
+zig build example-discover -- matrix.org
+```
+
+- [examples/event.zig](examples/event.zig) runs completely offline on synthetic JSON to show `parseJson` ownership, typed `Event` handling and malformed item isolation without printing message bodies.
+- [examples/discover.zig](examples/discover.zig) accepts a Matrix server name (for example `matrix.org`), runs HTTPS homeserver discovery with a finite deadline, and prints the normalized homeserver URL and sanitized versions. Pass only the server name. Avoid entering a full Matrix user ID because `zig build` can repeat the command and its arguments on failure.
+
 ## HTTP retries
 
 GET requests make one attempt unless you enable retries. Pass `.retry = matrix.RetryPolicy.default` to allow up to three additional attempts per GET, including during discovery.
