@@ -635,8 +635,36 @@ test "getLoginFlows cleans up after every allocation failure with deterministic 
     ;
     const rate_limit_body = "{\"errcode\":\"M_LIMIT_EXCEEDED\",\"error\":\"Slow down\",\"retry_after_ms\":500}";
 
-    std.testing.checkAllAllocationFailures(std.testing.allocator, struct {
-        fn run(failing: std.mem.Allocator) !void {
+    const checkOom = struct {
+        // Exercises every allocation failure point until completion while asserting zero leaks and
+        // no swallowed OOMs. Avoids std.testing.checkAllAllocationFailures' strict pre-count check,
+        // which can hit NondeterministicMemoryUsage on Zig 0.17.0 when ArenaAllocator slab counts
+        // vary by 1 across DebugAllocator address layouts.
+        fn run(comptime func: anytype) !void {
+            var fail_index: usize = 0;
+            while (true) : (fail_index += 1) {
+                var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{
+                    .fail_index = fail_index,
+                    .resize_fail_index = 0,
+                });
+                if (func(failing.allocator())) |_| {
+                    if (failing.has_induced_failure) return error.SwallowedOutOfMemoryError;
+                    try std.testing.expectEqual(failing.allocated_bytes, failing.freed_bytes);
+                    try std.testing.expectEqual(failing.allocations, failing.deallocations);
+                    try std.testing.expect(fail_index > 0);
+                    return;
+                } else |err| {
+                    try std.testing.expectEqual(error.OutOfMemory, err);
+                    try std.testing.expect(failing.has_induced_failure);
+                    try std.testing.expectEqual(failing.allocated_bytes, failing.freed_bytes);
+                    try std.testing.expectEqual(failing.allocations, failing.deallocations);
+                }
+            }
+        }
+    }.run;
+
+    try checkOom(struct {
+        fn call(failing: std.mem.Allocator) !void {
             var ok_stub: StubTransport = .{
                 .result = .{ .ok = .{ .status = 200, .body = rich_flows_body } },
             };
@@ -644,7 +672,11 @@ test "getLoginFlows cleans up after every allocation failure with deterministic 
             defer ok_outcome.deinit(failing);
             try std.testing.expect(ok_outcome == .flows);
             try std.testing.expectEqual(@as(usize, 4), ok_outcome.flows.flows.len);
+        }
+    }.call);
 
+    try checkOom(struct {
+        fn call(failing: std.mem.Allocator) !void {
             var err_stub: StubTransport = .{
                 .result = .{ .ok = .{ .status = 429, .body = rate_limit_body } },
             };
@@ -652,8 +684,5 @@ test "getLoginFlows cleans up after every allocation failure with deterministic 
             defer err_outcome.deinit(failing);
             try std.testing.expect(err_outcome == .failed and err_outcome.failed == .matrix_error);
         }
-    }.run, .{}) catch |err| {
-        std.debug.print("\n[auth-oom-diag] err={s}\n", .{@errorName(err)});
-        return err;
-    };
+    }.call);
 }
