@@ -4,8 +4,11 @@ const HttpClient = @import("HttpClient.zig");
 const json = @import("json.zig");
 const MatrixError = @import("MatrixError.zig");
 const transport_error = @import("transport_error.zig");
+const UserId = @import("UserId.zig");
+const DeviceId = @import("identifiers.zig").DeviceId;
 
 pub const default_max_login_flows_bytes: usize = 64 * 1024;
+pub const default_max_login_response_bytes: usize = 64 * 1024;
 const login_path = "/_matrix/client/v3/login";
 
 pub const SchemePolicy = discovery.SchemePolicy;
@@ -163,14 +166,7 @@ pub const LoginFlowsOutcome = union(enum) {
     /// Returns true when the server returned HTTP 404 with Matrix errcode `M_UNRECOGNIZED`,
     /// indicating legacy login is unsupported while leaving `.failed.matrix_error` intact.
     pub fn legacyAuthUnsupported(self: LoginFlowsOutcome) bool {
-        return switch (self) {
-            .flows => false,
-            .failed => |reason| switch (reason) {
-                .matrix_error => |err| err.value.status == 404 and
-                    std.mem.eql(u8, err.value.errcode, "M_UNRECOGNIZED"),
-                else => false,
-            },
-        };
+        return self == .failed and self.failed == .matrix_error and isUnrecognized(self.failed.matrix_error);
     }
 };
 
@@ -368,14 +364,7 @@ fn getLoginFlowsWith(
     };
     defer response.deinit(allocator);
 
-    if (response.status != 200) {
-        if (response.status >= 400 and response.body.len != 0) {
-            if (try parseMatrixErrorResponse(allocator, response.status, response.body)) |matrix_err| {
-                return .{ .failed = .{ .matrix_error = matrix_err } };
-            }
-        }
-        return .{ .failed = .{ .http_status = response.status } };
-    }
+    if (response.status != 200) return .{ .failed = try statusFailure(ErrorReason, allocator, response) };
 
     const flows = parseLoginFlows(allocator, response.body, options.max_body_bytes) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
@@ -507,6 +496,483 @@ fn buildLoginFlow(allocator: std.mem.Allocator, raw: RawFlow) std.mem.Allocator.
     return .{ .unknown = try allocator.dupe(u8, kind) };
 }
 
+pub const UserIdentifier = union(enum) {
+    /// `m.id.user`: a full Matrix user ID or a localpart.
+    user: []const u8,
+    /// `m.id.thirdparty`: a canonicalised third-party identifier.
+    thirdparty: struct { medium: []const u8, address: []const u8 },
+    /// `m.id.phone`: an ISO 3166-1 alpha-2 country code and a phone number.
+    phone: struct { country: []const u8, phone: []const u8 },
+
+    pub fn identifierType(self: UserIdentifier) []const u8 {
+        return switch (self) {
+            .user => "m.id.user",
+            .thirdparty => "m.id.thirdparty",
+            .phone => "m.id.phone",
+        };
+    }
+
+    fn isValid(self: UserIdentifier) bool {
+        return switch (self) {
+            .user => |user| isValidText(user),
+            .thirdparty => |id| isValidText(id.medium) and isValidText(id.address),
+            .phone => |id| isValidText(id.country) and isValidText(id.phone),
+        };
+    }
+
+    fn writeJson(self: UserIdentifier, w: *std.json.Stringify) std.json.Stringify.Error!void {
+        try w.beginObject();
+        try w.objectField("type");
+        try w.write(self.identifierType());
+        switch (self) {
+            .user => |user| {
+                try w.objectField("user");
+                try w.write(user);
+            },
+            .thirdparty => |id| {
+                try w.objectField("medium");
+                try w.write(id.medium);
+                try w.objectField("address");
+                try w.write(id.address);
+            },
+            .phone => |id| {
+                try w.objectField("country");
+                try w.write(id.country);
+                try w.objectField("phone");
+                try w.write(id.phone);
+            },
+        }
+        try w.endObject();
+    }
+};
+
+/// Secrets are borrowed. Every field must be nonempty UTF-8 without NUL.
+/// Matrix v1.19 places no further restriction on passwords, so other control
+/// characters are allowed and JSON-escaped.
+pub const LoginCredentials = union(enum) {
+    password: struct { identifier: UserIdentifier, password: []const u8 },
+    token: struct { token: []const u8 },
+
+    pub fn loginType(self: LoginCredentials) []const u8 {
+        return switch (self) {
+            .password => "m.login.password",
+            .token => "m.login.token",
+        };
+    }
+
+    /// Prints the login type and identifier type only. `{any}` bypasses this and prints secrets.
+    pub fn format(self: LoginCredentials, w: *std.Io.Writer) std.Io.Writer.Error!void {
+        switch (self) {
+            .password => |p| try w.print("m.login.password(identifier={s}, password=[REDACTED])", .{p.identifier.identifierType()}),
+            .token => try w.writeAll("m.login.token(token=[REDACTED])"),
+        }
+    }
+
+    fn isValid(self: LoginCredentials) bool {
+        return switch (self) {
+            .password => |p| p.identifier.isValid() and isValidText(p.password),
+            .token => |t| isValidText(t.token),
+        };
+    }
+};
+
+pub const LoginRequest = struct {
+    credentials: LoginCredentials,
+    /// Must pass `DeviceId.parse` when set.
+    device_id: ?[]const u8 = null,
+    initial_device_display_name: ?[]const u8 = null,
+    /// Sends `"refresh_token": true` only when set.
+    refresh_token: bool = false,
+
+    /// Never prints secrets or the display name. `{any}` bypasses this and prints secrets.
+    pub fn format(self: LoginRequest, w: *std.Io.Writer) std.Io.Writer.Error!void {
+        try w.print("LoginRequest{{ credentials={f}, device_id={?s}, refresh_token={} }}", .{
+            self.credentials,
+            self.device_id,
+            self.refresh_token,
+        });
+    }
+
+    fn isValid(self: LoginRequest) bool {
+        if (!self.credentials.isValid()) return false;
+        if (self.device_id) |id| _ = DeviceId.parse(id) catch return false;
+        if (self.initial_device_display_name) |name| if (!isValidText(name)) return false;
+        return true;
+    }
+
+    fn writeJson(self: LoginRequest, writer: *std.Io.Writer) std.json.Stringify.Error!void {
+        var w: std.json.Stringify = .{ .writer = writer };
+        try w.beginObject();
+        try w.objectField("type");
+        try w.write(self.credentials.loginType());
+        switch (self.credentials) {
+            .password => |p| {
+                try w.objectField("identifier");
+                try p.identifier.writeJson(&w);
+                try w.objectField("password");
+                try w.write(p.password);
+            },
+            .token => |t| {
+                try w.objectField("token");
+                try w.write(t.token);
+            },
+        }
+        if (self.device_id) |id| {
+            try w.objectField("device_id");
+            try w.write(id);
+        }
+        if (self.initial_device_display_name) |name| {
+            try w.objectField("initial_device_display_name");
+            try w.write(name);
+        }
+        if (self.refresh_token) {
+            try w.objectField("refresh_token");
+            try w.write(true);
+        }
+        try w.endObject();
+    }
+
+    /// Sizes the buffer first so no reallocation leaves unzeroed secret copies behind.
+    /// Free with `freeSecret`.
+    fn serialize(self: LoginRequest, allocator: std.mem.Allocator) std.mem.Allocator.Error![]u8 {
+        var counter: std.Io.Writer.Discarding = .init(&.{});
+        self.writeJson(&counter.writer) catch unreachable;
+        const out = try allocator.alloc(u8, @intCast(counter.fullCount()));
+        var fixed: std.Io.Writer = .fixed(out);
+        self.writeJson(&fixed) catch unreachable;
+        std.debug.assert(fixed.end == out.len);
+        return out;
+    }
+};
+
+/// Caller-owned result of a successful login. Release with `deinit`, which zeroes the tokens.
+pub const LoginSession = struct {
+    /// Validated with `UserId.parseHistorical` so accounts with historical localparts can log in.
+    user_id: []u8,
+    /// Nonempty visible ASCII (0x21..0x7e), safe to send in an `Authorization: Bearer` header.
+    access_token: []u8,
+    /// Validated with `DeviceId.parse`.
+    device_id: []u8,
+    /// Same constraints as `access_token`.
+    refresh_token: ?[]u8 = null,
+    expires_in_ms: ?u64 = null,
+    /// Untrusted, unvalidated `well_known.m.homeserver.base_url`. Validate it with `discovery`
+    /// before use. A malformed `well_known` object is ignored and leaves this null.
+    well_known_base_url: ?[]u8 = null,
+
+    pub fn deinit(self: *LoginSession, allocator: std.mem.Allocator) void {
+        allocator.free(self.user_id);
+        freeSecret(allocator, self.access_token);
+        allocator.free(self.device_id);
+        if (self.refresh_token) |token| freeSecret(allocator, token);
+        if (self.well_known_base_url) |url| allocator.free(url);
+        self.* = undefined;
+    }
+
+    /// Borrows `user_id` until `deinit`.
+    pub fn userId(self: LoginSession) UserId {
+        return UserId.parseHistorical(self.user_id) catch unreachable;
+    }
+
+    /// Never prints tokens. `{any}` bypasses this and prints secrets.
+    pub fn format(self: LoginSession, w: *std.Io.Writer) std.Io.Writer.Error!void {
+        try w.print("LoginSession{{ user_id={s}, device_id={s}, access_token=[REDACTED], refresh_token={s}, expires_in_ms={?d} }}", .{
+            self.user_id,
+            self.device_id,
+            if (self.refresh_token != null) "[REDACTED]" else "null",
+            self.expires_in_ms,
+        });
+    }
+};
+
+pub const LoginFailure = union(enum) {
+    invalid_base_url,
+    insecure_base_url,
+    /// The request failed local validation; nothing was sent.
+    invalid_request,
+    /// Non-200 HTTP error carrying a valid Matrix standard error JSON payload.
+    matrix_error: MatrixHttpError,
+    /// Non-200 HTTP response without a valid Matrix error payload (including unfollowed 3xx).
+    http_status: u16,
+    response_too_large,
+    /// HTTP 200 response that was empty, invalid JSON, or failed login response schema checks.
+    invalid_login_response,
+    transport: TransportFailure,
+
+    pub fn deinit(self: *LoginFailure) void {
+        switch (self.*) {
+            .matrix_error => |*err| err.deinit(),
+            else => {},
+        }
+        self.* = undefined;
+    }
+};
+
+pub const LoginOutcome = union(enum) {
+    authenticated: LoginSession,
+    failed: LoginFailure,
+
+    pub fn deinit(self: *LoginOutcome, allocator: std.mem.Allocator) void {
+        switch (self.*) {
+            .authenticated => |*session| session.deinit(allocator),
+            .failed => |*reason| reason.deinit(),
+        }
+        self.* = undefined;
+    }
+
+    /// Returns true for HTTP 404 with errcode `M_UNRECOGNIZED`, leaving `.failed.matrix_error` intact.
+    pub fn legacyAuthUnsupported(self: LoginOutcome) bool {
+        return self == .failed and self.failed == .matrix_error and isUnrecognized(self.failed.matrix_error);
+    }
+};
+
+pub const LoginOptions = struct {
+    scheme_policy: SchemePolicy = .https_only,
+    max_body_bytes: usize = default_max_login_response_bytes,
+    timeout: std.Io.Timeout = HttpClient.default_timeout,
+};
+
+pub const ParseLoginResponseError = error{ InvalidLoginResponse, ResponseTooLarge, OutOfMemory };
+pub const LoginError = error{ Canceled, ConcurrencyUnavailable, OutOfMemory };
+
+const RawLoginResponse = struct {
+    user_id: json.String,
+    access_token: json.String,
+    device_id: json.String,
+    refresh_token: JsonStringField = .absent,
+    expires_in_ms: JsonUnsignedField = .absent,
+    well_known: JsonObjectField(struct {
+        @"m.homeserver": JsonObjectField(struct { base_url: JsonStringField = .absent }) = .absent,
+    }) = .absent,
+};
+
+const JsonUnsignedField = union(enum) {
+    absent,
+    valid: u64,
+    invalid,
+
+    pub fn jsonParse(
+        allocator: std.mem.Allocator,
+        source: anytype,
+        options: std.json.ParseOptions,
+    ) std.json.ParseError(@TypeOf(source.*))!JsonUnsignedField {
+        if (try source.peekNextTokenType() != .number) {
+            try source.skipValue();
+            return .invalid;
+        }
+        const text = switch (try source.nextAllocMax(allocator, .alloc_if_needed, options.max_value_len.?)) {
+            inline .number, .allocated_number => |bytes| bytes,
+            else => unreachable,
+        };
+        // Rejects signs, fractions and exponents, which JSON numbers allow but Matrix integers here do not.
+        return .{ .valid = std.fmt.parseUnsigned(u64, text, 10) catch return .invalid };
+    }
+};
+
+fn JsonObjectField(comptime T: type) type {
+    return union(enum) {
+        absent,
+        valid: T,
+        invalid,
+
+        pub fn jsonParse(
+            allocator: std.mem.Allocator,
+            source: anytype,
+            options: std.json.ParseOptions,
+        ) std.json.ParseError(@TypeOf(source.*))!@This() {
+            if (try source.peekNextTokenType() != .object_begin) {
+                try source.skipValue();
+                return .invalid;
+            }
+            return .{ .valid = try std.json.innerParse(T, allocator, source, options) };
+        }
+    };
+}
+
+/// Parses a `POST /_matrix/client/v3/login` 200 response body into a caller-owned `LoginSession`.
+/// Ignores unknown fields and rejects malformed shapes, duplicate keys, deep nesting and oversized input.
+/// Zeroes intermediate parser buffers that hold tokens; the caller still owns and must zero `body`.
+pub fn parseLoginResponse(
+    allocator: std.mem.Allocator,
+    body: []const u8,
+    max_bytes: usize,
+) ParseLoginResponseError!LoginSession {
+    if (body.len > max_bytes) return error.ResponseTooLarge;
+    if (body.len == 0) return error.InvalidLoginResponse;
+
+    var zeroing: ZeroingAllocator = .{ .child = allocator };
+    const doc = json.parse(RawLoginResponse, zeroing.allocator(), body) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return error.InvalidLoginResponse,
+    };
+    defer doc.deinit();
+    const raw = doc.value;
+
+    _ = UserId.parseHistorical(raw.user_id.bytes) catch return error.InvalidLoginResponse;
+    _ = DeviceId.parse(raw.device_id.bytes) catch return error.InvalidLoginResponse;
+    if (!isValidToken(raw.access_token.bytes)) return error.InvalidLoginResponse;
+    const raw_refresh: ?[]const u8 = switch (raw.refresh_token) {
+        .absent => null,
+        .valid => |token| if (isValidToken(token)) token else return error.InvalidLoginResponse,
+        .invalid => return error.InvalidLoginResponse,
+    };
+    const expires_in_ms: ?u64 = switch (raw.expires_in_ms) {
+        .absent => null,
+        .valid => |ms| ms,
+        .invalid => return error.InvalidLoginResponse,
+    };
+    const raw_base_url: ?[]const u8 = switch (raw.well_known) {
+        .valid => |wk| switch (wk.@"m.homeserver") {
+            .valid => |hs| switch (hs.base_url) {
+                .valid => |url| if (isValidText(url)) url else null,
+                else => null,
+            },
+            else => null,
+        },
+        else => null,
+    };
+
+    const user_id = try allocator.dupe(u8, raw.user_id.bytes);
+    errdefer allocator.free(user_id);
+    const access_token = try allocator.dupe(u8, raw.access_token.bytes);
+    errdefer freeSecret(allocator, access_token);
+    const device_id = try allocator.dupe(u8, raw.device_id.bytes);
+    errdefer allocator.free(device_id);
+    const refresh_token = if (raw_refresh) |token| try allocator.dupe(u8, token) else null;
+    errdefer if (refresh_token) |token| freeSecret(allocator, token);
+    const well_known_base_url = if (raw_base_url) |url| try allocator.dupe(u8, url) else null;
+
+    return .{
+        .user_id = user_id,
+        .access_token = access_token,
+        .device_id = device_id,
+        .refresh_token = refresh_token,
+        .expires_in_ms = expires_in_ms,
+        .well_known_base_url = well_known_base_url,
+    };
+}
+
+/// Submits unauthenticated `POST <base_url>/_matrix/client/v3/login` with `m.login.password` or `m.login.token`.
+/// Validates the URL and request before network I/O. Defaults to HTTPS-only; pass
+/// `.scheme_policy = .allow_loopback_http` for local loopback servers. Never retries and never follows redirects.
+/// Zeroes the serialized request and the response body before freeing them.
+/// Caller owns the returned `LoginOutcome` and must call `deinit`.
+pub fn login(
+    client: *HttpClient,
+    allocator: std.mem.Allocator,
+    base_url: []const u8,
+    request: LoginRequest,
+    options: LoginOptions,
+) LoginError!LoginOutcome {
+    return loginWith(client, allocator, base_url, request, options);
+}
+
+fn loginWith(
+    transport: anytype,
+    allocator: std.mem.Allocator,
+    base_url: []const u8,
+    request: LoginRequest,
+    options: LoginOptions,
+) LoginError!LoginOutcome {
+    const target_url = loginUrl(allocator, base_url, options.scheme_policy) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.InvalidBaseUrl => return .{ .failed = .invalid_base_url },
+        error.InsecureBaseUrl => return .{ .failed = .insecure_base_url },
+    };
+    defer allocator.free(target_url);
+    if (!request.isValid()) return .{ .failed = .invalid_request };
+
+    const body = try request.serialize(allocator);
+    defer freeSecret(allocator, body);
+
+    var response = transport.post(allocator, target_url, body, .{
+        .content_type = HttpClient.json_content_type,
+        .max_body_bytes = options.max_body_bytes,
+        .timeout = options.timeout,
+    }) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.Canceled => return error.Canceled,
+        error.ConcurrencyUnavailable => return error.ConcurrencyUnavailable,
+        error.ResponseTooLarge => return .{ .failed = .response_too_large },
+        else => return .{ .failed = .{ .transport = transport_error.map(err) } },
+    };
+    defer {
+        std.crypto.secureZero(u8, response.body);
+        response.deinit(allocator);
+    }
+
+    if (response.status != 200) return .{ .failed = try statusFailure(LoginFailure, allocator, response) };
+
+    const session = parseLoginResponse(allocator, response.body, options.max_body_bytes) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.ResponseTooLarge => return .{ .failed = .response_too_large },
+        error.InvalidLoginResponse => return .{ .failed = .invalid_login_response },
+    };
+    return .{ .authenticated = session };
+}
+
+fn statusFailure(comptime Failure: type, allocator: std.mem.Allocator, response: HttpClient.Response) std.mem.Allocator.Error!Failure {
+    if (response.status >= 400 and response.body.len != 0) {
+        if (try parseMatrixErrorResponse(allocator, response.status, response.body)) |matrix_err| {
+            return .{ .matrix_error = matrix_err };
+        }
+    }
+    return .{ .http_status = response.status };
+}
+
+fn isUnrecognized(err: MatrixHttpError) bool {
+    return err.value.status == 404 and std.mem.eql(u8, err.value.errcode, "M_UNRECOGNIZED");
+}
+
+fn isValidText(bytes: []const u8) bool {
+    return isValidNonEmptyText(bytes) and std.unicode.utf8ValidateSlice(bytes);
+}
+
+/// Nonempty visible ASCII (0x21..0x7e), safe to place in an `Authorization: Bearer` header.
+fn isValidToken(bytes: []const u8) bool {
+    if (bytes.len == 0) return false;
+    for (bytes) |byte| {
+        if (byte < 0x21 or byte > 0x7e) return false;
+    }
+    return true;
+}
+
+fn freeSecret(allocator: std.mem.Allocator, bytes: []u8) void {
+    std.crypto.secureZero(u8, bytes);
+    allocator.free(bytes);
+}
+
+/// Zeroes every buffer it frees so JSON parser copies of tokens do not outlive parsing.
+const ZeroingAllocator = struct {
+    child: std.mem.Allocator,
+
+    fn allocator(self: *ZeroingAllocator) std.mem.Allocator {
+        return .{ .ptr = self, .vtable = &.{
+            .alloc = alloc,
+            .resize = resize,
+            .remap = std.mem.Allocator.noRemap,
+            .free = free,
+        } };
+    }
+
+    fn alloc(ctx: *anyopaque, len: usize, alignment: std.mem.Alignment, ret_addr: usize) ?[*]u8 {
+        const self: *ZeroingAllocator = @ptrCast(@alignCast(ctx));
+        return self.child.rawAlloc(len, alignment, ret_addr);
+    }
+
+    // Refuse shrinking so callers copy and free, which zeroes the whole old buffer.
+    fn resize(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ret_addr: usize) bool {
+        const self: *ZeroingAllocator = @ptrCast(@alignCast(ctx));
+        return new_len >= memory.len and self.child.rawResize(memory, alignment, new_len, ret_addr);
+    }
+
+    fn free(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, ret_addr: usize) void {
+        const self: *ZeroingAllocator = @ptrCast(@alignCast(ctx));
+        std.crypto.secureZero(u8, memory);
+        self.child.rawFree(memory, alignment, ret_addr);
+    }
+};
+
 const StubTransport = struct {
     expected_url: []const u8 = "https://hs.example.org/_matrix/client/v3/login",
     result: union(enum) {
@@ -518,6 +984,45 @@ const StubTransport = struct {
     observed_timeout: ?std.Io.Timeout = null,
     observed_retry: ?HttpClient.RetryPolicy = null,
     observed_max_bytes: ?usize = null,
+    observed_content_type: ?[]const u8 = null,
+    post_calls: usize = 0,
+    body_buf: [1024]u8 = undefined,
+    body_len: usize = 0,
+
+    fn sentBody(self: *const @This()) []const u8 {
+        return self.body_buf[0..self.body_len];
+    }
+
+    fn post(
+        self: *@This(),
+        allocator: std.mem.Allocator,
+        url: []const u8,
+        body: []const u8,
+        options: HttpClient.PostOptions,
+    ) HttpClient.Error!HttpClient.Response {
+        self.post_calls += 1;
+        self.observed_content_type = options.content_type;
+        self.observed_headers_len = options.headers.len;
+        self.observed_timeout = options.timeout;
+        self.observed_max_bytes = options.max_body_bytes;
+        @memcpy(self.body_buf[0..body.len], body);
+        self.body_len = body.len;
+        return self.respond(allocator, url, options.max_body_bytes);
+    }
+
+    fn respond(self: *@This(), allocator: std.mem.Allocator, url: []const u8, max_body_bytes: usize) HttpClient.Error!HttpClient.Response {
+        if (!std.mem.eql(u8, self.expected_url, url)) return error.InvalidUrl;
+        return switch (self.result) {
+            .err => |e| e,
+            .ok => |ok| blk: {
+                if (ok.body.len > max_body_bytes) return error.ResponseTooLarge;
+                break :blk .{
+                    .status = ok.status,
+                    .body = try allocator.dupe(u8, ok.body),
+                };
+            },
+        };
+    }
 
     fn get(
         self: *@This(),
@@ -530,17 +1035,7 @@ const StubTransport = struct {
         self.observed_timeout = options.timeout;
         self.observed_retry = options.retry;
         self.observed_max_bytes = options.max_body_bytes;
-        if (!std.mem.eql(u8, self.expected_url, url)) return error.InvalidUrl;
-        return switch (self.result) {
-            .err => |e| e,
-            .ok => |ok| blk: {
-                if (ok.body.len > options.max_body_bytes) return error.ResponseTooLarge;
-                break :blk .{
-                    .status = ok.status,
-                    .body = try allocator.dupe(u8, ok.body),
-                };
-            },
-        };
+        return self.respond(allocator, url, options.max_body_bytes);
     }
 };
 
@@ -683,6 +1178,390 @@ test "getLoginFlows cleans up after every allocation failure with deterministic 
             var err_outcome = try getLoginFlowsWith(&err_stub, failing, "https://hs.example.org", .{});
             defer err_outcome.deinit(failing);
             try std.testing.expect(err_outcome == .failed and err_outcome.failed == .matrix_error);
+        }
+    }.call);
+}
+
+const minimal_login_response = "{\"user_id\":\"@alice:example.org\",\"access_token\":\"synthetic_tok_access\",\"device_id\":\"SYNTHDEV\"}";
+
+fn expectSerialized(expected: []const u8, request: LoginRequest) !void {
+    const body = try request.serialize(std.testing.allocator);
+    defer freeSecret(std.testing.allocator, body);
+    try std.testing.expectEqualStrings(expected, body);
+}
+
+test "LoginRequest serializes every identifier, credential type and optional field" {
+    try expectSerialized(
+        \\{"type":"m.login.password","identifier":{"type":"m.id.user","user":"alice"},"password":"synthetic-password"}
+    , .{ .credentials = .{ .password = .{ .identifier = .{ .user = "alice" }, .password = "synthetic-password" } } });
+    try expectSerialized(
+        \\{"type":"m.login.password","identifier":{"type":"m.id.thirdparty","medium":"email","address":"alice@example.org"},"password":"p"}
+    , .{ .credentials = .{ .password = .{
+        .identifier = .{ .thirdparty = .{ .medium = "email", .address = "alice@example.org" } },
+        .password = "p",
+    } } });
+    try expectSerialized(
+        \\{"type":"m.login.password","identifier":{"type":"m.id.phone","country":"GB","phone":"07700900000"},"password":"p"}
+    , .{ .credentials = .{ .password = .{
+        .identifier = .{ .phone = .{ .country = "GB", .phone = "07700900000" } },
+        .password = "p",
+    } } });
+    try expectSerialized(
+        \\{"type":"m.login.token","token":"synthetic_tok_login","device_id":"SYNTHDEV","initial_device_display_name":"Zig \"SDK\" é","refresh_token":true}
+    , .{
+        .credentials = .{ .token = .{ .token = "synthetic_tok_login" } },
+        .device_id = "SYNTHDEV",
+        .initial_device_display_name = "Zig \"SDK\" é",
+        .refresh_token = true,
+    });
+    // JSON escaping of quotes, backslashes and control characters in user and password.
+    try expectSerialized(
+        \\{"type":"m.login.password","identifier":{"type":"m.id.user","user":"@a\"b\\c:example.org"},"password":"p\"w\\d\n\t\u0001é"}
+    , .{ .credentials = .{ .password = .{ .identifier = .{ .user = "@a\"b\\c:example.org" }, .password = "p\"w\\d\n\t\x01é" } } });
+}
+
+test "login rejects invalid requests and URLs before network I/O" {
+    const valid_identifier: UserIdentifier = .{ .user = "alice" };
+    const bad_text = [_][]const u8{ "", "a\x00b", "\xff", "\xed\xa0\x80" };
+    var requests: std.ArrayList(LoginRequest) = .empty;
+    defer requests.deinit(std.testing.allocator);
+    for (bad_text) |bad| {
+        try requests.appendSlice(std.testing.allocator, &.{
+            .{ .credentials = .{ .password = .{ .identifier = valid_identifier, .password = bad } } },
+            .{ .credentials = .{ .password = .{ .identifier = .{ .user = bad }, .password = "p" } } },
+            .{ .credentials = .{ .password = .{ .identifier = .{ .thirdparty = .{ .medium = bad, .address = "a@example.org" } }, .password = "p" } } },
+            .{ .credentials = .{ .password = .{ .identifier = .{ .thirdparty = .{ .medium = "email", .address = bad } }, .password = "p" } } },
+            .{ .credentials = .{ .password = .{ .identifier = .{ .phone = .{ .country = bad, .phone = "1" } }, .password = "p" } } },
+            .{ .credentials = .{ .password = .{ .identifier = .{ .phone = .{ .country = "GB", .phone = bad } }, .password = "p" } } },
+            .{ .credentials = .{ .token = .{ .token = bad } } },
+            .{ .credentials = .{ .token = .{ .token = "t" } }, .device_id = bad },
+            .{ .credentials = .{ .token = .{ .token = "t" } }, .initial_device_display_name = bad },
+        });
+    }
+    for (requests.items) |request| {
+        var stub: StubTransport = .{ .result = .{ .ok = .{ .status = 200, .body = minimal_login_response } } };
+        var outcome = try loginWith(&stub, std.testing.allocator, "https://hs.example.org", request, .{});
+        defer outcome.deinit(std.testing.allocator);
+        try std.testing.expect(outcome == .failed and outcome.failed == .invalid_request);
+        try std.testing.expectEqual(@as(usize, 0), stub.post_calls);
+    }
+
+    const valid: LoginRequest = .{ .credentials = .{ .token = .{ .token = "t" } } };
+    const url_cases = [_]struct { url: []const u8, policy: SchemePolicy, tag: std.meta.Tag(LoginFailure) }{
+        .{ .url = "http://127.0.0.1:8008", .policy = .https_only, .tag = .insecure_base_url },
+        .{ .url = "http://hs.example.org", .policy = .allow_loopback_http, .tag = .insecure_base_url },
+        .{ .url = "https://user:pw@hs.example.org", .policy = .https_only, .tag = .invalid_base_url },
+        .{ .url = "not a url", .policy = .https_only, .tag = .invalid_base_url },
+    };
+    for (url_cases) |c| {
+        var stub: StubTransport = .{ .result = .{ .ok = .{ .status = 200, .body = minimal_login_response } } };
+        var outcome = try loginWith(&stub, std.testing.allocator, c.url, valid, .{ .scheme_policy = c.policy });
+        defer outcome.deinit(std.testing.allocator);
+        try std.testing.expect(outcome == .failed);
+        try std.testing.expectEqual(c.tag, std.meta.activeTag(outcome.failed));
+        try std.testing.expectEqual(@as(usize, 0), stub.post_calls);
+    }
+}
+
+test "login formatting redacts passwords and tokens" {
+    const allocator = std.testing.allocator;
+    const secrets = [_][]const u8{ "synthetic-password", "synthetic_tok_login", "synthetic_tok_access", "synthetic_tok_refresh" };
+
+    const password_request: LoginRequest = .{
+        .credentials = .{ .password = .{ .identifier = .{ .user = "alice" }, .password = secrets[0] } },
+        .device_id = "SYNTHDEV",
+        .refresh_token = true,
+    };
+    const token_request: LoginRequest = .{ .credentials = .{ .token = .{ .token = secrets[1] } } };
+    var session = try parseLoginResponse(allocator,
+        \\{"user_id":"@alice:example.org","access_token":"synthetic_tok_access","device_id":"SYNTHDEV","refresh_token":"synthetic_tok_refresh","expires_in_ms":60000}
+    , default_max_login_response_bytes);
+    defer session.deinit(allocator);
+
+    const outputs = [_][]u8{
+        try std.fmt.allocPrint(allocator, "{f}", .{password_request}),
+        try std.fmt.allocPrint(allocator, "{f}", .{password_request.credentials}),
+        try std.fmt.allocPrint(allocator, "{f}", .{token_request}),
+        try std.fmt.allocPrint(allocator, "{f}", .{token_request.credentials}),
+        try std.fmt.allocPrint(allocator, "{f}", .{session}),
+    };
+    defer for (outputs) |out| allocator.free(out);
+    for (outputs) |out| {
+        try std.testing.expect(std.mem.indexOf(u8, out, "[REDACTED]") != null);
+        for (secrets) |secret| try std.testing.expect(std.mem.indexOf(u8, out, secret) == null);
+    }
+    try std.testing.expectEqualStrings(
+        "LoginRequest{ credentials=m.login.password(identifier=m.id.user, password=[REDACTED]), device_id=SYNTHDEV, refresh_token=true }",
+        outputs[0],
+    );
+    try std.testing.expectEqualStrings(
+        "LoginSession{ user_id=@alice:example.org, device_id=SYNTHDEV, access_token=[REDACTED], refresh_token=[REDACTED], expires_in_ms=60000 }",
+        outputs[4],
+    );
+}
+
+test "parseLoginResponse decodes required, optional and unknown fields" {
+    const allocator = std.testing.allocator;
+    {
+        var session = try parseLoginResponse(allocator, minimal_login_response, default_max_login_response_bytes);
+        defer session.deinit(allocator);
+        try std.testing.expectEqualStrings("@alice:example.org", session.user_id);
+        try std.testing.expectEqualStrings("alice", session.userId().localpart);
+        try std.testing.expectEqualStrings("synthetic_tok_access", session.access_token);
+        try std.testing.expectEqualStrings("SYNTHDEV", session.device_id);
+        try std.testing.expect(session.refresh_token == null);
+        try std.testing.expect(session.expires_in_ms == null);
+        try std.testing.expect(session.well_known_base_url == null);
+    }
+    {
+        var session = try parseLoginResponse(allocator,
+            \\{"home_server":"example.org","org.example.extra":{"nested":[1,{"x":null}]},
+            \\ "user_id":"@Alice:example.org","access_token":"tok\/en","device_id":"DEV",
+            \\ "refresh_token":"synthetic_tok_refresh","expires_in_ms":18446744073709551615,
+            \\ "well_known":{"m.homeserver":{"base_url":"https://matrix.example.org/"},"m.identity_server":{"base_url":"https://id.example.org"}}}
+        , default_max_login_response_bytes);
+        defer session.deinit(allocator);
+        try std.testing.expectEqualStrings("@Alice:example.org", session.user_id);
+        try std.testing.expectEqualStrings("tok/en", session.access_token);
+        try std.testing.expectEqualStrings("synthetic_tok_refresh", session.refresh_token.?);
+        try std.testing.expectEqual(@as(?u64, std.math.maxInt(u64)), session.expires_in_ms);
+        try std.testing.expectEqualStrings("https://matrix.example.org/", session.well_known_base_url.?);
+    }
+    // Malformed advisory well_known is ignored rather than discarding the issued session.
+    for ([_][]const u8{
+        "null",                                           "\"https://x\"",                       "[]",
+        "{}",                                             "{\"m.homeserver\":null}",             "{\"m.homeserver\":\"https://x\"}",
+        "{\"m.homeserver\":{}}",                          "{\"m.homeserver\":{\"base_url\":1}}", "{\"m.homeserver\":{\"base_url\":\"\"}}",
+        "{\"m.homeserver\":{\"base_url\":\"a\\u0000\"}}",
+    }) |well_known| {
+        var buf: [256]u8 = undefined;
+        const body = try std.fmt.bufPrint(&buf, "{{\"user_id\":\"@a:x\",\"access_token\":\"t\",\"device_id\":\"D\",\"well_known\":{s}}}", .{well_known});
+        var session = try parseLoginResponse(allocator, body, default_max_login_response_bytes);
+        defer session.deinit(allocator);
+        try std.testing.expect(session.well_known_base_url == null);
+    }
+}
+
+test "parseLoginResponse rejects malformed, oversized and unsafe responses" {
+    const allocator = std.testing.allocator;
+    try std.testing.expectError(error.ResponseTooLarge, parseLoginResponse(allocator, minimal_login_response, 16));
+
+    const deep = @as([140]u8, @splat('[')) ++ @as([140]u8, @splat(']'));
+    const prefix = "{\"user_id\":\"@a:x\",\"device_id\":\"D\",\"access_token\":\"t\"";
+    for ([_][]const u8{
+        "",
+        "  ",
+        "{",
+        "[]",
+        "null",
+        "{}",
+        minimal_login_response ++ " trailing",
+        "{\"access_token\":\"t\",\"device_id\":\"D\"}",
+        "{\"user_id\":\"@a:x\",\"device_id\":\"D\"}",
+        "{\"user_id\":\"@a:x\",\"access_token\":\"t\"}",
+        "{\"user_id\":null,\"access_token\":\"t\",\"device_id\":\"D\"}",
+        "{\"user_id\":\"@a:x\",\"access_token\":[116],\"device_id\":\"D\"}",
+        "{\"user_id\":\"@a:x\",\"access_token\":\"t\",\"device_id\":1}",
+        "{\"user_id\":\"alice\",\"access_token\":\"t\",\"device_id\":\"D\"}",
+        "{\"user_id\":\"@a:bad host\",\"access_token\":\"t\",\"device_id\":\"D\"}",
+        "{\"user_id\":\"@a:x\",\"access_token\":\"t\",\"device_id\":\"\"}",
+        "{\"user_id\":\"@a:x\",\"access_token\":\"t\",\"device_id\":\"D\\u0000\"}",
+        "{\"user_id\":\"@a:x\",\"access_token\":\"\",\"device_id\":\"D\"}",
+        prefix ++ ",\"access_token\":\"t\"}",
+        "{\"user_id\":\"@a:x\",\"device_id\":\"D\",\"access_token\":\"t\\r\\nX-Injected: 1\"}",
+        "{\"user_id\":\"@a:x\",\"device_id\":\"D\",\"access_token\":\"t\\n\"}",
+        "{\"user_id\":\"@a:x\",\"device_id\":\"D\",\"access_token\":\"t\\u0000\"}",
+        "{\"user_id\":\"@a:x\",\"device_id\":\"D\",\"access_token\":\"t\\u0001\"}",
+        "{\"user_id\":\"@a:x\",\"device_id\":\"D\",\"access_token\":\"t\\u007f\"}",
+        "{\"user_id\":\"@a:x\",\"device_id\":\"D\",\"access_token\":\"t ok\"}",
+        "{\"user_id\":\"@a:x\",\"device_id\":\"D\",\"access_token\":\" t\"}",
+        "{\"user_id\":\"@a:x\",\"device_id\":\"D\",\"access_token\":\"t \"}",
+        "{\"user_id\":\"@a:x\",\"device_id\":\"D\",\"access_token\":\"t\\t\"}",
+        "{\"user_id\":\"@a:x\",\"device_id\":\"D\",\"access_token\":\"tok é\"}",
+        prefix ++ ",\"refresh_token\":null}",
+        prefix ++ ",\"refresh_token\":\"\"}",
+        prefix ++ ",\"refresh_token\":1}",
+        prefix ++ ",\"refresh_token\":\"r\\r\"}",
+        prefix ++ ",\"refresh_token\":\"r\\u0000\"}",
+        prefix ++ ",\"refresh_token\":\"r\\u007f\"}",
+        prefix ++ ",\"refresh_token\":\"r \"}",
+        prefix ++ ",\"refresh_token\":\"r é\"}",
+        prefix ++ ",\"expires_in_ms\":-1}",
+        prefix ++ ",\"expires_in_ms\":-0}",
+        prefix ++ ",\"expires_in_ms\":1.5}",
+        prefix ++ ",\"expires_in_ms\":1.0}",
+        prefix ++ ",\"expires_in_ms\":1e3}",
+        prefix ++ ",\"expires_in_ms\":18446744073709551616}",
+        prefix ++ ",\"expires_in_ms\":\"1000\"}",
+        prefix ++ ",\"expires_in_ms\":true}",
+        prefix ++ ",\"expires_in_ms\":null}",
+        prefix ++ ",\"extra\":{\"a\":1,\"a\":2}}",
+        prefix ++ ",\"well_known\":{\"m.homeserver\":{\"base_url\":\"a\",\"base_url\":\"b\"}}}",
+        prefix ++ ",\"extra\":" ++ deep ++ "}",
+    }) |bad| {
+        try std.testing.expectError(error.InvalidLoginResponse, parseLoginResponse(allocator, bad, default_max_login_response_bytes));
+    }
+}
+
+test "login forwards POST JSON body, path, deadline and size without headers or retries" {
+    var stub: StubTransport = .{
+        .expected_url = "https://matrix.example.org:8448/Sub/Path/_matrix/client/v3/login",
+        .result = .{ .ok = .{ .status = 200, .body = minimal_login_response } },
+    };
+    const deadline = std.Io.Timeout.toDeadline(.{ .duration = .{ .raw = .fromSeconds(5), .clock = .awake } }, std.testing.io);
+    var outcome = try loginWith(&stub, std.testing.allocator, "HTTPS://Matrix.Example.Org:8448/Sub/Path/", .{
+        .credentials = .{ .token = .{ .token = "synthetic_tok_login" } },
+    }, .{ .max_body_bytes = 4096, .timeout = deadline });
+    defer outcome.deinit(std.testing.allocator);
+
+    try std.testing.expect(outcome == .authenticated);
+    try std.testing.expectEqualStrings("SYNTHDEV", outcome.authenticated.device_id);
+    try std.testing.expectEqual(@as(usize, 1), stub.post_calls);
+    try std.testing.expectEqualStrings(HttpClient.json_content_type, stub.observed_content_type.?);
+    try std.testing.expectEqualStrings("{\"type\":\"m.login.token\",\"token\":\"synthetic_tok_login\"}", stub.sentBody());
+    try std.testing.expectEqual(@as(usize, 0), stub.observed_headers_len.?);
+    try std.testing.expectEqual(@as(usize, 4096), stub.observed_max_bytes.?);
+    try std.testing.expect(std.meta.eql(deadline, stub.observed_timeout.?));
+    try std.testing.expect(stub.observed_redirects == null and stub.observed_retry == null);
+
+    // Loopback HTTP requires the explicit opt-in.
+    var loopback: StubTransport = .{
+        .expected_url = "http://127.0.0.1:8008/_matrix/client/v3/login",
+        .result = .{ .ok = .{ .status = 200, .body = minimal_login_response } },
+    };
+    var loopback_outcome = try loginWith(&loopback, std.testing.allocator, "http://127.0.0.1:8008", .{
+        .credentials = .{ .token = .{ .token = "t" } },
+    }, .{ .scheme_policy = .allow_loopback_http });
+    defer loopback_outcome.deinit(std.testing.allocator);
+    try std.testing.expect(loopback_outcome == .authenticated);
+}
+
+test "login classifies Matrix errors, statuses, malformed bodies and transport failures" {
+    const request: LoginRequest = .{ .credentials = .{ .token = .{ .token = "t" } } };
+    const Expect = union(enum) { matrix: struct { status: u16, errcode: []const u8 }, status: u16, tag: std.meta.Tag(LoginFailure) };
+    const cases = [_]struct { status: u16, body: []const u8, expect: Expect }{
+        .{ .status = 403, .body = "{\"errcode\":\"M_FORBIDDEN\",\"error\":\"Invalid password\"}", .expect = .{ .matrix = .{ .status = 403, .errcode = "M_FORBIDDEN" } } },
+        .{ .status = 403, .body = "{\"errcode\":\"M_USER_DEACTIVATED\",\"error\":\"Deactivated\"}", .expect = .{ .matrix = .{ .status = 403, .errcode = "M_USER_DEACTIVATED" } } },
+        .{ .status = 400, .body = "{\"errcode\":\"M_BAD_JSON\",\"error\":\"Bad\"}", .expect = .{ .matrix = .{ .status = 400, .errcode = "M_BAD_JSON" } } },
+        .{ .status = 429, .body = "{\"errcode\":\"M_LIMIT_EXCEEDED\",\"error\":\"Slow\",\"retry_after_ms\":10}", .expect = .{ .matrix = .{ .status = 429, .errcode = "M_LIMIT_EXCEEDED" } } },
+        .{ .status = 404, .body = "{\"errcode\":\"M_UNRECOGNIZED\",\"error\":\"No\"}", .expect = .{ .matrix = .{ .status = 404, .errcode = "M_UNRECOGNIZED" } } },
+        .{ .status = 302, .body = "{\"errcode\":\"M_UNKNOWN\",\"error\":\"moved\"}", .expect = .{ .status = 302 } },
+        .{ .status = 502, .body = "Bad Gateway", .expect = .{ .status = 502 } },
+        .{ .status = 401, .body = "", .expect = .{ .status = 401 } },
+        .{ .status = 200, .body = "{\"errcode\":\"M_UNKNOWN\",\"error\":\"x\"}", .expect = .{ .tag = .invalid_login_response } },
+        .{ .status = 200, .body = "", .expect = .{ .tag = .invalid_login_response } },
+    };
+    for (cases) |c| {
+        var stub: StubTransport = .{ .result = .{ .ok = .{ .status = c.status, .body = c.body } } };
+        var outcome = try loginWith(&stub, std.testing.allocator, "https://hs.example.org", request, .{});
+        defer outcome.deinit(std.testing.allocator);
+        try std.testing.expect(outcome == .failed);
+        switch (c.expect) {
+            .matrix => |m| {
+                try std.testing.expect(outcome.failed == .matrix_error);
+                try std.testing.expectEqual(m.status, outcome.failed.matrix_error.value.status);
+                try std.testing.expectEqualStrings(m.errcode, outcome.failed.matrix_error.value.errcode);
+                try std.testing.expectEqual(m.status == 404, outcome.legacyAuthUnsupported());
+            },
+            .status => |status| {
+                try std.testing.expect(outcome.failed == .http_status);
+                try std.testing.expectEqual(status, outcome.failed.http_status);
+            },
+            .tag => |tag| try std.testing.expectEqual(tag, std.meta.activeTag(outcome.failed)),
+        }
+    }
+
+    const transport_cases = [_]struct { err: HttpClient.Error, expected: TransportFailure }{
+        .{ .err = error.ConnectionFailed, .expected = .connection_failed },
+        .{ .err = error.TlsFailed, .expected = .tls_failed },
+        .{ .err = error.TruncatedResponse, .expected = .truncated_response },
+        .{ .err = error.Timeout, .expected = .timeout },
+    };
+    for (transport_cases) |c| {
+        var stub: StubTransport = .{ .result = .{ .err = c.err } };
+        var outcome = try loginWith(&stub, std.testing.allocator, "https://hs.example.org", request, .{});
+        defer outcome.deinit(std.testing.allocator);
+        try std.testing.expect(outcome == .failed and outcome.failed == .transport);
+        try std.testing.expectEqual(c.expected, outcome.failed.transport);
+        try std.testing.expectEqual(@as(usize, 1), stub.post_calls);
+    }
+    {
+        var stub: StubTransport = .{ .result = .{ .ok = .{ .status = 200, .body = minimal_login_response } } };
+        var outcome = try loginWith(&stub, std.testing.allocator, "https://hs.example.org", request, .{ .max_body_bytes = 8 });
+        defer outcome.deinit(std.testing.allocator);
+        try std.testing.expect(outcome == .failed and outcome.failed == .response_too_large);
+    }
+    for ([_]HttpClient.Error{ error.Canceled, error.ConcurrencyUnavailable }) |err| {
+        var stub: StubTransport = .{ .result = .{ .err = err } };
+        try std.testing.expectError(err, loginWith(&stub, std.testing.allocator, "https://hs.example.org", request, .{}));
+    }
+}
+
+test "ZeroingAllocator zeroes freed memory and refuses shrinking" {
+    var backing: [64]u8 = undefined;
+    var fba = std.heap.FixedBufferAllocator.init(&backing);
+    var zeroing: ZeroingAllocator = .{ .child = fba.allocator() };
+    const a = zeroing.allocator();
+    const buf = try a.alloc(u8, 16);
+    @memset(buf, 'S');
+    try std.testing.expect(!a.resize(buf, 8));
+    a.free(buf);
+    try std.testing.expect(std.mem.allEqual(u8, backing[0..16], 0));
+}
+
+test "login cleans up after every allocation failure" {
+    const full_response =
+        \\{"user_id":"@alice:example.org","access_token":"synthetic_tok_access","device_id":"SYNTHDEV",
+        \\ "refresh_token":"synthetic_tok_refresh","expires_in_ms":60000,
+        \\ "well_known":{"m.homeserver":{"base_url":"https://matrix.example.org"}}}
+    ;
+    const checkOom = struct {
+        // Same Zig 0.17.0-safe sweep as the getLoginFlows OOM test above.
+        fn run(comptime func: anytype) !void {
+            var fail_index: usize = 0;
+            while (true) : (fail_index += 1) {
+                var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{
+                    .fail_index = fail_index,
+                    .resize_fail_index = 0,
+                });
+                if (func(failing.allocator())) |_| {
+                    if (failing.has_induced_failure) return error.SwallowedOutOfMemoryError;
+                    try std.testing.expectEqual(failing.allocated_bytes, failing.freed_bytes);
+                    try std.testing.expectEqual(failing.allocations, failing.deallocations);
+                    try std.testing.expect(fail_index > 0);
+                    return;
+                } else |err| {
+                    try std.testing.expectEqual(error.OutOfMemory, err);
+                    try std.testing.expect(failing.has_induced_failure);
+                    try std.testing.expectEqual(failing.allocated_bytes, failing.freed_bytes);
+                    try std.testing.expectEqual(failing.allocations, failing.deallocations);
+                }
+            }
+        }
+    }.run;
+
+    try checkOom(struct {
+        fn call(failing: std.mem.Allocator) !void {
+            var stub: StubTransport = .{ .result = .{ .ok = .{ .status = 200, .body = full_response } } };
+            var outcome = try loginWith(&stub, failing, "https://hs.example.org", .{
+                .credentials = .{ .password = .{ .identifier = .{ .user = "alice" }, .password = "synthetic-password" } },
+                .device_id = "SYNTHDEV",
+                .refresh_token = true,
+            }, .{});
+            defer outcome.deinit(failing);
+            try std.testing.expect(outcome == .authenticated);
+            try std.testing.expect(outcome.authenticated.well_known_base_url != null);
+        }
+    }.call);
+
+    try checkOom(struct {
+        fn call(failing: std.mem.Allocator) !void {
+            var stub: StubTransport = .{ .result = .{ .ok = .{ .status = 403, .body = "{\"errcode\":\"M_FORBIDDEN\",\"error\":\"Invalid password\"}" } } };
+            var outcome = try loginWith(&stub, failing, "https://hs.example.org", .{
+                .credentials = .{ .token = .{ .token = "synthetic_tok_login" } },
+            }, .{});
+            defer outcome.deinit(failing);
+            try std.testing.expect(outcome == .failed and outcome.failed == .matrix_error);
         }
     }.call);
 }

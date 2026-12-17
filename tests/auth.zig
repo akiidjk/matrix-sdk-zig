@@ -856,3 +856,215 @@ test "login flow parsing and requests clean up after every allocation failure" {
         }
     }.run, .{ &client, err_url });
 }
+
+const login_fixture = @embedFile("fixtures/login_response.json");
+const password_request: auth.LoginRequest = .{
+    .credentials = .{ .password = .{ .identifier = .{ .user = "@alice:example.org" }, .password = "synthetic-password" } },
+    .initial_device_display_name = "Synthetic device",
+};
+const token_request: auth.LoginRequest = .{
+    .credentials = .{ .token = .{ .token = "synthetic_tok_login" } },
+    .device_id = "SYNTHDEV",
+    .refresh_token = true,
+};
+
+fn loginHandler(_: std.Io, target: []const u8, w: *std.Io.Writer, state: *TestServer) !bool {
+    if (!std.mem.eql(u8, state.lastMethod(), "POST")) return error.UnexpectedMethod;
+    const path = std.mem.cutSuffix(u8, target, "/_matrix/client/v3/login") orelse return error.UnexpectedTarget;
+    if (std.mem.eql(u8, path, "") or std.mem.eql(u8, path, "/Synapse/Local")) return TestServer.replyJson(w, "200 OK", login_fixture);
+    if (std.mem.eql(u8, path, "/forbidden")) return TestServer.replyJson(w, "403 Forbidden", "{\"errcode\":\"M_FORBIDDEN\",\"error\":\"Invalid username or password\"}");
+    if (std.mem.eql(u8, path, "/limited")) return TestServer.replyJson(w, "429 Too Many Requests", "{\"errcode\":\"M_LIMIT_EXCEEDED\",\"error\":\"Too many requests\",\"retry_after_ms\":0}");
+    if (std.mem.eql(u8, path, "/unrecognized")) return TestServer.replyJson(w, "404 Not Found", "{\"errcode\":\"M_UNRECOGNIZED\",\"error\":\"Unrecognized request\"}");
+    if (std.mem.eql(u8, path, "/redirect")) {
+        try w.writeAll("HTTP/1.1 302 Found\r\nLocation: /_matrix/client/v3/login\r\nContent-Length: 0\r\n\r\n");
+        return true;
+    }
+    if (std.mem.eql(u8, path, "/malformed")) return TestServer.replyJson(w, "200 OK", "{\"user_id\":\"@alice:example.org\",\"device_id\":\"D\"}");
+    return error.UnexpectedTarget;
+}
+
+test "login submits password and token credentials as JSON POST and decodes the session" {
+    const io = std.testing.io;
+    const allocator = std.testing.allocator;
+    var server: TestServer = undefined;
+    try server.start(io, loginHandler);
+    defer server.deinit();
+    var client = matrix.HttpClient.init(allocator, io);
+    defer client.deinit();
+    var url_buf: [128]u8 = undefined;
+
+    // Default HTTPS-only policy rejects loopback HTTP before connecting.
+    {
+        var outcome = try auth.login(&client, allocator, try server.url(&url_buf, ""), password_request, .{});
+        defer outcome.deinit(allocator);
+        try std.testing.expect(outcome == .failed and outcome.failed == .insecure_base_url);
+        try std.testing.expectEqual(@as(usize, 0), server.accepted.load(.acquire));
+    }
+
+    const cases = [_]struct { path: []const u8, request: auth.LoginRequest, body: []const u8, target: []const u8 }{
+        .{
+            .path = "/Synapse/Local/",
+            .request = password_request,
+            .body = "{\"type\":\"m.login.password\",\"identifier\":{\"type\":\"m.id.user\",\"user\":\"@alice:example.org\"},\"password\":\"synthetic-password\",\"initial_device_display_name\":\"Synthetic device\"}",
+            .target = "/Synapse/Local/_matrix/client/v3/login",
+        },
+        .{
+            .path = "",
+            .request = token_request,
+            .body = "{\"type\":\"m.login.token\",\"token\":\"synthetic_tok_login\",\"device_id\":\"SYNTHDEV\",\"refresh_token\":true}",
+            .target = "/_matrix/client/v3/login",
+        },
+    };
+    for (cases) |c| {
+        server.requests.store(0, .release);
+        var outcome = try auth.login(&client, allocator, try server.url(&url_buf, c.path), c.request, .{
+            .scheme_policy = .allow_loopback_http,
+        });
+        defer outcome.deinit(allocator);
+        @memset(&url_buf, 0);
+
+        try std.testing.expectEqual(@as(usize, 1), server.requests.load(.acquire));
+        try std.testing.expectEqualStrings("POST", server.lastMethod());
+        try std.testing.expectEqualStrings(c.target, server.lastTarget());
+        try std.testing.expectEqualStrings("application/json", server.lastHeader("content-type").?);
+        try std.testing.expect(server.lastHeader("authorization") == null);
+        try std.testing.expectEqualStrings(c.body, server.lastBody());
+
+        try std.testing.expect(outcome == .authenticated);
+        const session = outcome.authenticated;
+        try std.testing.expectEqualStrings("@alice:example.org", session.user_id);
+        try std.testing.expectEqualStrings("example.org", session.userId().server.bytes);
+        try std.testing.expectEqualStrings("synthetic_tok_access", session.access_token);
+        try std.testing.expectEqualStrings("SYNTHDEV", session.device_id);
+        try std.testing.expectEqualStrings("synthetic_tok_refresh", session.refresh_token.?);
+        try std.testing.expectEqual(@as(?u64, 60000), session.expires_in_ms);
+        try std.testing.expectEqualStrings("https://matrix.example.org", session.well_known_base_url.?);
+    }
+}
+
+test "login classifies Matrix errors, never follows redirects and never retries" {
+    const io = std.testing.io;
+    const allocator = std.testing.allocator;
+    var server: TestServer = undefined;
+    try server.start(io, loginHandler);
+    defer server.deinit();
+    var client = matrix.HttpClient.init(allocator, io);
+    defer client.deinit();
+    var url_buf: [128]u8 = undefined;
+
+    const matrix_cases = [_]struct { path: []const u8, status: u16, errcode: []const u8 }{
+        .{ .path = "/forbidden", .status = 403, .errcode = "M_FORBIDDEN" },
+        .{ .path = "/limited", .status = 429, .errcode = "M_LIMIT_EXCEEDED" },
+        .{ .path = "/unrecognized", .status = 404, .errcode = "M_UNRECOGNIZED" },
+    };
+    for (matrix_cases) |c| {
+        server.requests.store(0, .release);
+        var outcome = try auth.login(&client, allocator, try server.url(&url_buf, c.path), password_request, .{
+            .scheme_policy = .allow_loopback_http,
+        });
+        defer outcome.deinit(allocator);
+        try std.testing.expectEqual(@as(usize, 1), server.requests.load(.acquire));
+        try std.testing.expect(outcome == .failed and outcome.failed == .matrix_error);
+        try std.testing.expectEqual(c.status, outcome.failed.matrix_error.value.status);
+        try std.testing.expectEqualStrings(c.errcode, outcome.failed.matrix_error.value.errcode);
+        try std.testing.expectEqual(c.status == 404, outcome.legacyAuthUnsupported());
+    }
+    {
+        server.requests.store(0, .release);
+        var outcome = try auth.login(&client, allocator, try server.url(&url_buf, "/redirect"), token_request, .{
+            .scheme_policy = .allow_loopback_http,
+        });
+        defer outcome.deinit(allocator);
+        try std.testing.expect(outcome == .failed and outcome.failed == .http_status);
+        try std.testing.expectEqual(@as(u16, 302), outcome.failed.http_status);
+        try std.testing.expectEqual(@as(usize, 1), server.requests.load(.acquire));
+    }
+    {
+        var outcome = try auth.login(&client, allocator, try server.url(&url_buf, "/malformed"), token_request, .{
+            .scheme_policy = .allow_loopback_http,
+        });
+        defer outcome.deinit(allocator);
+        try std.testing.expect(outcome == .failed and outcome.failed == .invalid_login_response);
+    }
+    {
+        var outcome = try auth.login(&client, allocator, try server.url(&url_buf, ""), token_request, .{
+            .scheme_policy = .allow_loopback_http,
+            .max_body_bytes = 16,
+        });
+        defer outcome.deinit(allocator);
+        try std.testing.expect(outcome == .failed and outcome.failed == .response_too_large);
+    }
+}
+
+test "login enforces timeout and propagates cancellation without retrying" {
+    const io = std.testing.io;
+    const allocator = std.testing.allocator;
+    const handler = struct {
+        fn handle(_: std.Io, _: []const u8, _: *std.Io.Writer, state: *TestServer) !bool {
+            state.stall();
+            return false;
+        }
+    }.handle;
+    var server: TestServer = undefined;
+    try server.start(io, handler);
+    defer server.deinit();
+    var client = matrix.HttpClient.init(allocator, io);
+    defer client.deinit();
+    var url_buf: [128]u8 = undefined;
+    const url = try server.url(&url_buf, "");
+
+    {
+        var outcome = try auth.login(&client, allocator, url, password_request, .{
+            .scheme_policy = .allow_loopback_http,
+            .timeout = .{ .duration = .{ .raw = .fromMilliseconds(150), .clock = .awake } },
+        });
+        defer outcome.deinit(allocator);
+        try std.testing.expect(outcome == .failed and outcome.failed == .transport);
+        try std.testing.expectEqual(auth.TransportFailure.timeout, outcome.failed.transport);
+    }
+    try server.releaseStall();
+    try std.testing.expectEqual(@as(usize, 1), server.requests.load(.acquire));
+
+    const Runner = struct {
+        fn run(c: *matrix.HttpClient, alloc: std.mem.Allocator, base: []const u8) auth.LoginError!auth.LoginOutcome {
+            return auth.login(c, alloc, base, token_request, .{ .scheme_policy = .allow_loopback_http, .timeout = .none });
+        }
+    };
+    var future = try io.concurrent(Runner.run, .{ &client, allocator, url });
+    try server.expectCanceledAfterStall(&future, allocator);
+    try std.testing.expectEqual(@as(usize, 2), server.requests.load(.acquire));
+}
+
+test "login cleans up after every allocation failure" {
+    const io = std.testing.io;
+    const allocator = std.testing.allocator;
+    var server: TestServer = undefined;
+    try server.start(io, loginHandler);
+    defer server.deinit();
+    var client = matrix.HttpClient.init(allocator, io);
+    defer client.deinit();
+
+    var ok_buf: [128]u8 = undefined;
+    var err_buf: [128]u8 = undefined;
+    for ([_][]const u8{ try server.url(&ok_buf, ""), try server.url(&err_buf, "/forbidden") }) |url| {
+        // Zig 0.17.0-safe sweep; see "login flow parsing and requests clean up after every allocation failure".
+        var fail_index: usize = 0;
+        while (true) : (fail_index += 1) {
+            var failing = std.testing.FailingAllocator.init(allocator, .{ .fail_index = fail_index, .resize_fail_index = 0 });
+            if (auth.login(&client, failing.allocator(), url, password_request, .{ .scheme_policy = .allow_loopback_http })) |outcome| {
+                var owned = outcome;
+                owned.deinit(failing.allocator());
+                try std.testing.expect(!failing.has_induced_failure);
+                try std.testing.expectEqual(failing.allocated_bytes, failing.freed_bytes);
+                try std.testing.expectEqual(failing.allocations, failing.deallocations);
+                try std.testing.expect(fail_index > 0);
+                break;
+            } else |err| {
+                try std.testing.expectEqual(error.OutOfMemory, err);
+                try std.testing.expect(failing.has_induced_failure);
+                try std.testing.expectEqual(failing.allocated_bytes, failing.freed_bytes);
+                try std.testing.expectEqual(failing.allocations, failing.deallocations);
+            }
+        }
+    }
+}

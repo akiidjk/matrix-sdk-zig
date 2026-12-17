@@ -1,0 +1,15 @@
+{
+  "user_id": "@alice:example.org",
+  "access_token": "synthetic_tok_access",
+  "device_id": "SYNTHDEV",
+  "refresh_token": "synthetic_tok_refresh",
+  "expires_in_ms": 60000,
+  "home_server": "example.org",
+  "well_known": {
+    "m.homeserver": {
+      "base_url": "https://matrix.example.org"
+    },
+    "org.example.extra": true
+  },
+  "org.example.extra": "ignored"
+}
