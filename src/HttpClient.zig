@@ -3,6 +3,9 @@ const HttpClient = @This();
 pub const RetryPolicy = @import("RetryPolicy.zig");
 
 const max_redirect_location_bytes: usize = 8192;
+// Bound each sleep slice so cancellation stays responsive even when an Io sleep
+// misses an interrupt (for example macOS Threaded.sleepNanosleep signal races).
+const max_sleep_slice_ns: i96 = 50 * std.time.ns_per_ms;
 
 pub const default_max_body_bytes: usize = 1024 * 1024;
 pub const default_timeout: std.Io.Timeout = .{ .duration = .{ .raw = .fromSeconds(30), .clock = .awake } };
@@ -208,7 +211,13 @@ fn executeWithTimeout(
 }
 
 fn waitDeadline(deadline: std.Io.Clock.Timestamp, io: std.Io) std.Io.Cancelable!void {
-    return deadline.wait(io);
+    try io.checkCancel();
+    while (true) {
+        const remaining_ns = deadline.durationFromNow(io).raw.nanoseconds;
+        if (remaining_ns <= 0) return;
+        try io.sleep(.fromNanoseconds(@min(remaining_ns, max_sleep_slice_ns)), deadline.clock);
+        try io.checkCancel();
+    }
 }
 
 fn nextRandomU64(io: std.Io) u64 {
@@ -218,16 +227,31 @@ fn nextRandomU64(io: std.Io) u64 {
 }
 
 fn sleepBeforeRetry(io: std.Io, deadline: ?std.Io.Clock.Timestamp, delay_ms: u64) Error!void {
-    io.checkCancel() catch return error.Canceled;
+    try io.checkCancel();
+    const delay_ns: i96 = @as(i96, delay_ms) * std.time.ns_per_ms;
     if (deadline) |dl| {
         const remaining_ns = dl.durationFromNow(io).raw.nanoseconds;
-        if (remaining_ns <= 0) return error.Timeout;
-        const delay_ns = @as(i96, delay_ms) * std.time.ns_per_ms;
-        if (delay_ns >= remaining_ns) return error.Timeout;
+        if (remaining_ns <= 0 or delay_ns >= remaining_ns) return error.Timeout;
     }
     if (delay_ms == 0) return;
-    try io.sleep(.fromMilliseconds(@intCast(delay_ms)), .awake);
-    try io.checkCancel();
+
+    const target: std.Io.Clock.Timestamp = .{
+        .clock = .awake,
+        .raw = .{ .nanoseconds = std.Io.Clock.awake.now(io).nanoseconds +| delay_ns },
+    };
+    while (true) {
+        const remaining_delay_ns = target.durationFromNow(io).raw.nanoseconds;
+        if (remaining_delay_ns <= 0) break;
+
+        const slice_ns = @min(remaining_delay_ns, max_sleep_slice_ns);
+        if (deadline) |dl| {
+            const remaining_dl_ns = dl.durationFromNow(io).raw.nanoseconds;
+            if (remaining_dl_ns <= 0 or remaining_delay_ns >= remaining_dl_ns) return error.Timeout;
+        }
+
+        try io.sleep(.fromNanoseconds(slice_ns), .awake);
+        try io.checkCancel();
+    }
     if (deadline) |dl| {
         if (dl.durationFromNow(io).raw.nanoseconds <= 0) return error.Timeout;
     }
@@ -769,6 +793,112 @@ test "retry cannot start after a delayed wakeup" {
     table.sleep = Clock.cancelSleep;
     try std.testing.expectError(error.Canceled, sleepBeforeRetry(io, timeout.toTimestamp(io), 50));
     try std.testing.expectError(error.Canceled, sleepBeforeRetry(io, null, 50));
+}
+
+test "bounded waits honor cancellation, delay and deadline when sleep is uninterruptible" {
+    const FakeIo = struct {
+        elapsed_ns: i96 = 0,
+        cancel_at_ns: ?i96 = null,
+        sleep_calls: usize = 0,
+        max_slice_ns: i96 = 0,
+        overshoot_ns: i96 = 0,
+
+        fn now(ptr: ?*anyopaque, _: std.Io.Clock) std.Io.Timestamp {
+            const self: *@This() = @ptrCast(@alignCast(ptr.?));
+            return .{ .nanoseconds = self.elapsed_ns };
+        }
+
+        fn sleep(ptr: ?*anyopaque, timeout: std.Io.Timeout) std.Io.Cancelable!void {
+            const self: *@This() = @ptrCast(@alignCast(ptr.?));
+            const step_ns: i96 = switch (timeout) {
+                .none => 60 * std.time.ns_per_s,
+                .duration => |d| d.raw.nanoseconds,
+                .deadline => |dl| dl.raw.nanoseconds - self.elapsed_ns,
+            };
+            self.sleep_calls += 1;
+            if (step_ns > self.max_slice_ns) self.max_slice_ns = step_ns;
+            // Deliberately ignore cancellation during sleep to model an uninterruptible sleep syscall.
+            if (step_ns > 0) self.elapsed_ns += step_ns;
+            if (self.overshoot_ns > 0) {
+                self.elapsed_ns += self.overshoot_ns;
+                self.overshoot_ns = 0;
+            }
+        }
+
+        fn checkCancel(ptr: ?*anyopaque) std.Io.Cancelable!void {
+            const self: *@This() = @ptrCast(@alignCast(ptr.?));
+            if (self.cancel_at_ns) |at| {
+                if (self.elapsed_ns >= at) return error.Canceled;
+            }
+        }
+    };
+
+    var table = std.testing.io.vtable.*;
+    table.now = FakeIo.now;
+    table.sleep = FakeIo.sleep;
+    table.checkCancel = FakeIo.checkCancel;
+
+    // Canceling a 5-second Retry-After backoff without a timeout finishes well under 2000ms.
+    {
+        var fake: FakeIo = .{ .cancel_at_ns = 10 * std.time.ns_per_ms };
+        const io: std.Io = .{ .userdata = &fake, .vtable = &table };
+        try std.testing.expectError(error.Canceled, sleepBeforeRetry(io, null, 5_000));
+        try std.testing.expect(fake.elapsed_ns < 2_000 * std.time.ns_per_ms);
+        try std.testing.expect(fake.max_slice_ns <= max_sleep_slice_ns);
+        try std.testing.expectEqual(@as(usize, 1), fake.sleep_calls);
+    }
+
+    // Canceling a 5-second Retry-After backoff with a 10-second deadline also finishes well under 2000ms.
+    {
+        var fake: FakeIo = .{ .cancel_at_ns = 10 * std.time.ns_per_ms };
+        const io: std.Io = .{ .userdata = &fake, .vtable = &table };
+        const deadline = (std.Io.Timeout{ .duration = .{ .raw = .fromSeconds(10), .clock = .awake } }).toTimestamp(io).?;
+        try std.testing.expectError(error.Canceled, sleepBeforeRetry(io, deadline, 5_000));
+        try std.testing.expect(fake.elapsed_ns < 2_000 * std.time.ns_per_ms);
+        try std.testing.expect(fake.max_slice_ns <= max_sleep_slice_ns);
+        try std.testing.expectEqual(@as(usize, 1), fake.sleep_calls);
+    }
+
+    // Canceling a 10-second deadline waiter under uninterruptible sleep finishes well under 2000ms.
+    {
+        var fake: FakeIo = .{ .cancel_at_ns = 10 * std.time.ns_per_ms };
+        const io: std.Io = .{ .userdata = &fake, .vtable = &table };
+        const deadline = (std.Io.Timeout{ .duration = .{ .raw = .fromSeconds(10), .clock = .awake } }).toTimestamp(io).?;
+        try std.testing.expectError(error.Canceled, waitDeadline(deadline, io));
+        try std.testing.expect(fake.elapsed_ns < 2_000 * std.time.ns_per_ms);
+        try std.testing.expect(fake.max_slice_ns <= max_sleep_slice_ns);
+        try std.testing.expectEqual(@as(usize, 1), fake.sleep_calls);
+    }
+
+    // Uncanceled backoff preserves the full requested delay without busy spinning.
+    {
+        var fake: FakeIo = .{};
+        const io: std.Io = .{ .userdata = &fake, .vtable = &table };
+        try sleepBeforeRetry(io, null, 125);
+        try std.testing.expectEqual(@as(i96, 125 * std.time.ns_per_ms), fake.elapsed_ns);
+        try std.testing.expect(fake.max_slice_ns <= max_sleep_slice_ns);
+        try std.testing.expect(fake.sleep_calls >= 2 and fake.sleep_calls <= 5);
+    }
+
+    // Uncanceled deadline waiter waits until the exact deadline without busy spinning.
+    {
+        var fake: FakeIo = .{};
+        const io: std.Io = .{ .userdata = &fake, .vtable = &table };
+        const deadline = (std.Io.Timeout{ .duration = .{ .raw = .fromMilliseconds(125), .clock = .awake } }).toTimestamp(io).?;
+        try waitDeadline(deadline, io);
+        try std.testing.expectEqual(@as(i96, 125 * std.time.ns_per_ms), fake.elapsed_ns);
+        try std.testing.expect(fake.max_slice_ns <= max_sleep_slice_ns);
+        try std.testing.expect(fake.sleep_calls >= 2 and fake.sleep_calls <= 5);
+    }
+
+    // Mid-wait overshoot past the request deadline aborts the wait with Timeout.
+    {
+        var fake: FakeIo = .{ .overshoot_ns = 120 * std.time.ns_per_ms };
+        const io: std.Io = .{ .userdata = &fake, .vtable = &table };
+        const deadline = (std.Io.Timeout{ .duration = .{ .raw = .fromMilliseconds(160), .clock = .awake } }).toTimestamp(io).?;
+        try std.testing.expectError(error.Timeout, sleepBeforeRetry(io, deadline, 150));
+        try std.testing.expectEqual(@as(usize, 1), fake.sleep_calls);
+    }
 }
 
 test "validateRequest enforces header syntax, duplicates, redirect policy and loopback credentials" {
