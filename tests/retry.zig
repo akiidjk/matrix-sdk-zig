@@ -40,6 +40,9 @@ test "RetryPolicy enforces safe repeatable operations, error classification and 
         error.TlsFailed,
         error.InvalidUrl,
         error.UnsupportedScheme,
+        error.InvalidHeader,
+        error.UnsupportedOptions,
+        error.InsecureCredentials,
         error.InvalidResponse,
         error.ResponseTooLarge,
         error.UnsupportedContentEncoding,
@@ -821,4 +824,50 @@ test "Retry-After accepts the two legacy HTTP date formats" {
     for ([_][]const u8{ "Sunday, 06-Nov-94 08:49:37 GMT", "Sun Nov  6 08:49:37 1994" }) |date| {
         try std.testing.expectEqual(@as(?u64, 3500), matrix.RetryPolicy.parseRetryAfterMs(date, now));
     }
+}
+
+test "GET retries replay validated custom headers to the same origin without redirects" {
+    const io = std.testing.io;
+    const allocator = std.testing.allocator;
+    const handler = struct {
+        fn handle(_: std.Io, target: []const u8, w: *std.Io.Writer, state: *TestServer) !bool {
+            if (!std.mem.eql(u8, target, "/auth-retry")) return error.UnexpectedTarget;
+            if (!std.mem.eql(u8, state.lastHeader("authorization") orelse "", "Bearer synthetic_retry_token")) {
+                return error.MissingAuth;
+            }
+            if (!std.mem.eql(u8, state.lastHeader("x-client") orelse "", "retry-probe")) {
+                return error.MissingCustomHeader;
+            }
+            const hit = state.target_hits.fetchAdd(1, .acq_rel) + 1;
+            if (hit == 1) {
+                try w.writeAll("HTTP/1.1 503 Service Unavailable\r\nContent-Length: 4\r\n\r\nbusy");
+                return true;
+            }
+            try w.writeAll("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok");
+            return true;
+        }
+    }.handle;
+
+    var server: TestServer = undefined;
+    try server.start(io, handler);
+    defer server.deinit();
+
+    var client = matrix.HttpClient.init(allocator, io);
+    defer client.deinit();
+
+    var url_buf: [128]u8 = undefined;
+    const headers = [_]matrix.HttpClient.Header{
+        .{ .name = "Authorization", .value = "Bearer synthetic_retry_token" },
+        .{ .name = "X-Client", .value = "retry-probe" },
+    };
+    var resp = try client.get(allocator, try server.url(&url_buf, "/auth-retry"), .{
+        .headers = &headers,
+        .credential_policy = .allow_loopback_http,
+        .retry = .{ .max_retries = 2, .initial_delay_ms = 0, .max_delay_ms = 0 },
+    });
+    defer resp.deinit(allocator);
+
+    try std.testing.expectEqual(@as(u16, 200), resp.status);
+    try std.testing.expectEqualStrings("ok", resp.body);
+    try std.testing.expectEqual(@as(usize, 2), server.target_hits.load(.acquire));
 }

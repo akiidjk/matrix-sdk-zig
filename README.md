@@ -2,7 +2,7 @@
 
 A general-purpose Zig SDK for the [Matrix Client-Server API](https://spec.matrix.org/latest/client-server-api/). Apache-2.0.
 
-**M2 · Transport in progress.** Parse identifiers, inspect events, decode Matrix errors, make bounded HTTP GET requests with `HttpClient` and opt-in `RetryPolicy`, and discover or validate Matrix homeservers with `discovery`. Login, messaging and encryption are planned. [Zatrix](https://github.com/akiidjk/zatrix) will be its first desktop consumer.
+**M3 · Authentication in progress.** Parse identifiers, inspect events, decode Matrix errors, make bounded HTTP GET/POST requests with `HttpClient` (including validated custom headers and opt-in `RetryPolicy` for GET), and discover or validate Matrix homeservers with `discovery`. Login, session management, messaging and encryption are planned. [Zatrix](https://github.com/akiidjk/zatrix) will be its first desktop consumer.
 
 ## Build
 

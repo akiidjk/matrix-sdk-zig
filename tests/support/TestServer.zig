@@ -14,6 +14,12 @@ release_stall: std.Io.Event = .unset,
 stall_exited: std.Io.Event = .unset,
 last_target_len: std.atomic.Value(usize) = .init(0),
 last_target_buf: [256]u8 = undefined,
+last_method_len: std.atomic.Value(usize) = .init(0),
+last_method_buf: [16]u8 = undefined,
+last_headers_len: std.atomic.Value(usize) = .init(0),
+last_headers_buf: [4096]u8 = undefined,
+last_body_len: std.atomic.Value(usize) = .init(0),
+last_body_buf: [16384]u8 = undefined,
 handler: Handler,
 
 fn recordTarget(self: *TestServer, target: []const u8) void {
@@ -22,8 +28,57 @@ fn recordTarget(self: *TestServer, target: []const u8) void {
     self.last_target_len.store(len, .release);
 }
 
+fn recordMethod(self: *TestServer, method: []const u8) void {
+    const len = @min(method.len, self.last_method_buf.len);
+    @memcpy(self.last_method_buf[0..len], method[0..len]);
+    self.last_method_len.store(len, .release);
+}
+
+fn recordHeaders(self: *TestServer, headers: []const u8) void {
+    const len = @min(headers.len, self.last_headers_buf.len);
+    @memcpy(self.last_headers_buf[0..len], headers[0..len]);
+    self.last_headers_len.store(len, .release);
+}
+
 pub fn lastTarget(self: *const TestServer) []const u8 {
     return self.last_target_buf[0..self.last_target_len.load(.acquire)];
+}
+
+pub fn lastMethod(self: *const TestServer) []const u8 {
+    return self.last_method_buf[0..self.last_method_len.load(.acquire)];
+}
+
+pub fn lastBody(self: *const TestServer) []const u8 {
+    return self.last_body_buf[0..self.last_body_len.load(.acquire)];
+}
+
+pub fn lastHeader(self: *const TestServer, name: []const u8) ?[]const u8 {
+    const raw = self.last_headers_buf[0..self.last_headers_len.load(.acquire)];
+    return findRawHeader(raw, name);
+}
+
+pub fn countHeader(self: *const TestServer, name: []const u8) usize {
+    const raw = self.last_headers_buf[0..self.last_headers_len.load(.acquire)];
+    var count: usize = 0;
+    var lines = std.mem.splitSequence(u8, raw, "\r\n");
+    while (lines.next()) |line| {
+        if (line.len == 0) continue;
+        const colon = std.mem.findScalar(u8, line, ':') orelse continue;
+        if (std.ascii.eqlIgnoreCase(line[0..colon], name)) count += 1;
+    }
+    return count;
+}
+
+fn findRawHeader(raw: []const u8, name: []const u8) ?[]const u8 {
+    var lines = std.mem.splitSequence(u8, raw, "\r\n");
+    while (lines.next()) |line| {
+        if (line.len == 0) continue;
+        const colon = std.mem.findScalar(u8, line, ':') orelse continue;
+        if (std.ascii.eqlIgnoreCase(line[0..colon], name)) {
+            return std.mem.trim(u8, line[colon + 1 ..], " \t");
+        }
+    }
+    return null;
 }
 
 /// The background task borrows self until deinit. Keep the server at a stable address.
@@ -73,7 +128,7 @@ pub fn expectCanceledAfterStall(self: *TestServer, future: anytype, allocator: s
     }
 }
 
-fn readRequestTarget(reader: *std.Io.Reader, target_buf: []u8) !?[]const u8 {
+fn readRequest(reader: *std.Io.Reader, state: *TestServer, target_buf: []u8) !?[]const u8 {
     var head: [4096]u8 = undefined;
     var len: usize = 0;
     while (true) {
@@ -90,10 +145,25 @@ fn readRequestTarget(reader: *std.Io.Reader, target_buf: []u8) !?[]const u8 {
     const line_end = std.mem.find(u8, head[0..len], "\r\n") orelse return error.InvalidRequest;
     var parts = std.mem.splitScalar(u8, head[0..line_end], ' ');
     const method = parts.next() orelse return error.InvalidRequest;
-    if (!std.mem.eql(u8, method, "GET")) return error.UnexpectedMethod;
+    if (!std.mem.eql(u8, method, "GET") and !std.mem.eql(u8, method, "POST")) return error.UnexpectedMethod;
     const target = parts.next() orelse return error.InvalidRequest;
     if (target.len > target_buf.len) return error.TargetTooLong;
     @memcpy(target_buf[0..target.len], target);
+
+    const headers_raw = head[line_end + 2 .. len - 2];
+    const body_len: usize = if (findRawHeader(headers_raw, "content-length")) |cl|
+        std.fmt.parseInt(usize, cl, 10) catch return error.InvalidRequest
+    else
+        0;
+    if (body_len > state.last_body_buf.len) return error.RequestTooLarge;
+    if (body_len != 0) {
+        try reader.readSliceAll(state.last_body_buf[0..body_len]);
+    }
+
+    state.recordMethod(method);
+    state.recordTarget(target);
+    state.recordHeaders(headers_raw);
+    state.last_body_len.store(body_len, .release);
     return target_buf[0..target.len];
 }
 
@@ -111,9 +181,8 @@ fn serveLoop(state: *TestServer) void {
 
         while (!state.stopping.load(.acquire)) {
             var target_buf: [256]u8 = undefined;
-            const target = (readRequestTarget(&reader.interface, &target_buf) catch break) orelse break;
+            const target = (readRequest(&reader.interface, state, &target_buf) catch break) orelse break;
             _ = state.requests.fetchAdd(1, .acq_rel);
-            state.recordTarget(target);
             const keep_alive = state.handler(io, target, &writer.interface, state) catch break;
             writer.interface.flush() catch break;
             if (!keep_alive) break;

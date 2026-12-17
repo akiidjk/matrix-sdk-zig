@@ -3,6 +3,7 @@ const matrix = @import("matrix");
 const discovery = matrix.discovery;
 
 const TestServer = @import("support/TestServer.zig");
+const TlsProbe = @import("support/TlsProbe.zig");
 
 test "wellKnownUrl builds HTTPS discovery URLs from ServerName" {
     const allocator = std.testing.allocator;
@@ -509,45 +510,18 @@ test "discover requires HTTPS for well-known and never silently falls back to pl
     const io = std.testing.io;
     const allocator = std.testing.allocator;
 
-    const ProbeState = struct {
-        saw_tls_client_hello: std.atomic.Value(bool) = .init(false),
-        saw_plaintext_http: std.atomic.Value(bool) = .init(false),
-    };
-    const serveProbe = struct {
-        fn run(server: *std.Io.net.Server, server_io: std.Io, probe: *ProbeState) void {
-            const stream = server.accept(server_io) catch return;
-            defer stream.close(server_io);
-            var read_buf: [64]u8 = undefined;
-            var reader = stream.reader(server_io, &read_buf);
-            var first: [3]u8 = undefined;
-            reader.interface.readSliceAll(&first) catch return;
-            if (first[0] == 0x16 and first[1] == 0x03) {
-                probe.saw_tls_client_hello.store(true, .release);
-            } else if (std.mem.eql(u8, &first, "GET")) {
-                probe.saw_plaintext_http.store(true, .release);
-            }
-            // Reply with plaintext HTTP 200 JSON; an HTTPS client must reject this, never parse it.
-            var write_buf: [256]u8 = undefined;
-            var writer = stream.writer(server_io, &write_buf);
-            writer.interface.writeAll(
-                "HTTP/1.1 200 OK\r\nContent-Length: 48\r\n\r\n{\"m.homeserver\":{\"base_url\":\"https://x.example\"}}",
-            ) catch return;
-            writer.interface.flush() catch {};
-        }
-    }.run;
-
-    var probe: ProbeState = .{};
-    const addr = try std.Io.net.IpAddress.parseIp4("127.0.0.1", 0);
-    var server = try addr.listen(io, .{ .reuse_address = true });
-    defer server.deinit(io);
-    var server_task = try io.concurrent(serveProbe, .{ &server, io, &probe });
-    defer server_task.cancel(io);
+    var probe: TlsProbe = undefined;
+    try probe.start(
+        io,
+        "{\"m.homeserver\":{\"base_url\":\"https://x.example\"}}",
+    );
+    defer probe.deinit();
 
     var client = matrix.HttpClient.init(allocator, io);
     defer client.deinit();
 
     var name_buf: [64]u8 = undefined;
-    const server_name_str = try std.fmt.bufPrint(&name_buf, "127.0.0.1:{d}", .{server.socket.address.getPort()});
+    const server_name_str = try std.fmt.bufPrint(&name_buf, "127.0.0.1:{d}", .{probe.port()});
     const server_name = try matrix.ServerName.parse(server_name_str);
 
     var outcome = try discovery.discover(&client, allocator, server_name, .{
@@ -555,8 +529,8 @@ test "discover requires HTTPS for well-known and never silently falls back to pl
     });
     defer outcome.deinit(allocator);
 
-    try std.testing.expect(probe.saw_tls_client_hello.load(.acquire));
-    try std.testing.expect(!probe.saw_plaintext_http.load(.acquire));
+    try std.testing.expect(probe.sawTlsClientHello());
+    try std.testing.expect(!probe.sawPlaintextHttp());
     switch (outcome) {
         .fail_prompt => |reason| switch (reason) {
             .transport => {},
