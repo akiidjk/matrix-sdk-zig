@@ -9,6 +9,8 @@ raw: Value,
 event_type: []const u8,
 event_id: ?EventId,
 sender: ?UserId,
+/// Present, possibly empty, only on state events.
+state_key: ?[]const u8,
 content: union(enum) {
     message: struct { msgtype: []const u8, body: []const u8 },
     unknown,
@@ -21,6 +23,7 @@ const Envelope = struct {
     content: Value,
     event_id: OptionalString = .{},
     sender: OptionalString = .{},
+    state_key: OptionalString = .{},
 };
 
 const OptionalString = struct {
@@ -44,9 +47,11 @@ pub fn fromValue(value: Value) ParseError!Event {
         .event_type = kind,
         .event_id = if (fields.event_id.bytes) |id| EventId.parse(id) catch return error.InvalidEvent else null,
         .sender = if (fields.sender.bytes) |id| UserId.parseHistorical(id) catch return error.InvalidEvent else null,
+        .state_key = fields.state_key.bytes,
         .content = .unknown,
     };
-    if (std.mem.eql(u8, kind, "m.room.message")) {
+    // Redaction empties the content of a message.
+    if (std.mem.eql(u8, kind, "m.room.message") and fields.content.object.count() != 0) {
         const message = json.borrow(Message, fields.content) catch return error.InvalidEvent;
         event.content = .{ .message = .{ .msgtype = message.msgtype.bytes, .body = message.body.bytes } };
     }
