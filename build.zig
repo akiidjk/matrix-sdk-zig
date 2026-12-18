@@ -60,6 +60,12 @@ pub fn build(b: *std.Build) void {
         .description = "Discover a Matrix homeserver (pass -- <server-name>)",
         .passthru_args = true,
     });
+    _ = example_wiring.add(.{
+        .name = "example-sync",
+        .source = "examples/sync.zig",
+        .description = "Print sync event counts (pass -- <homeserver-url> <user-id>, token on stdin)",
+        .passthru_args = true,
+    });
     const event_exe = example_wiring.add(.{
         .name = "example-event",
         .source = "examples/event.zig",
