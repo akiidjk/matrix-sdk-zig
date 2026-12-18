@@ -14,7 +14,7 @@ rooms: std.array_hash_map.String(Room) = .empty,
 account_data: EventMap = .empty,
 
 // ponytail: duplicates older than this window pass through; unique event IDs in storage remove the limit.
-const recent_event_count = 256;
+pub const recent_event_count = 256;
 
 pub const EventKey = struct { event_type: []const u8, state_key: []const u8 = "" };
 
@@ -75,19 +75,42 @@ pub const Gap = struct {
     to: ?[]const u8,
 };
 
+/// The latest event for a key.
+pub const Write = struct { key: EventKey, event: RawEvent };
+
+pub const TimelineEvent = struct { event_id: []const u8, event: RawEvent };
+
 pub const RoomChange = struct {
     room_id: []const u8,
     membership: Membership,
+    /// Drop all previous state before applying `state`.
+    resets_state: bool = false,
+    /// In order. A later write replaces an earlier one with the same key.
+    state: []const Write = &.{},
+    account_data: []const Write = &.{},
+    /// Null fields are unchanged.
+    summary: sync.Summary = .{},
+    /// Null when unchanged.
+    unread: ?sync.UnreadCounts = null,
     /// Precedes `timeline`.
     gap: ?Gap = null,
     /// New events in server order, without duplicates or events that lack a type or event ID.
-    timeline: []const RawEvent = &.{},
+    timeline: []const TimelineEvent = &.{},
 };
 
+/// Everything a persistent store needs to follow this one. Save it in one transaction before the
+/// next sync request, which makes the server delete `to_device`.
 /// Borrows the batch and its response body.
 pub const Changes = struct {
     arena: std.heap.ArenaAllocator,
+    /// The checkpoint these changes start from. Null for an initial sync.
+    since: ?[]const u8,
+    /// The checkpoint after these changes.
+    next_batch: []const u8,
     rooms: []const RoomChange,
+    /// Global account data, in order.
+    account_data: []const Write,
+    to_device: []const RawEvent,
     /// Events skipped because their envelope could not be read.
     malformed_events: usize,
 
@@ -119,6 +142,72 @@ pub fn deinit(self: *SyncStore) void {
     self.* = undefined;
 }
 
+pub const SavedRoom = struct {
+    membership: Membership,
+    heroes: []const []const u8 = &.{},
+    joined_member_count: u64 = 0,
+    invited_member_count: u64 = 0,
+    highlight_count: u64 = 0,
+    notification_count: u64 = 0,
+};
+
+pub const RestoreError = error{ UnknownRoom, OutOfMemory };
+
+/// The `restore` functions rebuild a store from saved `Changes`. They copy their arguments.
+/// Call them on a new store, rooms first and the checkpoint last. Discard the store if one fails.
+pub fn restoreRoom(self: *SyncStore, room_id: []const u8, saved: SavedRoom) error{OutOfMemory}!void {
+    const gpa = self.allocator;
+    try self.rooms.ensureUnusedCapacity(gpa, 1);
+    std.debug.assert(!self.rooms.contains(room_id));
+    const heroes = try gpa.alloc([]const u8, saved.heroes.len);
+    var copied: usize = 0;
+    errdefer {
+        for (heroes[0..copied]) |hero| gpa.free(hero);
+        gpa.free(heroes);
+    }
+    for (heroes, saved.heroes) |*copy, hero| {
+        copy.* = try gpa.dupe(u8, hero);
+        copied += 1;
+    }
+    self.rooms.putAssumeCapacityNoClobber(try gpa.dupe(u8, room_id), .{
+        .membership = saved.membership,
+        .heroes = heroes,
+        .joined_member_count = saved.joined_member_count,
+        .invited_member_count = saved.invited_member_count,
+        .highlight_count = saved.highlight_count,
+        .notification_count = saved.notification_count,
+    });
+}
+
+pub fn restoreState(self: *SyncStore, room_id: []const u8, write: Write) RestoreError!void {
+    const target = self.rooms.getPtr(room_id) orelse return error.UnknownRoom;
+    return self.restoreEvent(&target.state, write);
+}
+
+/// Restores global account data when `room_id` is null.
+pub fn restoreAccountData(self: *SyncStore, room_id: ?[]const u8, write: Write) RestoreError!void {
+    const map = if (room_id) |id| &(self.rooms.getPtr(id) orelse return error.UnknownRoom).account_data else &self.account_data;
+    return self.restoreEvent(map, write);
+}
+
+/// Call at most `recent_event_count` times per room, oldest event first.
+pub fn restoreEventId(self: *SyncStore, room_id: []const u8, event_id: []const u8) RestoreError!void {
+    const target = self.rooms.getPtr(room_id) orelse return error.UnknownRoom;
+    try target.recent_event_ids.ensureUnusedCapacity(self.allocator, 1);
+    target.recent_event_ids.appendAssumeCapacity(try self.allocator.dupe(u8, event_id));
+}
+
+pub fn restoreCheckpoint(self: *SyncStore, next_batch: []const u8) error{OutOfMemory}!void {
+    std.debug.assert(self.next_batch == null);
+    self.next_batch = try self.allocator.dupe(u8, next_batch);
+}
+
+fn restoreEvent(self: *SyncStore, map: *EventMap, write: Write) error{OutOfMemory}!void {
+    try map.ensureUnusedCapacity(self.allocator, 1);
+    const bytes = try self.allocator.alloc(u8, packedLen(write));
+    putEvents(map, self.allocator, &.{pack(bytes, write)});
+}
+
 /// Valid until the next `apply`.
 pub fn room(self: *const SyncStore, room_id: []const u8) ?*const Room {
     return self.rooms.getPtr(room_id);
@@ -146,7 +235,7 @@ pub fn apply(self: *SyncStore, since: ?[]const u8, batch: *const sync.Batch) App
 
     for (rooms.join.map.keys(), rooms.join.map.values()) |id, joined| {
         const staged = try stage.room(id, .join, joined.state, joined.state_after, joined.timeline, joined.account_data);
-        staged.summary = joined.summary;
+        staged.change.summary = joined.summary;
         if (joined.summary.@"m.heroes") |heroes| {
             try stage.owned_lists.ensureUnusedCapacity(stage.arena, 1);
             const copies = try self.allocator.alloc([]const u8, heroes.len);
@@ -154,7 +243,7 @@ pub fn apply(self: *SyncStore, since: ?[]const u8, batch: *const sync.Batch) App
             for (copies, heroes) |*copy, hero| copy.* = try stage.dupe(hero.bytes);
             staged.heroes = copies;
         }
-        staged.unread = joined.unread_notifications;
+        staged.change.unread = joined.unread_notifications;
     }
     // A room listed twice would be staged twice, so the first section wins.
     for (rooms.invite.map.keys(), rooms.invite.map.values()) |id, invited| {
@@ -172,38 +261,51 @@ pub fn apply(self: *SyncStore, since: ?[]const u8, batch: *const sync.Batch) App
 
     const changes = try stage.arena.alloc(RoomChange, stage.rooms.items.len);
     for (changes, stage.rooms.items) |*change, staged| change.* = staged.change;
+    // Copied because the commit frees the old checkpoint, which the caller may have passed.
+    const saved_since = if (since) |token| try stage.arena.dupe(u8, token) else null;
 
     for (stage.rooms.items) |*staged| staged.commit(self);
-    putEvents(&self.account_data, self.allocator, account_data);
+    putEvents(&self.account_data, self.allocator, account_data.owned.items);
     if (self.next_batch) |token| self.allocator.free(token);
     self.next_batch = next_batch;
-    return .{ .arena = arena, .rooms = changes, .malformed_events = stage.malformed };
+    return .{
+        .arena = arena,
+        .since = saved_since,
+        .next_batch = batch.next_batch.bytes,
+        .rooms = changes,
+        .account_data = account_data.borrowed.items,
+        .to_device = batch.to_device.events,
+        .malformed_events = stage.malformed,
+    };
 }
 
-const Entry = struct { key: EventKey, event: RawEvent };
+/// The same writes twice: copies for the store, and originals that outlive the commit for `Changes`.
+const StagedWrites = struct {
+    owned: std.ArrayList(Write) = .empty,
+    borrowed: std.ArrayList(Write) = .empty,
+
+    fn append(self: *StagedWrites, stage: *Stage, write: Write) !void {
+        try self.owned.append(stage.arena, pack(try stage.alloc(packedLen(write)), write));
+        try self.borrowed.append(stage.arena, write);
+    }
+};
 
 const StagedRoom = struct {
     change: RoomChange,
     new_id: ?[]u8,
     new_room: Room,
-    state: []const Entry,
-    timeline_state: []const Entry,
-    account_data: []const Entry,
-    event_ids: []const []const u8,
-    summary: sync.Summary = .{},
+    state: []const Write = &.{},
+    account_data: []const Write = &.{},
+    event_ids: []const []const u8 = &.{},
     heroes: ?[]const []const u8 = null,
-    unread: ?sync.UnreadCounts = null,
 
     fn commit(self: *StagedRoom, store: *SyncStore) void {
         const gpa = store.allocator;
         if (self.new_id) |id| store.rooms.putAssumeCapacityNoClobber(id, self.new_room);
         const target = store.rooms.getPtr(self.change.room_id).?;
-        const membership = self.change.membership;
-        // Stripped state is a replaceable preview and never part of the real room state.
-        if (target.isStripped() or membership == .invite or membership == .knock) freeEvents(&target.state, gpa);
-        target.membership = membership;
+        if (self.change.resets_state) freeEvents(&target.state, gpa);
+        target.membership = self.change.membership;
         putEvents(&target.state, gpa, self.state);
-        putEvents(&target.state, gpa, self.timeline_state);
         putEvents(&target.account_data, gpa, self.account_data);
 
         const ids = &target.recent_event_ids;
@@ -216,9 +318,9 @@ const StagedRoom = struct {
             freeStrings(gpa, target.heroes);
             target.heroes = heroes;
         }
-        if (self.summary.@"m.joined_member_count") |count| target.joined_member_count = count.value;
-        if (self.summary.@"m.invited_member_count") |count| target.invited_member_count = count.value;
-        if (self.unread) |unread| {
+        if (self.change.summary.@"m.joined_member_count") |count| target.joined_member_count = count.value;
+        if (self.change.summary.@"m.invited_member_count") |count| target.invited_member_count = count.value;
+        if (self.change.unread) |unread| {
             target.highlight_count = unread.highlight_count.value;
             target.notification_count = unread.notification_count.value;
         }
@@ -278,28 +380,30 @@ const Stage = struct {
             .change = .{ .room_id = id, .membership = membership },
             .new_id = new_id,
             .new_room = .{ .membership = membership },
-            .state = &.{},
-            .timeline_state = &.{},
-            .account_data = &.{},
-            .event_ids = &.{},
         };
         const target = known orelse &staged.new_room;
+        // Stripped state is a replaceable preview and never part of the real room state.
+        staged.change.resets_state = target.isStripped() or staged.new_room.isStripped();
 
         const source = state_after orelse state;
         try target.state.ensureUnusedCapacity(gpa, source.events.len + timeline.events.len);
         try target.account_data.ensureUnusedCapacity(gpa, account_data.events.len);
         try target.recent_event_ids.ensureUnusedCapacity(gpa, timeline.events.len);
-        staged.state = try self.keyed(source.events, .state);
-        staged.account_data = try self.keyed(account_data.events, .account_data);
+        const room_data = try self.keyed(account_data.events, .account_data);
+        staged.account_data = room_data.owned.items;
+        staged.change.account_data = room_data.borrowed.items;
 
         if (timeline.limited and known != null and !known.?.isStripped()) {
-            // A known room implies a previous batch. Copied because the commit frees the token.
-            staged.change.gap = .{ .from = try self.arena.dupe(u8, self.store.next_batch.?), .to = if (timeline.prev_batch) |token| token.bytes else null };
+            // Copied because the commit frees the token.
+            if (self.store.next_batch) |from| staged.change.gap = .{
+                .from = try self.arena.dupe(u8, from),
+                .to = if (timeline.prev_batch) |token| token.bytes else null,
+            };
         }
 
-        var events: std.ArrayList(RawEvent) = .empty;
+        var state_writes = try self.keyed(source.events, .state);
+        var events: std.ArrayList(TimelineEvent) = .empty;
         var ids: std.array_hash_map.String(void) = .empty;
-        var timeline_state: std.ArrayList(Entry) = .empty;
         for (timeline.events) |raw| {
             const header = try self.parseHeader(raw) orelse continue;
             const event_id = if (header.event_id) |value| value.bytes else {
@@ -307,21 +411,23 @@ const Stage = struct {
                 continue;
             };
             // The server's order is authoritative for state, even for an event already shown.
-            if (state_after == null) if (header.state_key) |state_key| {
-                try timeline_state.append(self.arena, try self.entry(header.type.bytes, state_key.bytes, raw));
-            };
+            if (state_after == null) if (header.state_key) |state_key| try state_writes.append(self, .{
+                .key = .{ .event_type = header.type.bytes, .state_key = state_key.bytes },
+                .event = raw,
+            });
             if (contains(target.recent_event_ids.items, event_id) or ids.contains(event_id)) continue;
             try ids.put(self.arena, try self.dupe(event_id), {});
-            try events.append(self.arena, raw);
+            try events.append(self.arena, .{ .event_id = event_id, .event = raw });
         }
         staged.change.timeline = events.items;
         staged.event_ids = ids.keys();
-        staged.timeline_state = timeline_state.items;
+        staged.state = state_writes.owned.items;
+        staged.change.state = state_writes.borrowed.items;
         return staged;
     }
 
-    fn keyed(self: *Stage, events: []const RawEvent, kind: enum { state, account_data }) ![]const Entry {
-        var entries: std.ArrayList(Entry) = try .initCapacity(self.arena, events.len);
+    fn keyed(self: *Stage, events: []const RawEvent, kind: enum { state, account_data }) !StagedWrites {
+        var writes: StagedWrites = .{};
         for (events) |raw| {
             const header = try self.parseHeader(raw) orelse continue;
             const state_key = switch (kind) {
@@ -331,22 +437,9 @@ const Stage = struct {
                     continue;
                 },
             };
-            entries.appendAssumeCapacity(try self.entry(header.type.bytes, state_key, raw));
+            try writes.append(self, .{ .key = .{ .event_type = header.type.bytes, .state_key = state_key }, .event = raw });
         }
-        return entries.items;
-    }
-
-    /// Copies the key and event into one allocation. See `freeEntry`.
-    fn entry(self: *Stage, event_type: []const u8, state_key: []const u8, raw: RawEvent) !Entry {
-        const bytes = try self.alloc(event_type.len + state_key.len + raw.bytes.len);
-        const key_end = event_type.len + state_key.len;
-        @memcpy(bytes[0..event_type.len], event_type);
-        @memcpy(bytes[event_type.len..key_end], state_key);
-        @memcpy(bytes[key_end..], raw.bytes);
-        return .{
-            .key = .{ .event_type = bytes[0..event_type.len], .state_key = bytes[event_type.len..key_end] },
-            .event = .{ .bytes = bytes[key_end..] },
-        };
+        return writes;
     }
 
     const Header = struct { type: json.String, event_id: ?json.String = null, state_key: ?json.String = null };
@@ -368,7 +461,25 @@ const Stage = struct {
     }
 };
 
-fn putEvents(map: *EventMap, allocator: std.mem.Allocator, entries: []const Entry) void {
+fn packedLen(write: Write) usize {
+    return write.key.event_type.len + write.key.state_key.len + write.event.bytes.len;
+}
+
+/// Copies the key and event into one allocation. See `freeEntry`.
+fn pack(bytes: []u8, write: Write) Write {
+    const event_type = write.key.event_type;
+    const key_end = event_type.len + write.key.state_key.len;
+    @memcpy(bytes[0..event_type.len], event_type);
+    @memcpy(bytes[event_type.len..key_end], write.key.state_key);
+    @memcpy(bytes[key_end..], write.event.bytes);
+    return .{
+        .key = .{ .event_type = bytes[0..event_type.len], .state_key = bytes[event_type.len..key_end] },
+        .event = .{ .bytes = bytes[key_end..] },
+    };
+}
+
+/// Takes ownership of packed entries.
+fn putEvents(map: *EventMap, allocator: std.mem.Allocator, entries: []const Write) void {
     for (entries) |entry| {
         const slot = map.getOrPutAssumeCapacity(entry.key);
         if (slot.found_existing) freeEntry(allocator, slot.key_ptr.*, slot.value_ptr.*);
