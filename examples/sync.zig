@@ -1,12 +1,14 @@
 const std = @import("std");
 const matrix = @import("matrix");
+const Store = @import("matrix_sqlite").Store;
 
-/// Prints event counts per room until interrupted or until a to-device message arrives. Never prints room IDs, senders or content.
+/// Saves an account to a database and prints event counts until interrupted. A later run resumes from the last saved batch.
+/// Never prints room IDs, senders or content.
 pub fn main(init: std.process.Init) !u8 {
     const gpa = init.gpa;
     const args = try init.minimal.args.toSlice(init.arena.allocator());
-    if (args.len != 3) {
-        std.debug.print("usage: example-sync <homeserver-url> <user-id> < access-token-file\n", .{});
+    if (args.len != 4) {
+        std.debug.print("usage: example-sync <homeserver-url> <user-id> <database> < access-token-file\n", .{});
         return 2;
     }
 
@@ -29,8 +31,22 @@ pub fn main(init: std.process.Init) !u8 {
 
     var http = matrix.HttpClient.init(gpa, init.io);
     defer http.deinit();
+
+    var who = try session.whoami(&http, gpa, .{});
+    defer who.deinit(gpa);
+    if (who == .failed) {
+        std.debug.print("error: whoami failed ({t})\n", .{who.failed});
+        return 1;
+    }
+    var db = try Store.open(init.io, gpa, args[3], .{
+        .user_id = who.authenticated.user_id,
+        .device_id = who.authenticated.device_id orelse return error.MissingDevice,
+    });
+    defer db.close();
+
     var client = matrix.SyncClient.init(gpa, &http, &session);
     defer client.deinit();
+    client.store = try db.load(gpa);
 
     var out_buf: [4096]u8 = undefined;
     var stdout = std.Io.File.stdout().writerStreaming(init.io, &out_buf);
@@ -42,13 +58,11 @@ pub fn main(init: std.process.Init) !u8 {
         defer outcome.deinit(gpa);
         switch (outcome) {
             .updated => |update| {
+                // Save first: the next request makes the server delete the to-device messages of this batch.
+                // They stay in `db.toDevice` until something can process them.
+                try db.save(update.changes);
                 try writeSummary(&stdout.interface, update.changes);
                 try stdout.interface.flush();
-                if (update.response.batch().to_device.events.len != 0) {
-                    // The next request would make the server delete these, and this example cannot process them.
-                    std.debug.print("stopped: this device has unprocessed to-device messages\n", .{});
-                    return 1;
-                }
             },
             .failed => |reason| {
                 // `next` already retried transient failures. A long-running client would wait and continue.
