@@ -369,6 +369,8 @@ fn ensureTlsInitialized(self: *HttpClient) Error!void {
     if (client.now != null) return;
 
     const now = std.Io.Clock.real.now(io);
+    // Windows certificate enumeration does not check cancellation.
+    try io.checkCancel();
     // No handshake uses the bundle before `now` is set.
     client.ca_bundle.rescan(client.allocator, io, now) catch |err| return switch (err) {
         error.Canceled => error.Canceled,
