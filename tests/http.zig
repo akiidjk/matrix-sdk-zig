@@ -1361,6 +1361,26 @@ test "concurrent first HTTPS requests load root certificates once and survive a 
     try std.testing.expectEqual(1, TlsInitIo.scans.load(.acquire));
 }
 
+test "pending cancellation wins before the platform certificate scan allocates" {
+    const real = std.testing.io;
+    TlsInitIo.reset();
+    TlsInitIo.release.set(real);
+    var table = real.vtable.*;
+    table.now = TlsInitIo.now;
+    table.checkCancel = struct {
+        fn check(userdata: ?*anyopaque) std.Io.Cancelable!void {
+            if (TlsInitIo.scans.load(.acquire) != 0) return error.Canceled;
+            return std.testing.io.vtable.checkCancel(userdata);
+        }
+    }.check;
+    var failing: std.testing.FailingAllocator = .init(std.testing.allocator, .{ .fail_index = 0 });
+    var client = matrix.HttpClient.init(failing.allocator(), .{ .userdata = real.userdata, .vtable = &table });
+    defer client.deinit();
+    try std.testing.expectError(error.Canceled, TlsInitIo.get(&client));
+    try std.testing.expect(!failing.has_induced_failure);
+    try std.testing.expectEqual(null, client.client.now);
+}
+
 test "HTTPS requests load root certificates again after a canceled or failed first load" {
     const real = std.testing.io;
     TlsInitIo.reset();
