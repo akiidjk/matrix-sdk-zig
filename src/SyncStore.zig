@@ -298,7 +298,7 @@ const Stage = struct {
         }
 
         var events: std.ArrayList(RawEvent) = .empty;
-        var ids: std.ArrayList([]const u8) = .empty;
+        var ids: std.array_hash_map.String(void) = .empty;
         var timeline_state: std.ArrayList(Entry) = .empty;
         for (timeline.events) |raw| {
             const header = try self.parseHeader(raw) orelse continue;
@@ -310,12 +310,12 @@ const Stage = struct {
             if (state_after == null) if (header.state_key) |state_key| {
                 try timeline_state.append(self.arena, try self.entry(header.type.bytes, state_key.bytes, raw));
             };
-            if (contains(target.recent_event_ids.items, event_id) or contains(ids.items, event_id)) continue;
-            try ids.append(self.arena, try self.dupe(event_id));
+            if (contains(target.recent_event_ids.items, event_id) or ids.contains(event_id)) continue;
+            try ids.put(self.arena, try self.dupe(event_id), {});
             try events.append(self.arena, raw);
         }
         staged.change.timeline = events.items;
-        staged.event_ids = ids.items;
+        staged.event_ids = ids.keys();
         staged.timeline_state = timeline_state.items;
         return staged;
     }
