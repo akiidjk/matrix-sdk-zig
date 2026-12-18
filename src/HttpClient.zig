@@ -13,6 +13,8 @@ pub const json_content_type: []const u8 = "application/json";
 pub const Header = std.http.Header;
 
 client: std.http.Client,
+/// Serializes the first root certificate load. Never held during network I/O.
+tls_init_mutex: std.Io.Mutex = .init,
 
 /// Guards only `Authorization` and `Cookie` headers against plaintext `http://` transmission.
 /// Use HTTPS for sensitive data in request bodies and other custom headers.
@@ -137,6 +139,9 @@ pub fn get(
 /// Rejects invalid/conflicting headers, framing/routing overrides and disallowed plaintext credentials before connecting.
 /// `url`, `body`, `options.content_type` and `options.headers` are borrowed only for the duration of the call.
 /// Timed requests require a concurrent `std.Io` implementation.
+///
+/// The server may have processed the request after any error except `InvalidUrl`, `UnsupportedScheme`,
+/// `InvalidHeader`, `InsecureCredentials` and `ConcurrencyUnavailable`, which are returned before connecting.
 pub fn post(
     self: *HttpClient,
     allocator: std.mem.Allocator,
@@ -230,8 +235,9 @@ fn executeWithTimeout(
         };
     }
 
-    try select.concurrent(.request, execute, .{ self, allocator, spec, deadline, &canceled });
+    // The request goes last, so `ConcurrencyUnavailable` proves that nothing was sent.
     try select.concurrent(.timer, waitDeadline, .{ deadline, io, &canceled });
+    try select.concurrent(.request, execute, .{ self, allocator, spec, deadline, &canceled });
 
     return switch (try select.await()) {
         .request => |result| result,
@@ -351,6 +357,27 @@ fn execute(
     }
 }
 
+/// `std.http.Client` loads root certificates on its first HTTPS request, but concurrent first requests
+/// each load them and then overwrite `now`, which TLS handshakes read without a lock. Once `now` is set,
+/// `std.http.Client` never writes it again. A failed or canceled load leaves it null for the next request.
+fn ensureTlsInitialized(self: *HttpClient) Error!void {
+    if (std.http.Client.disable_tls) return;
+    const client = &self.client;
+    const io = client.io;
+    try self.tls_init_mutex.lock(io);
+    defer self.tls_init_mutex.unlock(io);
+    if (client.now != null) return;
+
+    const now = std.Io.Clock.real.now(io);
+    // No handshake uses the bundle before `now` is set.
+    client.ca_bundle.rescan(client.allocator, io, now) catch |err| return switch (err) {
+        error.Canceled => error.Canceled,
+        error.OutOfMemory => error.OutOfMemory,
+        else => error.TlsFailed,
+    };
+    client.now = now;
+}
+
 fn executeAttempt(
     self: *HttpClient,
     allocator: std.mem.Allocator,
@@ -365,6 +392,8 @@ fn executeAttempt(
     };
 
     while (true) {
+        // A redirect can also make the first HTTPS request.
+        if (std.mem.eql(u8, current_uri.scheme, "https")) try self.ensureTlsInitialized();
         var req = self.client.request(spec.method, current_uri, .{
             .redirect_behavior = .unhandled,
             .keep_alive = true,

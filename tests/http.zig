@@ -1299,3 +1299,139 @@ test "HTTPS POST with default https_only Authorization sends TLS ClientHello and
     try std.testing.expect(probe.sawTlsClientHello());
     try std.testing.expect(!probe.sawPlaintextHttp());
 }
+
+/// Forwards to `std.testing.io`, whose implementation receives the original userdata, so the state is global.
+const TlsInitIo = struct {
+    const real = std.testing.io;
+    /// HTTPS setup reads the real-time clock once, immediately before it scans for root certificates.
+    var scans: std.atomic.Value(usize) = .init(0);
+    var scanning: std.Io.Event = .unset;
+    var release: std.Io.Event = .unset;
+
+    fn reset() void {
+        scans.store(0, .release);
+        scanning = .unset;
+        release = .unset;
+    }
+
+    fn now(userdata: ?*anyopaque, clock: std.Io.Clock) std.Io.Timestamp {
+        if (clock == .real) {
+            _ = scans.fetchAdd(1, .acq_rel);
+            scanning.set(real);
+            // Keep a cancellation pending for the scan itself.
+            release.wait(real) catch real.recancel();
+        }
+        return real.vtable.now(userdata, clock);
+    }
+
+    /// Nothing listens there, so success means passing TLS setup and failing to connect.
+    fn get(client: *matrix.HttpClient) matrix.HttpClient.Error!void {
+        var response = try client.get(std.testing.allocator, "https://127.0.0.1:1/", .{ .timeout = .none });
+        response.deinit(std.testing.allocator);
+    }
+};
+
+test "concurrent first HTTPS requests load root certificates once and survive a canceled peer" {
+    const real = std.testing.io;
+    TlsInitIo.reset();
+    var table = real.vtable.*;
+    table.now = TlsInitIo.now;
+    const io: std.Io = .{ .userdata = real.userdata, .vtable = &table };
+    var client = matrix.HttpClient.init(std.testing.allocator, io);
+    defer client.deinit();
+
+    var first = try real.concurrent(TlsInitIo.get, .{&client});
+    defer first.cancel(real) catch {};
+    defer TlsInitIo.release.set(real);
+    try TlsInitIo.scanning.waitTimeout(real, .{ .duration = .{ .raw = .fromSeconds(2), .clock = .awake } });
+    var second = try real.concurrent(TlsInitIo.get, .{&client});
+    defer second.cancel(real) catch {};
+    var canceled = try real.concurrent(TlsInitIo.get, .{&client});
+    defer canceled.cancel(real) catch {};
+
+    // Both must reach TLS setup while the first scan is blocked.
+    try real.sleep(.fromMilliseconds(100), .awake);
+    const scans_while_blocked = TlsInitIo.scans.load(.acquire);
+    const cancel_result = canceled.cancel(real);
+    TlsInitIo.release.set(real);
+    try std.testing.expectError(error.ConnectionFailed, first.await(real));
+    try std.testing.expectError(error.ConnectionFailed, second.await(real));
+    try std.testing.expectError(error.Canceled, cancel_result);
+    try std.testing.expectEqual(1, scans_while_blocked);
+    try std.testing.expectEqual(1, TlsInitIo.scans.load(.acquire));
+}
+
+test "HTTPS requests load root certificates again after a canceled or failed first load" {
+    const real = std.testing.io;
+    TlsInitIo.reset();
+    var table = real.vtable.*;
+    table.now = TlsInitIo.now;
+    const io: std.Io = .{ .userdata = real.userdata, .vtable = &table };
+    var failing: std.testing.FailingAllocator = .init(std.testing.allocator, .{ .fail_index = 0 });
+    var client = matrix.HttpClient.init(failing.allocator(), io);
+    defer client.deinit();
+
+    var canceled = try real.concurrent(TlsInitIo.get, .{&client});
+    defer canceled.cancel(real) catch {};
+    defer TlsInitIo.release.set(real);
+    try TlsInitIo.scanning.waitTimeout(real, .{ .duration = .{ .raw = .fromSeconds(2), .clock = .awake } });
+    try std.testing.expectError(error.Canceled, canceled.cancel(real));
+    try std.testing.expectEqual(null, client.client.now);
+
+    TlsInitIo.release.set(real);
+    try std.testing.expectError(error.OutOfMemory, TlsInitIo.get(&client));
+    try std.testing.expectEqual(null, client.client.now);
+
+    failing.fail_index = std.math.maxInt(usize);
+    try std.testing.expectError(error.ConnectionFailed, TlsInitIo.get(&client));
+    try std.testing.expectEqual(3, TlsInitIo.scans.load(.acquire));
+}
+
+test "PUT that cannot get a timer is never sent" {
+    const real = std.testing.io;
+    const allocator = std.testing.allocator;
+    var server: TestServer = undefined;
+    try server.start(real, struct {
+        fn handle(_: std.Io, _: []const u8, w: *std.Io.Writer, state: *TestServer) !bool {
+            state.stall_entered.set(state.io);
+            return TestServer.replyJson(w, "200 OK", "{}");
+        }
+    }.handle);
+    defer server.deinit();
+
+    const LimitedIo = struct {
+        var tasks: usize = 0;
+        var allowed: usize = 0;
+        var received: *std.Io.Event = undefined;
+
+        fn groupConcurrent(
+            userdata: ?*anyopaque,
+            group: *std.Io.Group,
+            context: []const u8,
+            alignment: std.mem.Alignment,
+            start: *const fn (*const anyopaque) void,
+        ) std.Io.ConcurrentError!void {
+            if (tasks == allowed) {
+                // Give a request that already started the time to reach the server.
+                if (tasks != 0) received.waitTimeout(real, .{ .duration = .{ .raw = .fromMilliseconds(200), .clock = .awake } }) catch {};
+                return error.ConcurrencyUnavailable;
+            }
+            tasks += 1;
+            return real.vtable.groupConcurrent(userdata, group, context, alignment, start);
+        }
+    };
+    LimitedIo.received = &server.stall_entered;
+    var table = real.vtable.*;
+    table.groupConcurrent = LimitedIo.groupConcurrent;
+    var client = matrix.HttpClient.init(allocator, .{ .userdata = real.userdata, .vtable = &table });
+    defer client.deinit();
+
+    var url_buf: [128]u8 = undefined;
+    const url = try server.url(&url_buf, "/");
+    for (0..2) |allowed| {
+        LimitedIo.tasks = 0;
+        LimitedIo.allowed = allowed;
+        try std.testing.expectError(error.ConcurrencyUnavailable, client.put(allocator, url, "{}", .{}));
+        try std.testing.expectEqual(0, server.accepted.load(.acquire));
+    }
+}

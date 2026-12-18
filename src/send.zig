@@ -100,7 +100,8 @@ pub const Outcome = union(enum) {
     }
 };
 
-/// Cancellation leaves the result unknown, as `Failure` describes for `transport`.
+/// `Canceled` and `OutOfMemory` leave the result unknown, as `Failure` describes for `transport`.
+/// `ConcurrencyUnavailable` means that the message was not sent.
 pub const Error = error{ Canceled, ConcurrencyUnavailable, OutOfMemory };
 
 /// Random hexadecimal text for a new message. Keep it until the result of the send is known.
