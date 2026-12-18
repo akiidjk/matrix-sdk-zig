@@ -187,8 +187,10 @@ pub fn enqueue(self: *Outbox, message: send.TextMessage) EnqueueError!i64 {
 pub fn restore(self: *Outbox, entry: Entry) RestoreError!void {
     if (!isValidEntry(entry)) return error.InvalidEntry;
     if (self.by_txn.contains(entry.transaction_id)) return error.DuplicateTransactionId;
-    for (self.items.items) |existing| {
-        if (existing.position == entry.position) return error.DuplicatePosition;
+    if (entry.position < self.next_position) {
+        for (self.items.items) |existing| {
+            if (existing.position == entry.position) return error.DuplicatePosition;
+        }
     }
     try self.insertStaged(entry);
     if (entry.position >= self.next_position) {
