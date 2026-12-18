@@ -103,3 +103,195 @@ test "batch and event decoding clean up after every allocation failure" {
         }
     }.run, .{});
 }
+
+const TestServer = @import("support/TestServer.zig");
+const token = "synthetic_tok_access";
+const sync_target = "/_matrix/client/v3/sync?timeout=";
+
+fn handleSync(_: std.Io, target: []const u8, w: *std.Io.Writer, state: *TestServer) !bool {
+    if (!std.mem.eql(u8, state.lastMethod(), "GET")) return error.UnexpectedMethod;
+    if (!std.mem.eql(u8, state.lastHeader("authorization") orelse "", "Bearer " ++ token))
+        return TestServer.replyJson(w, "401 Unauthorized", "{\"errcode\":\"M_UNKNOWN_TOKEN\",\"error\":\"Invalid token\",\"soft_logout\":true}");
+    if (std.mem.startsWith(u8, target, "/limited"))
+        return TestServer.replyJson(w, "429 Too Many Requests", "{\"errcode\":\"M_LIMIT_EXCEEDED\",\"error\":\"Slow\",\"retry_after_ms\":1500}");
+    if (std.mem.startsWith(u8, target, "/retry") and state.requests.load(.acquire) == 1)
+        return TestServer.replyJson(w, "503 Service Unavailable", "{}");
+    if (std.mem.startsWith(u8, target, "/gateway")) return TestServer.replyJson(w, "502 Bad Gateway", "oops");
+    if (std.mem.startsWith(u8, target, "/malformed")) return TestServer.replyJson(w, "200 OK", "{\"rooms\":{}}");
+    if (std.mem.startsWith(u8, target, "/redirect")) {
+        try w.writeAll("HTTP/1.1 302 Found\r\nLocation: " ++ sync_target ++ "0\r\nContent-Length: 0\r\n\r\n");
+        return true;
+    }
+    if (std.mem.startsWith(u8, target, "/stall")) {
+        state.stall();
+        return false;
+    }
+    return TestServer.replyJson(w, "200 OK", full_body);
+}
+
+const Fixture = struct {
+    server: TestServer,
+    client: matrix.HttpClient,
+
+    fn init(self: *Fixture) !void {
+        try self.server.start(std.testing.io, handleSync);
+        self.client = .init(std.testing.allocator, std.testing.io);
+    }
+
+    fn deinit(self: *Fixture) void {
+        self.client.deinit();
+        self.server.deinit();
+    }
+
+    fn request(self: *Fixture, allocator: std.mem.Allocator, path: []const u8, options: sync.Options) !sync.Outcome {
+        var buf: [128]u8 = undefined;
+        return sync.sync(&self.client, allocator, try self.server.url(&buf, path), token, .allow_loopback_http, options);
+    }
+};
+
+test "sync encodes its query and the outcome owns the batch" {
+    const allocator = std.testing.allocator;
+    var fixture: Fixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+
+    var first = try fixture.request(allocator, "", .{});
+    defer first.deinit(allocator);
+    try std.testing.expectEqualStrings(sync_target ++ "0", fixture.server.lastTarget());
+    try std.testing.expectEqualStrings("s72595_4483_1934", first.synced.batch().next_batch.bytes);
+
+    var second = try fixture.request(allocator, "/base", .{
+        .since = first.synced.batch().next_batch.bytes,
+        .timeout_ms = 30_000,
+        .filter = "{\"a\":\"&\"}",
+        .full_state = true,
+        .set_presence = .offline,
+        .use_state_after = true,
+    });
+    defer second.deinit(allocator);
+    try std.testing.expectEqualStrings("/base" ++ sync_target ++ "30000&since=s72595_4483_1934&filter=%7B%22a%22%3A%22%26%22%7D" ++
+        "&full_state=true&set_presence=offline&use_state_after=true", fixture.server.lastTarget());
+    try std.testing.expect(second == .synced);
+}
+
+test "Session.sync uses the session homeserver and token" {
+    const allocator = std.testing.allocator;
+    var fixture: Fixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    var buf: [128]u8 = undefined;
+    for ([_][]const u8{ token, "revoked" }) |access_token| {
+        var session = try matrix.auth.Session.init(allocator, .{
+            .base_url = try fixture.server.url(&buf, ""),
+            .scheme_policy = .allow_loopback_http,
+            .user_id = "@alice:example.org",
+            .access_token = access_token,
+        });
+        defer session.deinit(allocator);
+        var outcome = try session.sync(&fixture.client, allocator, .{});
+        defer outcome.deinit(allocator);
+        if (std.mem.eql(u8, access_token, token)) {
+            try std.testing.expect(outcome == .synced);
+        } else {
+            const err = outcome.failed.matrix_error.value;
+            try std.testing.expectEqualStrings("M_UNKNOWN_TOKEN", err.errcode);
+            try std.testing.expect(err.raw.object.get("soft_logout").?.bool);
+        }
+    }
+}
+
+test "sync classifies failures" {
+    const allocator = std.testing.allocator;
+    var fixture: Fixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+
+    const Case = struct { path: []const u8, options: sync.Options = .{}, expected: std.meta.Tag(sync.Failure), status: u16 = 0 };
+    for ([_]Case{
+        .{ .path = "/limited", .expected = .matrix_error, .status = 429 },
+        .{ .path = "/gateway", .expected = .http_status, .status = 502 },
+        .{ .path = "/redirect", .expected = .http_status, .status = 302 },
+        .{ .path = "/malformed", .expected = .invalid_sync_response },
+        .{ .path = "", .options = .{ .max_body_bytes = 100 }, .expected = .response_too_large },
+    }) |case| {
+        var outcome = try fixture.request(allocator, case.path, case.options);
+        defer outcome.deinit(allocator);
+        try std.testing.expectEqual(case.expected, std.meta.activeTag(outcome.failed));
+        switch (outcome.failed) {
+            .matrix_error => |err| {
+                try std.testing.expectEqual(case.status, err.value.status);
+                try std.testing.expectEqual(1500, err.value.retry_after_ms.?);
+            },
+            .http_status => |status| try std.testing.expectEqual(case.status, status),
+            else => {},
+        }
+    }
+
+    const before = fixture.server.requests.load(.acquire);
+    var insecure = try sync.sync(&fixture.client, allocator, "http://example.org", token, .allow_loopback_http, .{});
+    defer insecure.deinit(allocator);
+    try std.testing.expect(insecure.failed == .insecure_base_url);
+    var bad_url = try sync.sync(&fixture.client, allocator, "nope", token, .https_only, .{});
+    defer bad_url.deinit(allocator);
+    try std.testing.expect(bad_url.failed == .invalid_base_url);
+    var bad_token = try sync.sync(&fixture.client, allocator, "https://example.org", "a\r\nb", .https_only, .{});
+    defer bad_token.deinit(allocator);
+    try std.testing.expect(bad_token.failed == .invalid_access_token);
+    try std.testing.expectEqual(before, fixture.server.requests.load(.acquire));
+}
+
+test "sync retries only when asked" {
+    const allocator = std.testing.allocator;
+    var fixture: Fixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    var outcome = try fixture.request(allocator, "/retry", .{ .retry = .{ .max_retries = 1, .initial_delay_ms = 0 } });
+    defer outcome.deinit(allocator);
+    try std.testing.expect(outcome == .synced);
+    try std.testing.expectEqual(2, fixture.server.requests.load(.acquire));
+}
+
+test "a long poll honors its deadline and cancellation" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var fixture: Fixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+
+    var outcome = try fixture.request(allocator, "/stall", .{
+        .timeout_ms = 30_000,
+        .timeout = .{ .duration = .{ .raw = .fromMilliseconds(150), .clock = .awake } },
+    });
+    defer outcome.deinit(allocator);
+    try std.testing.expectEqual(.timeout, outcome.failed.transport);
+    try fixture.server.releaseStall();
+
+    // Default deadline: cancellation must not wait for it.
+    var buf: [128]u8 = undefined;
+    const url = try fixture.server.url(&buf, "/stall");
+    const options: sync.Options = .{ .timeout_ms = 30_000 };
+    var future = try io.concurrent(sync.sync, .{ &fixture.client, allocator, url, token, .allow_loopback_http, options });
+    try fixture.server.expectCanceledAfterStall(&future, allocator);
+    try fixture.server.releaseStall();
+}
+
+test "sync cleans up after every allocation failure" {
+    var fixture: Fixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    for ([_][]const u8{ "", "/limited" }) |path| {
+        // Zig 0.17.0-safe sweep; see "login flow parsing and requests clean up after every allocation failure".
+        var fail_index: usize = 0;
+        while (true) : (fail_index += 1) {
+            var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = fail_index, .resize_fail_index = 0 });
+            const result = fixture.request(failing.allocator(), path, .{ .since = "s1" });
+            if (result) |outcome| {
+                var owned = outcome;
+                owned.deinit(failing.allocator());
+            } else |err| try std.testing.expectEqual(error.OutOfMemory, err);
+            try std.testing.expectEqual(failing.allocated_bytes, failing.freed_bytes);
+            if (!failing.has_induced_failure) break;
+            try std.testing.expect(std.meta.isError(result));
+        }
+    }
+}

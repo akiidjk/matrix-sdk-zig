@@ -3,6 +3,7 @@ const auth = @This();
 const discovery = @import("discovery.zig");
 const HttpClient = @import("HttpClient.zig");
 const json = @import("json.zig");
+const sync_api = @import("sync.zig");
 const transport_error = @import("transport_error.zig");
 const uia = @import("uia.zig");
 const uri = @import("uri.zig");
@@ -23,12 +24,14 @@ const logout_all_path = "/_matrix/client/v3/logout/all";
 const refresh_path = "/_matrix/client/v3/refresh";
 const register_path = "/_matrix/client/v3/register";
 const register_available_path = "/_matrix/client/v3/register/available";
-const bearer_prefix = "Bearer ";
 const statusFailure = transport_error.statusFailure;
 const isUnrecognized = transport_error.isUnrecognized;
 const ZeroingAllocator = @import("secret.zig").ZeroingAllocator;
 const freeSecret = @import("secret.zig").freeSecret;
 const isValidToken = @import("secret.zig").isValidToken;
+const endpointUrl = @import("endpoint.zig").url;
+const credentialPolicy = @import("endpoint.zig").credentialPolicy;
+const formatBearerHeader = @import("endpoint.zig").formatBearerHeader;
 
 pub const SchemePolicy = discovery.SchemePolicy;
 pub const TransportFailure = transport_error.TransportFailure;
@@ -197,21 +200,6 @@ pub fn loginUrl(
     policy: SchemePolicy,
 ) discovery.BaseUrlError![]u8 {
     return endpointUrl(allocator, raw_base_url, policy, login_path);
-}
-
-fn endpointUrl(
-    allocator: std.mem.Allocator,
-    raw_base_url: []const u8,
-    policy: SchemePolicy,
-    path: []const u8,
-) discovery.BaseUrlError![]u8 {
-    const normalized = try discovery.validateBaseUrl(allocator, raw_base_url, policy);
-    defer allocator.free(normalized);
-
-    const out = try allocator.alloc(u8, normalized.len + path.len);
-    @memcpy(out[0..normalized.len], normalized);
-    @memcpy(out[normalized.len..], path);
-    return out;
 }
 
 pub const SsoRedirectUrlError = error{ InvalidBaseUrl, InsecureBaseUrl, InvalidRedirectUrl, InvalidIdpId, OutOfMemory };
@@ -1987,6 +1975,16 @@ pub const Session = struct {
         });
     }
 
+    /// Calls `matrix.sync.sync` with this session's homeserver and token.
+    pub fn sync(
+        self: Session,
+        client: *HttpClient,
+        allocator: std.mem.Allocator,
+        options: sync_api.Options,
+    ) sync_api.Error!sync_api.Outcome {
+        return sync_api.sync(client, allocator, self.base_url, self.access_token, self.scheme_policy, options);
+    }
+
     pub fn logout(
         self: Session,
         client: *HttpClient,
@@ -2075,22 +2073,6 @@ pub const Session = struct {
         }
     }
 };
-
-fn credentialPolicy(policy: SchemePolicy) HttpClient.CredentialPolicy {
-    return switch (policy) {
-        .https_only => .https_only,
-        .allow_loopback_http => .allow_loopback_http,
-    };
-}
-
-/// Exact-sized `Bearer <token>` header value so no reallocation leaves unzeroed copies behind.
-/// Free with `freeSecret`.
-fn formatBearerHeader(allocator: std.mem.Allocator, access_token: []const u8) std.mem.Allocator.Error![]u8 {
-    const out = try allocator.alloc(u8, bearer_prefix.len + access_token.len);
-    @memcpy(out[0..bearer_prefix.len], bearer_prefix);
-    @memcpy(out[bearer_prefix.len..], access_token);
-    return out;
-}
 
 fn isValidText(bytes: []const u8) bool {
     return isValidNonEmptyText(bytes) and std.unicode.utf8ValidateSlice(bytes);
