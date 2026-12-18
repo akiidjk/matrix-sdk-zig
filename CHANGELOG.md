@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Add `matrix.send.sendText` and `Session.sendText` for unencrypted `m.text`, `m.notice` and `m.emote` messages with reusable transaction IDs. They refuse encrypted rooms and rooms whose state is unknown before any network request.
+- Add `SyncStore.encryption` and `HttpClient.put`.
 - The sync example saves the account to SQLite and resumes it. It now takes a database path.
 - Add the optional `matrix_sqlite` module, enabled with the `sqlite` build option. `Store` saves each sync batch in one transaction and restores the last checkpoint.
 - `SyncStore.Changes` lists every change of a batch, and `SyncStore` can be rebuilt from saved changes with its `restore` functions. Timeline entries now carry their event ID.

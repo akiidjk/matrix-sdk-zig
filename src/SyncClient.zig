@@ -16,6 +16,7 @@ pub const NextOptions = struct {
     /// Long-poll duration. The initial sync never waits.
     timeout_ms: u32 = 30_000,
     /// See `sync.Options.filter`. Keep it constant, or rooms can miss state that the old filter excluded.
+    /// It must not drop `m.room.encryption`, or `SyncStore.encryption` reports encrypted rooms as unencrypted.
     filter: ?[]const u8 = null,
     set_presence: ?sync.Presence = null,
     max_body_bytes: usize = sync.default_max_body_bytes,
