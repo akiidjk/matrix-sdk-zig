@@ -1,4 +1,5 @@
 const std = @import("std");
+const auth = @This();
 const discovery = @import("discovery.zig");
 const HttpClient = @import("HttpClient.zig");
 const json = @import("json.zig");
@@ -9,7 +10,13 @@ const DeviceId = @import("identifiers.zig").DeviceId;
 
 pub const default_max_login_flows_bytes: usize = 64 * 1024;
 pub const default_max_login_response_bytes: usize = 64 * 1024;
+pub const default_max_whoami_bytes: usize = 64 * 1024;
+pub const default_max_logout_bytes: usize = 64 * 1024;
 const login_path = "/_matrix/client/v3/login";
+const whoami_path = "/_matrix/client/v3/account/whoami";
+const logout_path = "/_matrix/client/v3/logout";
+const logout_all_path = "/_matrix/client/v3/logout/all";
+const bearer_prefix = "Bearer ";
 
 pub const SchemePolicy = discovery.SchemePolicy;
 pub const TransportFailure = transport_error.TransportFailure;
@@ -187,12 +194,21 @@ pub fn loginUrl(
     raw_base_url: []const u8,
     policy: SchemePolicy,
 ) discovery.BaseUrlError![]u8 {
+    return endpointUrl(allocator, raw_base_url, policy, login_path);
+}
+
+fn endpointUrl(
+    allocator: std.mem.Allocator,
+    raw_base_url: []const u8,
+    policy: SchemePolicy,
+    path: []const u8,
+) discovery.BaseUrlError![]u8 {
     const normalized = try discovery.validateBaseUrl(allocator, raw_base_url, policy);
     defer allocator.free(normalized);
 
-    const out = try allocator.alloc(u8, normalized.len + login_path.len);
+    const out = try allocator.alloc(u8, normalized.len + path.len);
     @memcpy(out[0..normalized.len], normalized);
-    @memcpy(out[normalized.len..], login_path);
+    @memcpy(out[normalized.len..], path);
     return out;
 }
 
@@ -911,6 +927,521 @@ fn loginWith(
     return .{ .authenticated = session };
 }
 
+/// Caller-owned identity returned by `GET /_matrix/client/v3/account/whoami`.
+pub const Whoami = struct {
+    /// Validated with `UserId.parseHistorical`.
+    user_id: []u8,
+    /// Validated with `DeviceId.parse` when present (may be omitted for application service or legacy tokens).
+    device_id: ?[]u8 = null,
+    is_guest: bool = false,
+
+    pub fn deinit(self: *Whoami, allocator: std.mem.Allocator) void {
+        allocator.free(self.user_id);
+        if (self.device_id) |id| allocator.free(id);
+        self.* = undefined;
+    }
+
+    /// Borrows `user_id` until `deinit`.
+    pub fn userId(self: Whoami) UserId {
+        return UserId.parseHistorical(self.user_id) catch unreachable;
+    }
+};
+
+pub const WhoamiFailure = union(enum) {
+    invalid_base_url,
+    insecure_base_url,
+    /// The access token failed local validation; nothing was sent.
+    invalid_access_token,
+    /// Non-200 HTTP error carrying a valid Matrix standard error JSON payload.
+    matrix_error: MatrixHttpError,
+    /// Non-200 HTTP response without a valid Matrix error payload (including unfollowed 3xx).
+    http_status: u16,
+    response_too_large,
+    /// HTTP 200 response that was empty, invalid JSON, or failed whoami response schema checks.
+    invalid_whoami_response,
+    transport: TransportFailure,
+
+    pub fn deinit(self: *WhoamiFailure) void {
+        switch (self.*) {
+            .matrix_error => |*err| err.deinit(),
+            else => {},
+        }
+        self.* = undefined;
+    }
+};
+
+pub const WhoamiOutcome = union(enum) {
+    authenticated: Whoami,
+    failed: WhoamiFailure,
+
+    pub fn deinit(self: *WhoamiOutcome, allocator: std.mem.Allocator) void {
+        switch (self.*) {
+            .authenticated => |*info| info.deinit(allocator),
+            .failed => |*reason| reason.deinit(),
+        }
+        self.* = undefined;
+    }
+};
+
+pub const WhoamiOptions = struct {
+    scheme_policy: SchemePolicy = .https_only,
+    max_body_bytes: usize = default_max_whoami_bytes,
+    timeout: std.Io.Timeout = HttpClient.default_timeout,
+    retry: HttpClient.RetryPolicy = .none,
+};
+
+pub const ParseWhoamiResponseError = error{ InvalidWhoamiResponse, ResponseTooLarge, OutOfMemory };
+pub const WhoamiError = error{ Canceled, ConcurrencyUnavailable, OutOfMemory };
+
+const RawWhoamiResponse = struct {
+    user_id: json.String,
+    device_id: JsonStringField = .absent,
+    is_guest: JsonBoolField = .absent,
+};
+
+/// Parses a `GET /_matrix/client/v3/account/whoami` 200 response body into caller-owned `Whoami`.
+/// Ignores unknown fields and rejects malformed shapes, duplicate keys, deep nesting and oversized input.
+pub fn parseWhoamiResponse(
+    allocator: std.mem.Allocator,
+    body: []const u8,
+    max_bytes: usize,
+) ParseWhoamiResponseError!Whoami {
+    if (body.len > max_bytes) return error.ResponseTooLarge;
+    if (body.len == 0) return error.InvalidWhoamiResponse;
+
+    const doc = json.parse(RawWhoamiResponse, allocator, body) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return error.InvalidWhoamiResponse,
+    };
+    defer doc.deinit();
+    const raw = doc.value;
+
+    _ = UserId.parseHistorical(raw.user_id.bytes) catch return error.InvalidWhoamiResponse;
+    const raw_device_id: ?[]const u8 = switch (raw.device_id) {
+        .absent => null,
+        .valid => |id| blk: {
+            _ = DeviceId.parse(id) catch return error.InvalidWhoamiResponse;
+            break :blk id;
+        },
+        .invalid => return error.InvalidWhoamiResponse,
+    };
+    const is_guest: bool = switch (raw.is_guest) {
+        .absent => false,
+        .valid => |flag| flag,
+        .invalid => return error.InvalidWhoamiResponse,
+    };
+
+    const user_id = try allocator.dupe(u8, raw.user_id.bytes);
+    errdefer allocator.free(user_id);
+    const device_id = if (raw_device_id) |id| try allocator.dupe(u8, id) else null;
+
+    return .{
+        .user_id = user_id,
+        .device_id = device_id,
+        .is_guest = is_guest,
+    };
+}
+
+/// Queries authenticated `GET <base_url>/_matrix/client/v3/account/whoami` using `Authorization: Bearer <access_token>`.
+/// Validates the URL and access token before network I/O. Defaults to HTTPS-only; pass
+/// `.scheme_policy = .allow_loopback_http` for local loopback servers. Never follows redirects.
+/// Zeroes the temporary `Authorization` header buffer before freeing it.
+/// Caller owns the returned `WhoamiOutcome` and must call `deinit`.
+pub fn whoami(
+    client: *HttpClient,
+    allocator: std.mem.Allocator,
+    base_url: []const u8,
+    access_token: []const u8,
+    options: WhoamiOptions,
+) WhoamiError!WhoamiOutcome {
+    return whoamiWith(client, allocator, base_url, access_token, options);
+}
+
+fn whoamiWith(
+    transport: anytype,
+    allocator: std.mem.Allocator,
+    base_url: []const u8,
+    access_token: []const u8,
+    options: WhoamiOptions,
+) WhoamiError!WhoamiOutcome {
+    const target_url = endpointUrl(allocator, base_url, options.scheme_policy, whoami_path) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.InvalidBaseUrl => return .{ .failed = .invalid_base_url },
+        error.InsecureBaseUrl => return .{ .failed = .insecure_base_url },
+    };
+    defer allocator.free(target_url);
+    if (!isValidToken(access_token)) return .{ .failed = .invalid_access_token };
+
+    const auth_header = try formatBearerHeader(allocator, access_token);
+    defer freeSecret(allocator, auth_header);
+
+    var response = transport.get(allocator, target_url, .{
+        .max_body_bytes = options.max_body_bytes,
+        .timeout = options.timeout,
+        .redirects = .none,
+        .retry = options.retry,
+        .headers = &.{.{ .name = "authorization", .value = auth_header }},
+        .credential_policy = credentialPolicy(options.scheme_policy),
+    }) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.Canceled => return error.Canceled,
+        error.ConcurrencyUnavailable => return error.ConcurrencyUnavailable,
+        error.ResponseTooLarge => return .{ .failed = .response_too_large },
+        else => return .{ .failed = .{ .transport = transport_error.map(err) } },
+    };
+    defer response.deinit(allocator);
+
+    if (response.status != 200) return .{ .failed = try statusFailure(WhoamiFailure, allocator, response) };
+
+    const info = parseWhoamiResponse(allocator, response.body, options.max_body_bytes) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.ResponseTooLarge => return .{ .failed = .response_too_large },
+        error.InvalidWhoamiResponse => return .{ .failed = .invalid_whoami_response },
+    };
+    return .{ .authenticated = info };
+}
+
+pub const LogoutFailure = union(enum) {
+    invalid_base_url,
+    insecure_base_url,
+    /// The access token failed local validation; nothing was sent.
+    invalid_access_token,
+    /// Non-200 HTTP error carrying a valid Matrix standard error JSON payload.
+    matrix_error: MatrixHttpError,
+    /// Non-200 HTTP response without a valid Matrix error payload (including unfollowed 3xx).
+    http_status: u16,
+    response_too_large,
+    /// HTTP 200 response that was empty, invalid JSON, or not a JSON object.
+    invalid_logout_response,
+    transport: TransportFailure,
+
+    pub fn deinit(self: *LogoutFailure) void {
+        switch (self.*) {
+            .matrix_error => |*err| err.deinit(),
+            else => {},
+        }
+        self.* = undefined;
+    }
+};
+
+pub const LogoutOutcome = union(enum) {
+    logged_out,
+    failed: LogoutFailure,
+
+    pub fn deinit(self: *LogoutOutcome) void {
+        switch (self.*) {
+            .logged_out => {},
+            .failed => |*reason| reason.deinit(),
+        }
+        self.* = undefined;
+    }
+
+    /// Returns true for HTTP 404 with errcode `M_UNRECOGNIZED`, leaving `.failed.matrix_error` intact.
+    pub fn legacyAuthUnsupported(self: LogoutOutcome) bool {
+        return self == .failed and self.failed == .matrix_error and isUnrecognized(self.failed.matrix_error);
+    }
+};
+
+pub const LogoutOptions = struct {
+    scheme_policy: SchemePolicy = .https_only,
+    max_body_bytes: usize = default_max_logout_bytes,
+    timeout: std.Io.Timeout = HttpClient.default_timeout,
+};
+
+pub const LogoutError = error{ Canceled, ConcurrencyUnavailable, OutOfMemory };
+
+/// Invalidates the current access token via `POST <base_url>/_matrix/client/v3/logout`.
+/// Validates the URL and access token before network I/O. Defaults to HTTPS-only; pass
+/// `.scheme_policy = .allow_loopback_http` for local loopback servers. Never retries and never follows redirects.
+/// Zeroes the temporary `Authorization` header buffer before freeing it.
+/// Caller owns the returned `LogoutOutcome` and must call `deinit`.
+pub fn logout(
+    client: *HttpClient,
+    allocator: std.mem.Allocator,
+    base_url: []const u8,
+    access_token: []const u8,
+    options: LogoutOptions,
+) LogoutError!LogoutOutcome {
+    return logoutWith(client, allocator, base_url, access_token, logout_path, options);
+}
+
+/// Invalidates all access tokens for the user via `POST <base_url>/_matrix/client/v3/logout/all`.
+/// Validates the URL and access token before network I/O. Defaults to HTTPS-only; pass
+/// `.scheme_policy = .allow_loopback_http` for local loopback servers. Never retries and never follows redirects.
+/// Zeroes the temporary `Authorization` header buffer before freeing it.
+/// Caller owns the returned `LogoutOutcome` and must call `deinit`.
+pub fn logoutAll(
+    client: *HttpClient,
+    allocator: std.mem.Allocator,
+    base_url: []const u8,
+    access_token: []const u8,
+    options: LogoutOptions,
+) LogoutError!LogoutOutcome {
+    return logoutWith(client, allocator, base_url, access_token, logout_all_path, options);
+}
+
+fn logoutWith(
+    transport: anytype,
+    allocator: std.mem.Allocator,
+    base_url: []const u8,
+    access_token: []const u8,
+    path: []const u8,
+    options: LogoutOptions,
+) LogoutError!LogoutOutcome {
+    const target_url = endpointUrl(allocator, base_url, options.scheme_policy, path) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.InvalidBaseUrl => return .{ .failed = .invalid_base_url },
+        error.InsecureBaseUrl => return .{ .failed = .insecure_base_url },
+    };
+    defer allocator.free(target_url);
+    if (!isValidToken(access_token)) return .{ .failed = .invalid_access_token };
+
+    const auth_header = try formatBearerHeader(allocator, access_token);
+    defer freeSecret(allocator, auth_header);
+
+    var response = transport.post(allocator, target_url, "{}", .{
+        .content_type = HttpClient.json_content_type,
+        .max_body_bytes = options.max_body_bytes,
+        .timeout = options.timeout,
+        .headers = &.{.{ .name = "authorization", .value = auth_header }},
+        .credential_policy = credentialPolicy(options.scheme_policy),
+    }) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.Canceled => return error.Canceled,
+        error.ConcurrencyUnavailable => return error.ConcurrencyUnavailable,
+        error.ResponseTooLarge => return .{ .failed = .response_too_large },
+        else => return .{ .failed = .{ .transport = transport_error.map(err) } },
+    };
+    defer response.deinit(allocator);
+
+    if (response.status != 200) return .{ .failed = try statusFailure(LogoutFailure, allocator, response) };
+    if (response.body.len > options.max_body_bytes) return .{ .failed = .response_too_large };
+    if (response.body.len == 0) return .{ .failed = .invalid_logout_response };
+
+    const doc = json.parse(struct {}, allocator, response.body) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return .{ .failed = .invalid_logout_response },
+    };
+    doc.deinit();
+    return .logged_out;
+}
+
+pub const SessionInit = struct {
+    base_url: []const u8,
+    scheme_policy: SchemePolicy = .https_only,
+    /// Must pass `UserId.parseHistorical`.
+    user_id: []const u8,
+    /// Must be nonempty visible ASCII (0x21..0x7e).
+    access_token: []const u8,
+    /// Must pass `DeviceId.parse` when set.
+    device_id: ?[]const u8 = null,
+    /// Must be nonempty visible ASCII (0x21..0x7e) when set.
+    refresh_token: ?[]const u8 = null,
+    expires_in_ms: ?u64 = null,
+};
+
+pub const SessionInitError = error{
+    InvalidBaseUrl,
+    InsecureBaseUrl,
+    InvalidUserId,
+    InvalidDeviceId,
+    InvalidAccessToken,
+    InvalidRefreshToken,
+    OutOfMemory,
+};
+
+pub const SessionRequestOptions = struct {
+    max_body_bytes: usize = default_max_whoami_bytes,
+    timeout: std.Io.Timeout = HttpClient.default_timeout,
+    retry: HttpClient.RetryPolicy = .none,
+};
+
+pub const SessionLogoutOptions = struct {
+    max_body_bytes: usize = default_max_logout_bytes,
+    timeout: std.Io.Timeout = HttpClient.default_timeout,
+};
+
+/// Caller-owned authenticated Matrix session bound to a normalized homeserver `base_url`.
+/// Release with `deinit`, which zeroes `access_token` and `refresh_token`.
+pub const Session = struct {
+    /// Normalized homeserver base URL without a trailing slash.
+    base_url: []u8,
+    scheme_policy: SchemePolicy,
+    /// Validated with `UserId.parseHistorical`.
+    user_id: []u8,
+    /// Nonempty visible ASCII (0x21..0x7e), safe to send in an `Authorization: Bearer` header.
+    access_token: []u8,
+    /// Validated with `DeviceId.parse` when present.
+    device_id: ?[]u8 = null,
+    /// Same constraints as `access_token`.
+    refresh_token: ?[]u8 = null,
+    expires_in_ms: ?u64 = null,
+
+    /// Constructs a validated, caller-owned session from borrowed values (for example when
+    /// restoring persisted credentials or an existing access token).
+    pub fn init(allocator: std.mem.Allocator, config: SessionInit) SessionInitError!Session {
+        _ = UserId.parseHistorical(config.user_id) catch return error.InvalidUserId;
+        if (config.device_id) |id| _ = DeviceId.parse(id) catch return error.InvalidDeviceId;
+        if (!isValidToken(config.access_token)) return error.InvalidAccessToken;
+        if (config.refresh_token) |token| if (!isValidToken(token)) return error.InvalidRefreshToken;
+
+        const base_url = discovery.validateBaseUrl(allocator, config.base_url, config.scheme_policy) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.InvalidBaseUrl => return error.InvalidBaseUrl,
+            error.InsecureBaseUrl => return error.InsecureBaseUrl,
+        };
+        errdefer allocator.free(base_url);
+
+        const user_id = try allocator.dupe(u8, config.user_id);
+        errdefer allocator.free(user_id);
+        const access_token = try allocator.dupe(u8, config.access_token);
+        errdefer freeSecret(allocator, access_token);
+        const device_id = if (config.device_id) |id| try allocator.dupe(u8, id) else null;
+        errdefer if (device_id) |id| allocator.free(id);
+        const refresh_token = if (config.refresh_token) |token| try allocator.dupe(u8, token) else null;
+
+        return .{
+            .base_url = base_url,
+            .scheme_policy = config.scheme_policy,
+            .user_id = user_id,
+            .access_token = access_token,
+            .device_id = device_id,
+            .refresh_token = refresh_token,
+            .expires_in_ms = config.expires_in_ms,
+        };
+    }
+
+    /// Creates an independent `Session` from a `LoginSession` and homeserver base URL.
+    /// The caller still owns `login_session` and should release it with `LoginSession.deinit`.
+    pub fn fromLogin(
+        allocator: std.mem.Allocator,
+        base_url: []const u8,
+        scheme_policy: SchemePolicy,
+        login_session: LoginSession,
+    ) SessionInitError!Session {
+        return init(allocator, .{
+            .base_url = base_url,
+            .scheme_policy = scheme_policy,
+            .user_id = login_session.user_id,
+            .access_token = login_session.access_token,
+            .device_id = login_session.device_id,
+            .refresh_token = login_session.refresh_token,
+            .expires_in_ms = login_session.expires_in_ms,
+        });
+    }
+
+    pub fn deinit(self: *Session, allocator: std.mem.Allocator) void {
+        allocator.free(self.base_url);
+        allocator.free(self.user_id);
+        freeSecret(allocator, self.access_token);
+        if (self.device_id) |id| allocator.free(id);
+        if (self.refresh_token) |token| freeSecret(allocator, token);
+        self.* = undefined;
+    }
+
+    /// Borrows `user_id` until `deinit`.
+    pub fn userId(self: Session) UserId {
+        return UserId.parseHistorical(self.user_id) catch unreachable;
+    }
+
+    /// Never prints tokens. `{any}` bypasses this and prints secrets.
+    pub fn format(self: Session, w: *std.Io.Writer) std.Io.Writer.Error!void {
+        try w.print(
+            "Session{{ base_url={s}, user_id={s}, device_id={?s}, access_token=[REDACTED], refresh_token={s}, expires_in_ms={?d} }}",
+            .{
+                self.base_url,
+                self.user_id,
+                self.device_id,
+                if (self.refresh_token != null) "[REDACTED]" else "null",
+                self.expires_in_ms,
+            },
+        );
+    }
+
+    pub fn whoami(
+        self: Session,
+        client: *HttpClient,
+        allocator: std.mem.Allocator,
+        options: SessionRequestOptions,
+    ) WhoamiError!WhoamiOutcome {
+        return self.whoamiWith(client, allocator, options);
+    }
+
+    fn whoamiWith(
+        self: Session,
+        transport: anytype,
+        allocator: std.mem.Allocator,
+        options: SessionRequestOptions,
+    ) WhoamiError!WhoamiOutcome {
+        return auth.whoamiWith(transport, allocator, self.base_url, self.access_token, .{
+            .scheme_policy = self.scheme_policy,
+            .max_body_bytes = options.max_body_bytes,
+            .timeout = options.timeout,
+            .retry = options.retry,
+        });
+    }
+
+    pub fn logout(
+        self: Session,
+        client: *HttpClient,
+        allocator: std.mem.Allocator,
+        options: SessionLogoutOptions,
+    ) LogoutError!LogoutOutcome {
+        return self.logoutWith(client, allocator, options);
+    }
+
+    fn logoutWith(
+        self: Session,
+        transport: anytype,
+        allocator: std.mem.Allocator,
+        options: SessionLogoutOptions,
+    ) LogoutError!LogoutOutcome {
+        return auth.logoutWith(transport, allocator, self.base_url, self.access_token, logout_path, .{
+            .scheme_policy = self.scheme_policy,
+            .max_body_bytes = options.max_body_bytes,
+            .timeout = options.timeout,
+        });
+    }
+
+    pub fn logoutAll(
+        self: Session,
+        client: *HttpClient,
+        allocator: std.mem.Allocator,
+        options: SessionLogoutOptions,
+    ) LogoutError!LogoutOutcome {
+        return self.logoutAllWith(client, allocator, options);
+    }
+
+    fn logoutAllWith(
+        self: Session,
+        transport: anytype,
+        allocator: std.mem.Allocator,
+        options: SessionLogoutOptions,
+    ) LogoutError!LogoutOutcome {
+        return auth.logoutWith(transport, allocator, self.base_url, self.access_token, logout_all_path, .{
+            .scheme_policy = self.scheme_policy,
+            .max_body_bytes = options.max_body_bytes,
+            .timeout = options.timeout,
+        });
+    }
+};
+
+fn credentialPolicy(policy: SchemePolicy) HttpClient.CredentialPolicy {
+    return switch (policy) {
+        .https_only => .https_only,
+        .allow_loopback_http => .allow_loopback_http,
+    };
+}
+
+/// Exact-sized `Bearer <token>` header value so no reallocation leaves unzeroed copies behind.
+/// Free with `freeSecret`.
+fn formatBearerHeader(allocator: std.mem.Allocator, access_token: []const u8) std.mem.Allocator.Error![]u8 {
+    const out = try allocator.alloc(u8, bearer_prefix.len + access_token.len);
+    @memcpy(out[0..bearer_prefix.len], bearer_prefix);
+    @memcpy(out[bearer_prefix.len..], access_token);
+    return out;
+}
+
 fn statusFailure(comptime Failure: type, allocator: std.mem.Allocator, response: HttpClient.Response) std.mem.Allocator.Error!Failure {
     if (response.status >= 400 and response.body.len != 0) {
         if (try parseMatrixErrorResponse(allocator, response.status, response.body)) |matrix_err| {
@@ -981,16 +1512,35 @@ const StubTransport = struct {
     },
     observed_redirects: ?HttpClient.RedirectPolicy = null,
     observed_headers_len: ?usize = null,
+    observed_credential_policy: ?HttpClient.CredentialPolicy = null,
     observed_timeout: ?std.Io.Timeout = null,
     observed_retry: ?HttpClient.RetryPolicy = null,
     observed_max_bytes: ?usize = null,
     observed_content_type: ?[]const u8 = null,
+    get_calls: usize = 0,
     post_calls: usize = 0,
     body_buf: [1024]u8 = undefined,
     body_len: usize = 0,
+    auth_header_buf: [256]u8 = undefined,
+    auth_header_len: usize = 0,
 
     fn sentBody(self: *const @This()) []const u8 {
         return self.body_buf[0..self.body_len];
+    }
+
+    fn authHeader(self: *const @This()) []const u8 {
+        return self.auth_header_buf[0..self.auth_header_len];
+    }
+
+    fn captureHeaders(self: *@This(), headers: []const HttpClient.Header) void {
+        self.observed_headers_len = headers.len;
+        self.auth_header_len = 0;
+        for (headers) |header| {
+            if (std.ascii.eqlIgnoreCase(header.name, "authorization")) {
+                @memcpy(self.auth_header_buf[0..header.value.len], header.value);
+                self.auth_header_len = header.value.len;
+            }
+        }
     }
 
     fn post(
@@ -1002,7 +1552,8 @@ const StubTransport = struct {
     ) HttpClient.Error!HttpClient.Response {
         self.post_calls += 1;
         self.observed_content_type = options.content_type;
-        self.observed_headers_len = options.headers.len;
+        self.captureHeaders(options.headers);
+        self.observed_credential_policy = options.credential_policy;
         self.observed_timeout = options.timeout;
         self.observed_max_bytes = options.max_body_bytes;
         @memcpy(self.body_buf[0..body.len], body);
@@ -1030,8 +1581,10 @@ const StubTransport = struct {
         url: []const u8,
         options: HttpClient.GetOptions,
     ) HttpClient.Error!HttpClient.Response {
+        self.get_calls += 1;
         self.observed_redirects = options.redirects;
-        self.observed_headers_len = options.headers.len;
+        self.captureHeaders(options.headers);
+        self.observed_credential_policy = options.credential_policy;
         self.observed_timeout = options.timeout;
         self.observed_retry = options.retry;
         self.observed_max_bytes = options.max_body_bytes;
@@ -1564,4 +2117,499 @@ test "login cleans up after every allocation failure" {
             try std.testing.expect(outcome == .failed and outcome.failed == .matrix_error);
         }
     }.call);
+}
+
+const minimal_whoami_response = "{\"user_id\":\"@alice:example.org\"}";
+const full_whoami_response = "{\"user_id\":\"@Alice:example.org\",\"device_id\":\"SYNTHDEV\",\"is_guest\":true,\"org.example.extra\":{\"nested\":[1]}}";
+
+test "parseWhoamiResponse decodes minimal, full and historical responses" {
+    const allocator = std.testing.allocator;
+    {
+        var who = try parseWhoamiResponse(allocator, minimal_whoami_response, default_max_whoami_bytes);
+        defer who.deinit(allocator);
+        try std.testing.expectEqualStrings("@alice:example.org", who.user_id);
+        try std.testing.expectEqualStrings("alice", who.userId().localpart);
+        try std.testing.expect(who.device_id == null);
+        try std.testing.expect(!who.is_guest);
+    }
+    {
+        var who = try parseWhoamiResponse(allocator, full_whoami_response, default_max_whoami_bytes);
+        defer who.deinit(allocator);
+        try std.testing.expectEqualStrings("@Alice:example.org", who.user_id);
+        try std.testing.expectEqualStrings("Alice", who.userId().localpart);
+        try std.testing.expectEqualStrings("SYNTHDEV", who.device_id.?);
+        try std.testing.expect(who.is_guest);
+    }
+}
+
+test "parseWhoamiResponse rejects malformed, oversized and duplicate-key responses" {
+    const allocator = std.testing.allocator;
+    try std.testing.expectError(error.ResponseTooLarge, parseWhoamiResponse(allocator, minimal_whoami_response, 10));
+
+    const deep = @as([140]u8, @splat('[')) ++ @as([140]u8, @splat(']'));
+    for ([_][]const u8{
+        "",
+        "  ",
+        "{",
+        "[]",
+        "null",
+        "{}",
+        minimal_whoami_response ++ " trailing",
+        "{\"device_id\":\"SYNTHDEV\"}",
+        "{\"user_id\":null}",
+        "{\"user_id\":123}",
+        "{\"user_id\":\"alice\"}",
+        "{\"user_id\":\"@a:bad host\"}",
+        "{\"user_id\":\"@a:x\",\"device_id\":null}",
+        "{\"user_id\":\"@a:x\",\"device_id\":\"\"}",
+        "{\"user_id\":\"@a:x\",\"device_id\":1}",
+        "{\"user_id\":\"@a:x\",\"device_id\":\"D\\u0000\"}",
+        "{\"user_id\":\"@a:x\",\"is_guest\":null}",
+        "{\"user_id\":\"@a:x\",\"is_guest\":\"true\"}",
+        "{\"user_id\":\"@a:x\",\"is_guest\":1}",
+        "{\"user_id\":\"@a:x\",\"user_id\":\"@b:x\"}",
+        "{\"user_id\":\"@a:x\",\"extra\":{\"k\":1,\"k\":2}}",
+        "{\"user_id\":\"@a:x\",\"extra\":" ++ deep ++ "}",
+    }) |bad| {
+        try std.testing.expectError(error.InvalidWhoamiResponse, parseWhoamiResponse(allocator, bad, default_max_whoami_bytes));
+    }
+}
+
+test "whoami validates URL and token before network I/O" {
+    var stub: StubTransport = .{ .result = .{ .err = error.ConnectionFailed } };
+    const cases = [_]struct { url: []const u8, token: []const u8, policy: SchemePolicy, expected: std.meta.Tag(WhoamiFailure) }{
+        .{ .url = "not-a-url", .token = "synthetic_tok", .policy = .https_only, .expected = .invalid_base_url },
+        .{ .url = "http://127.0.0.1:8008", .token = "synthetic_tok", .policy = .https_only, .expected = .insecure_base_url },
+        .{ .url = "http://hs.example.org", .token = "synthetic_tok", .policy = .allow_loopback_http, .expected = .insecure_base_url },
+        .{ .url = "https://hs.example.org", .token = "", .policy = .https_only, .expected = .invalid_access_token },
+        .{ .url = "https://hs.example.org", .token = "bad\r\ntok", .policy = .https_only, .expected = .invalid_access_token },
+        .{ .url = "https://hs.example.org", .token = "bad tok", .policy = .https_only, .expected = .invalid_access_token },
+        .{ .url = "https://hs.example.org", .token = "toké", .policy = .https_only, .expected = .invalid_access_token },
+    };
+    for (cases) |c| {
+        var outcome = try whoamiWith(&stub, std.testing.allocator, c.url, c.token, .{ .scheme_policy = c.policy });
+        defer outcome.deinit(std.testing.allocator);
+        try std.testing.expect(outcome == .failed);
+        try std.testing.expectEqual(c.expected, std.meta.activeTag(outcome.failed));
+    }
+    try std.testing.expectEqual(@as(usize, 0), stub.get_calls);
+}
+
+test "whoami forwards normalized path, Bearer header, credential policy, deadline, size and retry" {
+    var stub: StubTransport = .{
+        .expected_url = "https://matrix.example.org:8448/Sub/Path/_matrix/client/v3/account/whoami",
+        .result = .{ .ok = .{ .status = 200, .body = full_whoami_response } },
+    };
+    const deadline = std.Io.Timeout.toDeadline(.{ .duration = .{ .raw = .fromSeconds(5), .clock = .awake } }, std.testing.io);
+    const retry: HttpClient.RetryPolicy = .{ .max_retries = 2, .initial_delay_ms = 50, .max_delay_ms = 200 };
+
+    var outcome = try whoamiWith(&stub, std.testing.allocator, "HTTPS://Matrix.Example.Org:8448/Sub/Path/", "synthetic_tok_access", .{
+        .max_body_bytes = 4096,
+        .timeout = deadline,
+        .retry = retry,
+    });
+    defer outcome.deinit(std.testing.allocator);
+
+    try std.testing.expect(outcome == .authenticated);
+    try std.testing.expectEqualStrings("@Alice:example.org", outcome.authenticated.user_id);
+    try std.testing.expectEqualStrings("SYNTHDEV", outcome.authenticated.device_id.?);
+    try std.testing.expect(outcome.authenticated.is_guest);
+    try std.testing.expectEqual(@as(usize, 1), stub.get_calls);
+    try std.testing.expectEqual(HttpClient.RedirectPolicy.none, stub.observed_redirects.?);
+    try std.testing.expectEqual(@as(usize, 1), stub.observed_headers_len.?);
+    try std.testing.expectEqualStrings("Bearer synthetic_tok_access", stub.authHeader());
+    try std.testing.expectEqual(HttpClient.CredentialPolicy.https_only, stub.observed_credential_policy.?);
+    try std.testing.expectEqual(@as(usize, 4096), stub.observed_max_bytes.?);
+    try std.testing.expect(std.meta.eql(deadline, stub.observed_timeout.?));
+    try std.testing.expectEqual(retry, stub.observed_retry.?);
+
+    var loopback: StubTransport = .{
+        .expected_url = "http://127.0.0.1:8008/_matrix/client/v3/account/whoami",
+        .result = .{ .ok = .{ .status = 200, .body = minimal_whoami_response } },
+    };
+    var loopback_outcome = try whoamiWith(&loopback, std.testing.allocator, "http://127.0.0.1:8008", "synthetic_tok", .{
+        .scheme_policy = .allow_loopback_http,
+    });
+    defer loopback_outcome.deinit(std.testing.allocator);
+    try std.testing.expect(loopback_outcome == .authenticated);
+    try std.testing.expectEqual(HttpClient.CredentialPolicy.allow_loopback_http, loopback.observed_credential_policy.?);
+}
+
+test "whoami classifies Matrix errors, statuses, malformed bodies, transport failures and OOM" {
+    const Expect = union(enum) { matrix: struct { status: u16, errcode: []const u8 }, status: u16, tag: std.meta.Tag(WhoamiFailure) };
+    const cases = [_]struct { status: u16, body: []const u8, expect: Expect }{
+        .{ .status = 401, .body = "{\"errcode\":\"M_UNKNOWN_TOKEN\",\"error\":\"Invalid token\",\"soft_logout\":false}", .expect = .{ .matrix = .{ .status = 401, .errcode = "M_UNKNOWN_TOKEN" } } },
+        .{ .status = 401, .body = "{\"errcode\":\"M_MISSING_TOKEN\",\"error\":\"Missing token\"}", .expect = .{ .matrix = .{ .status = 401, .errcode = "M_MISSING_TOKEN" } } },
+        .{ .status = 429, .body = "{\"errcode\":\"M_LIMIT_EXCEEDED\",\"error\":\"Slow\",\"retry_after_ms\":10}", .expect = .{ .matrix = .{ .status = 429, .errcode = "M_LIMIT_EXCEEDED" } } },
+        .{ .status = 302, .body = "{\"errcode\":\"M_UNKNOWN\",\"error\":\"moved\"}", .expect = .{ .status = 302 } },
+        .{ .status = 502, .body = "Bad Gateway", .expect = .{ .status = 502 } },
+        .{ .status = 200, .body = "", .expect = .{ .tag = .invalid_whoami_response } },
+        .{ .status = 200, .body = "{\"errcode\":\"M_UNKNOWN\",\"error\":\"x\"}", .expect = .{ .tag = .invalid_whoami_response } },
+    };
+    for (cases) |c| {
+        var stub: StubTransport = .{
+            .expected_url = "https://hs.example.org/_matrix/client/v3/account/whoami",
+            .result = .{ .ok = .{ .status = c.status, .body = c.body } },
+        };
+        var outcome = try whoamiWith(&stub, std.testing.allocator, "https://hs.example.org", "synthetic_tok", .{});
+        defer outcome.deinit(std.testing.allocator);
+        try std.testing.expect(outcome == .failed);
+        switch (c.expect) {
+            .matrix => |m| {
+                try std.testing.expect(outcome.failed == .matrix_error);
+                try std.testing.expectEqual(m.status, outcome.failed.matrix_error.value.status);
+                try std.testing.expectEqualStrings(m.errcode, outcome.failed.matrix_error.value.errcode);
+            },
+            .status => |status| {
+                try std.testing.expect(outcome.failed == .http_status);
+                try std.testing.expectEqual(status, outcome.failed.http_status);
+            },
+            .tag => |tag| try std.testing.expectEqual(tag, std.meta.activeTag(outcome.failed)),
+        }
+    }
+
+    for ([_]HttpClient.Error{ error.Canceled, error.ConcurrencyUnavailable }) |err| {
+        var stub: StubTransport = .{
+            .expected_url = "https://hs.example.org/_matrix/client/v3/account/whoami",
+            .result = .{ .err = err },
+        };
+        try std.testing.expectError(err, whoamiWith(&stub, std.testing.allocator, "https://hs.example.org", "synthetic_tok", .{}));
+    }
+
+    var fail_index: usize = 0;
+    while (true) : (fail_index += 1) {
+        var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{
+            .fail_index = fail_index,
+            .resize_fail_index = 0,
+        });
+        var stub: StubTransport = .{
+            .expected_url = "https://hs.example.org/_matrix/client/v3/account/whoami",
+            .result = .{ .ok = .{ .status = 200, .body = full_whoami_response } },
+        };
+        if (whoamiWith(&stub, failing.allocator(), "https://hs.example.org", "synthetic_tok", .{})) |outcome| {
+            var owned = outcome;
+            owned.deinit(failing.allocator());
+            try std.testing.expect(!failing.has_induced_failure);
+            try std.testing.expectEqual(failing.allocated_bytes, failing.freed_bytes);
+            try std.testing.expectEqual(failing.allocations, failing.deallocations);
+            try std.testing.expect(fail_index > 0);
+            break;
+        } else |err| {
+            try std.testing.expectEqual(error.OutOfMemory, err);
+            try std.testing.expect(failing.has_induced_failure);
+            try std.testing.expectEqual(failing.allocated_bytes, failing.freed_bytes);
+            try std.testing.expectEqual(failing.allocations, failing.deallocations);
+        }
+    }
+}
+
+test "logout and logoutAll validate URL and token before network I/O" {
+    var stub: StubTransport = .{ .result = .{ .err = error.ConnectionFailed } };
+    const cases = [_]struct { url: []const u8, token: []const u8, policy: SchemePolicy, expected: std.meta.Tag(LogoutFailure) }{
+        .{ .url = "not-a-url", .token = "synthetic_tok", .policy = .https_only, .expected = .invalid_base_url },
+        .{ .url = "http://127.0.0.1:8008", .token = "synthetic_tok", .policy = .https_only, .expected = .insecure_base_url },
+        .{ .url = "http://hs.example.org", .token = "synthetic_tok", .policy = .allow_loopback_http, .expected = .insecure_base_url },
+        .{ .url = "https://hs.example.org", .token = "", .policy = .https_only, .expected = .invalid_access_token },
+        .{ .url = "https://hs.example.org", .token = "bad\r\ntok", .policy = .https_only, .expected = .invalid_access_token },
+        .{ .url = "https://hs.example.org", .token = "bad tok", .policy = .https_only, .expected = .invalid_access_token },
+    };
+    for (cases) |c| {
+        var single = try logoutWith(&stub, std.testing.allocator, c.url, c.token, logout_path, .{ .scheme_policy = c.policy });
+        defer single.deinit();
+        try std.testing.expect(single == .failed);
+        try std.testing.expectEqual(c.expected, std.meta.activeTag(single.failed));
+
+        var all = try logoutWith(&stub, std.testing.allocator, c.url, c.token, logout_all_path, .{ .scheme_policy = c.policy });
+        defer all.deinit();
+        try std.testing.expect(all == .failed);
+        try std.testing.expectEqual(c.expected, std.meta.activeTag(all.failed));
+    }
+    try std.testing.expectEqual(@as(usize, 0), stub.post_calls);
+}
+
+test "logout and logoutAll forward POST JSON empty object, Bearer header, credential policy and deadline" {
+    const deadline = std.Io.Timeout.toDeadline(.{ .duration = .{ .raw = .fromSeconds(5), .clock = .awake } }, std.testing.io);
+    {
+        var stub: StubTransport = .{
+            .expected_url = "https://matrix.example.org:8448/Sub/Path/_matrix/client/v3/logout",
+            .result = .{ .ok = .{ .status = 200, .body = "{\"org.example.extra\":true}" } },
+        };
+        var outcome = try logoutWith(&stub, std.testing.allocator, "HTTPS://Matrix.Example.Org:8448/Sub/Path/", "synthetic_tok_access", logout_path, .{
+            .max_body_bytes = 2048,
+            .timeout = deadline,
+        });
+        defer outcome.deinit();
+        try std.testing.expect(outcome == .logged_out);
+        try std.testing.expectEqual(@as(usize, 1), stub.post_calls);
+        try std.testing.expectEqualStrings(HttpClient.json_content_type, stub.observed_content_type.?);
+        try std.testing.expectEqualStrings("{}", stub.sentBody());
+        try std.testing.expectEqual(@as(usize, 1), stub.observed_headers_len.?);
+        try std.testing.expectEqualStrings("Bearer synthetic_tok_access", stub.authHeader());
+        try std.testing.expectEqual(HttpClient.CredentialPolicy.https_only, stub.observed_credential_policy.?);
+        try std.testing.expectEqual(@as(usize, 2048), stub.observed_max_bytes.?);
+        try std.testing.expect(std.meta.eql(deadline, stub.observed_timeout.?));
+        try std.testing.expect(stub.observed_redirects == null and stub.observed_retry == null);
+    }
+    {
+        var stub: StubTransport = .{
+            .expected_url = "http://127.0.0.1:8008/_matrix/client/v3/logout/all",
+            .result = .{ .ok = .{ .status = 200, .body = "{}" } },
+        };
+        var outcome = try logoutWith(&stub, std.testing.allocator, "http://127.0.0.1:8008", "synthetic_tok_access", logout_all_path, .{
+            .scheme_policy = .allow_loopback_http,
+        });
+        defer outcome.deinit();
+        try std.testing.expect(outcome == .logged_out);
+        try std.testing.expectEqual(@as(usize, 1), stub.post_calls);
+        try std.testing.expectEqualStrings("{}", stub.sentBody());
+        try std.testing.expectEqual(HttpClient.CredentialPolicy.allow_loopback_http, stub.observed_credential_policy.?);
+    }
+}
+
+test "logout classifies Matrix errors, legacy unsupported, malformed 200 bodies, transport failures and OOM" {
+    const deep = @as([140]u8, @splat('[')) ++ @as([140]u8, @splat(']'));
+    const Expect = union(enum) { matrix: struct { status: u16, errcode: []const u8 }, status: u16, tag: std.meta.Tag(LogoutFailure) };
+    const cases = [_]struct { status: u16, body: []const u8, expect: Expect }{
+        .{ .status = 401, .body = "{\"errcode\":\"M_UNKNOWN_TOKEN\",\"error\":\"Invalid token\"}", .expect = .{ .matrix = .{ .status = 401, .errcode = "M_UNKNOWN_TOKEN" } } },
+        .{ .status = 404, .body = "{\"errcode\":\"M_UNRECOGNIZED\",\"error\":\"OAuth only\"}", .expect = .{ .matrix = .{ .status = 404, .errcode = "M_UNRECOGNIZED" } } },
+        .{ .status = 429, .body = "{\"errcode\":\"M_LIMIT_EXCEEDED\",\"error\":\"Slow\",\"retry_after_ms\":10}", .expect = .{ .matrix = .{ .status = 429, .errcode = "M_LIMIT_EXCEEDED" } } },
+        .{ .status = 302, .body = "{\"errcode\":\"M_UNKNOWN\",\"error\":\"moved\"}", .expect = .{ .status = 302 } },
+        .{ .status = 502, .body = "Bad Gateway", .expect = .{ .status = 502 } },
+        .{ .status = 200, .body = "", .expect = .{ .tag = .invalid_logout_response } },
+        .{ .status = 200, .body = "[]", .expect = .{ .tag = .invalid_logout_response } },
+        .{ .status = 200, .body = "null", .expect = .{ .tag = .invalid_logout_response } },
+        .{ .status = 200, .body = "{} trailing", .expect = .{ .tag = .invalid_logout_response } },
+        .{ .status = 200, .body = "{\"a\":1,\"a\":2}", .expect = .{ .tag = .invalid_logout_response } },
+        .{ .status = 200, .body = "{\"a\":" ++ deep ++ "}", .expect = .{ .tag = .invalid_logout_response } },
+    };
+    for (cases) |c| {
+        var stub: StubTransport = .{
+            .expected_url = "https://hs.example.org/_matrix/client/v3/logout",
+            .result = .{ .ok = .{ .status = c.status, .body = c.body } },
+        };
+        var outcome = try logoutWith(&stub, std.testing.allocator, "https://hs.example.org", "synthetic_tok", logout_path, .{});
+        defer outcome.deinit();
+        try std.testing.expect(outcome == .failed);
+        switch (c.expect) {
+            .matrix => |m| {
+                try std.testing.expect(outcome.failed == .matrix_error);
+                try std.testing.expectEqual(m.status, outcome.failed.matrix_error.value.status);
+                try std.testing.expectEqualStrings(m.errcode, outcome.failed.matrix_error.value.errcode);
+                try std.testing.expectEqual(m.status == 404, outcome.legacyAuthUnsupported());
+            },
+            .status => |status| {
+                try std.testing.expect(outcome.failed == .http_status);
+                try std.testing.expectEqual(status, outcome.failed.http_status);
+                try std.testing.expect(!outcome.legacyAuthUnsupported());
+            },
+            .tag => |tag| try std.testing.expectEqual(tag, std.meta.activeTag(outcome.failed)),
+        }
+    }
+
+    {
+        var stub: StubTransport = .{
+            .expected_url = "https://hs.example.org/_matrix/client/v3/logout",
+            .result = .{ .ok = .{ .status = 200, .body = "{\"extra\":\"1234567890\"}" } },
+        };
+        var outcome = try logoutWith(&stub, std.testing.allocator, "https://hs.example.org", "synthetic_tok", logout_path, .{ .max_body_bytes = 4 });
+        defer outcome.deinit();
+        try std.testing.expect(outcome == .failed and outcome.failed == .response_too_large);
+    }
+
+    for ([_]HttpClient.Error{ error.Canceled, error.ConcurrencyUnavailable }) |err| {
+        var stub: StubTransport = .{
+            .expected_url = "https://hs.example.org/_matrix/client/v3/logout",
+            .result = .{ .err = err },
+        };
+        try std.testing.expectError(err, logoutWith(&stub, std.testing.allocator, "https://hs.example.org", "synthetic_tok", logout_path, .{}));
+    }
+
+    var fail_index: usize = 0;
+    while (true) : (fail_index += 1) {
+        var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{
+            .fail_index = fail_index,
+            .resize_fail_index = 0,
+        });
+        var stub: StubTransport = .{
+            .expected_url = "https://hs.example.org/_matrix/client/v3/logout",
+            .result = .{ .ok = .{ .status = 200, .body = "{}" } },
+        };
+        if (logoutWith(&stub, failing.allocator(), "https://hs.example.org", "synthetic_tok", logout_path, .{})) |outcome| {
+            var owned = outcome;
+            owned.deinit();
+            try std.testing.expect(!failing.has_induced_failure);
+            try std.testing.expectEqual(failing.allocated_bytes, failing.freed_bytes);
+            try std.testing.expectEqual(failing.allocations, failing.deallocations);
+            try std.testing.expect(fail_index > 0);
+            break;
+        } else |err| {
+            try std.testing.expectEqual(error.OutOfMemory, err);
+            try std.testing.expect(failing.has_induced_failure);
+            try std.testing.expectEqual(failing.allocated_bytes, failing.freed_bytes);
+            try std.testing.expectEqual(failing.allocations, failing.deallocations);
+        }
+    }
+}
+
+test "authenticated requests zero temporary Authorization header buffer" {
+    const token = "synthetic_bearer_secret_wipe_check";
+    var backing: [512]u8 = undefined;
+    @memset(&backing, 0xaa);
+    var fba = std.heap.FixedBufferAllocator.init(&backing);
+
+    var stub: StubTransport = .{
+        .expected_url = "https://hs.example.org/_matrix/client/v3/logout",
+        .result = .{ .err = error.ConnectionFailed },
+    };
+    var outcome = try logoutWith(&stub, fba.allocator(), "https://hs.example.org", token, logout_path, .{});
+    defer outcome.deinit();
+    try std.testing.expect(outcome == .failed and outcome.failed == .transport);
+    try std.testing.expect(std.mem.find(u8, &backing, token) == null);
+}
+
+test "Session validates inputs, normalizes base_url, promotes LoginSession and delegates operations" {
+    const allocator = std.testing.allocator;
+    try std.testing.expectError(error.InvalidBaseUrl, Session.init(allocator, .{
+        .base_url = "not-a-url",
+        .user_id = "@alice:example.org",
+        .access_token = "synthetic_tok",
+    }));
+    try std.testing.expectError(error.InsecureBaseUrl, Session.init(allocator, .{
+        .base_url = "http://127.0.0.1:8008",
+        .user_id = "@alice:example.org",
+        .access_token = "synthetic_tok",
+    }));
+    try std.testing.expectError(error.InvalidUserId, Session.init(allocator, .{
+        .base_url = "https://hs.example.org",
+        .user_id = "alice",
+        .access_token = "synthetic_tok",
+    }));
+    try std.testing.expectError(error.InvalidDeviceId, Session.init(allocator, .{
+        .base_url = "https://hs.example.org",
+        .user_id = "@alice:example.org",
+        .device_id = "",
+        .access_token = "synthetic_tok",
+    }));
+    try std.testing.expectError(error.InvalidAccessToken, Session.init(allocator, .{
+        .base_url = "https://hs.example.org",
+        .user_id = "@alice:example.org",
+        .access_token = "bad tok",
+    }));
+    try std.testing.expectError(error.InvalidRefreshToken, Session.init(allocator, .{
+        .base_url = "https://hs.example.org",
+        .user_id = "@alice:example.org",
+        .access_token = "synthetic_tok",
+        .refresh_token = "bad\ntok",
+    }));
+
+    var login_session = try parseLoginResponse(allocator,
+        \\{"user_id":"@Alice:example.org","access_token":"synthetic_tok_access","device_id":"SYNTHDEV","refresh_token":"synthetic_tok_refresh","expires_in_ms":60000}
+    , default_max_login_response_bytes);
+    defer login_session.deinit(allocator);
+
+    var session = try Session.fromLogin(allocator, "HTTPS://Matrix.Example.Org:8448/Sub/Path/", .https_only, login_session);
+    defer session.deinit(allocator);
+    try std.testing.expectEqualStrings("https://matrix.example.org:8448/Sub/Path", session.base_url);
+    try std.testing.expectEqual(SchemePolicy.https_only, session.scheme_policy);
+    try std.testing.expectEqualStrings("@Alice:example.org", session.user_id);
+    try std.testing.expectEqualStrings("Alice", session.userId().localpart);
+    try std.testing.expectEqualStrings("SYNTHDEV", session.device_id.?);
+    try std.testing.expectEqualStrings("synthetic_tok_access", session.access_token);
+    try std.testing.expectEqualStrings("synthetic_tok_refresh", session.refresh_token.?);
+    try std.testing.expectEqual(@as(?u64, 60000), session.expires_in_ms);
+
+    // Token-only session without device_id is also valid.
+    var restored = try Session.init(allocator, .{
+        .base_url = "http://127.0.0.1:8008/",
+        .scheme_policy = .allow_loopback_http,
+        .user_id = "@alice:matrix.test",
+        .access_token = "synthetic_restored_tok",
+    });
+    defer restored.deinit(allocator);
+    try std.testing.expectEqualStrings("http://127.0.0.1:8008", restored.base_url);
+    try std.testing.expect(restored.device_id == null);
+
+    var who_stub: StubTransport = .{
+        .expected_url = "https://matrix.example.org:8448/Sub/Path/_matrix/client/v3/account/whoami",
+        .result = .{ .ok = .{ .status = 200, .body = full_whoami_response } },
+    };
+    var who = try session.whoamiWith(&who_stub, allocator, .{});
+    defer who.deinit(allocator);
+    try std.testing.expect(who == .authenticated);
+    try std.testing.expectEqualStrings("Bearer synthetic_tok_access", who_stub.authHeader());
+
+    var out_stub: StubTransport = .{
+        .expected_url = "https://matrix.example.org:8448/Sub/Path/_matrix/client/v3/logout",
+        .result = .{ .ok = .{ .status = 200, .body = "{}" } },
+    };
+    var out = try session.logoutWith(&out_stub, allocator, .{});
+    defer out.deinit();
+    try std.testing.expect(out == .logged_out);
+    try std.testing.expectEqualStrings("Bearer synthetic_tok_access", out_stub.authHeader());
+
+    var all_stub: StubTransport = .{
+        .expected_url = "https://matrix.example.org:8448/Sub/Path/_matrix/client/v3/logout/all",
+        .result = .{ .ok = .{ .status = 200, .body = "{}" } },
+    };
+    var all = try session.logoutAllWith(&all_stub, allocator, .{});
+    defer all.deinit();
+    try std.testing.expect(all == .logged_out);
+    try std.testing.expectEqualStrings("Bearer synthetic_tok_access", all_stub.authHeader());
+}
+
+test "Session redacts tokens in format, zeroes secrets on deinit and cleans up on OOM" {
+    const access = "synthetic_session_access_secret";
+    const refresh = "synthetic_session_refresh_secret";
+
+    var backing: [1024]u8 = undefined;
+    @memset(&backing, 0xaa);
+    var fba = std.heap.FixedBufferAllocator.init(&backing);
+
+    var session = try Session.init(fba.allocator(), .{
+        .base_url = "https://hs.example.org",
+        .user_id = "@alice:example.org",
+        .device_id = "SYNTHDEV",
+        .access_token = access,
+        .refresh_token = refresh,
+        .expires_in_ms = 60000,
+    });
+    var fmt_buf: [256]u8 = undefined;
+    const formatted = try std.fmt.bufPrint(&fmt_buf, "{f}", .{session});
+    try std.testing.expect(std.mem.find(u8, formatted, access) == null);
+    try std.testing.expect(std.mem.find(u8, formatted, refresh) == null);
+    try std.testing.expect(std.mem.find(u8, formatted, "access_token=[REDACTED]") != null);
+    try std.testing.expect(std.mem.find(u8, formatted, "refresh_token=[REDACTED]") != null);
+
+    session.deinit(fba.allocator());
+    try std.testing.expect(std.mem.find(u8, &backing, access) == null);
+    try std.testing.expect(std.mem.find(u8, &backing, refresh) == null);
+
+    var fail_index: usize = 0;
+    while (true) : (fail_index += 1) {
+        var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{
+            .fail_index = fail_index,
+            .resize_fail_index = 0,
+        });
+        if (Session.init(failing.allocator(), .{
+            .base_url = "https://hs.example.org/base/",
+            .user_id = "@alice:example.org",
+            .device_id = "SYNTHDEV",
+            .access_token = access,
+            .refresh_token = refresh,
+            .expires_in_ms = 60000,
+        })) |created| {
+            var owned = created;
+            owned.deinit(failing.allocator());
+            try std.testing.expect(!failing.has_induced_failure);
+            try std.testing.expectEqual(failing.allocated_bytes, failing.freed_bytes);
+            try std.testing.expectEqual(failing.allocations, failing.deallocations);
+            try std.testing.expect(fail_index > 0);
+            break;
+        } else |err| {
+            try std.testing.expectEqual(error.OutOfMemory, err);
+            try std.testing.expect(failing.has_induced_failure);
+            try std.testing.expectEqual(failing.allocated_bytes, failing.freed_bytes);
+            try std.testing.expectEqual(failing.allocations, failing.deallocations);
+        }
+    }
 }

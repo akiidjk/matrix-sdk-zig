@@ -54,7 +54,17 @@ const ProbeError = error{
     UnexpectedUserId,
     WrongPasswordAccepted,
     UnexpectedWrongPasswordError,
-} || matrix.HttpClient.Error || matrix.JsonError || matrix.MatrixError.ParseError;
+    WhoamiRejected,
+    InvalidWhoamiResponse,
+    WhoamiFailed,
+    UnexpectedDeviceId,
+    UnexpectedGuestSession,
+    LogoutRejected,
+    InvalidLogoutResponse,
+    LogoutFailed,
+    RevokedTokenAccepted,
+    UnexpectedRevokedTokenError,
+} || matrix.HttpClient.Error || matrix.JsonError || matrix.MatrixError.ParseError || matrix.auth.SessionInitError;
 
 fn probeHomeserver(
     allocator: std.mem.Allocator,
@@ -120,14 +130,19 @@ fn probeHomeserver(
         .max_body_bytes = options.max_body_bytes,
         .timeout = deadline,
     };
-    {
+    var session: matrix.auth.Session = blk: {
         var outcome = try matrix.auth.login(&client, allocator, homeserver.base_url, passwordLogin(password), login_options);
         defer outcome.deinit(allocator);
         switch (outcome) {
-            .authenticated => |session| if (!std.mem.eql(u8, session.user_id, expected_user_id)) return error.UnexpectedUserId,
+            .authenticated => |login_session| {
+                if (!std.mem.eql(u8, login_session.user_id, expected_user_id)) return error.UnexpectedUserId;
+                break :blk try matrix.auth.Session.fromLogin(allocator, homeserver.base_url, .allow_loopback_http, login_session);
+            },
             .failed => |reason| return loginError(reason),
         }
-    }
+    };
+    defer session.deinit(allocator);
+
     {
         var outcome = try matrix.auth.login(&client, allocator, homeserver.base_url, passwordLogin(wrong_password), login_options);
         defer outcome.deinit(allocator);
@@ -137,6 +152,50 @@ fn probeHomeserver(
                 .matrix_error => |err| if (err.value.status != 403 or !std.mem.eql(u8, err.value.errcode, "M_FORBIDDEN"))
                     return error.UnexpectedWrongPasswordError,
                 else => return loginError(reason),
+            },
+        }
+    }
+
+    const session_req_options: matrix.auth.SessionRequestOptions = .{
+        .max_body_bytes = options.max_body_bytes,
+        .timeout = deadline,
+    };
+    {
+        var who = try session.whoami(&client, allocator, session_req_options);
+        defer who.deinit(allocator);
+        switch (who) {
+            .authenticated => |info| {
+                if (!std.mem.eql(u8, info.user_id, expected_user_id)) return error.UnexpectedUserId;
+                const got_device = info.device_id orelse return error.UnexpectedDeviceId;
+                const expected_device = session.device_id orelse return error.UnexpectedDeviceId;
+                if (!std.mem.eql(u8, got_device, expected_device)) return error.UnexpectedDeviceId;
+                if (info.is_guest) return error.UnexpectedGuestSession;
+            },
+            .failed => |reason| return whoamiError(reason),
+        }
+    }
+
+    {
+        var out = try session.logout(&client, allocator, .{
+            .max_body_bytes = options.max_body_bytes,
+            .timeout = deadline,
+        });
+        defer out.deinit();
+        switch (out) {
+            .logged_out => {},
+            .failed => |reason| return logoutError(reason),
+        }
+    }
+
+    {
+        var who = try session.whoami(&client, allocator, session_req_options);
+        defer who.deinit(allocator);
+        switch (who) {
+            .authenticated => return error.RevokedTokenAccepted,
+            .failed => |reason| switch (reason) {
+                .matrix_error => |err| if (err.value.status != 401 or !std.mem.eql(u8, err.value.errcode, "M_UNKNOWN_TOKEN"))
+                    return error.UnexpectedRevokedTokenError,
+                else => return whoamiError(reason),
             },
         }
     }
@@ -178,6 +237,34 @@ fn loginError(reason: matrix.auth.LoginFailure) ProbeError {
     };
 }
 
+fn whoamiError(reason: matrix.auth.WhoamiFailure) ProbeError {
+    return switch (reason) {
+        .invalid_base_url, .insecure_base_url => error.InvalidHomeserverUrl,
+        .invalid_access_token => error.WhoamiRejected,
+        .matrix_error, .http_status => error.WhoamiRejected,
+        .response_too_large => error.ResponseTooLarge,
+        .invalid_whoami_response => error.InvalidWhoamiResponse,
+        .transport => |transport_err| switch (transport_err) {
+            .timeout => error.Timeout,
+            else => error.WhoamiFailed,
+        },
+    };
+}
+
+fn logoutError(reason: matrix.auth.LogoutFailure) ProbeError {
+    return switch (reason) {
+        .invalid_base_url, .insecure_base_url => error.InvalidHomeserverUrl,
+        .invalid_access_token => error.LogoutRejected,
+        .matrix_error, .http_status => error.LogoutRejected,
+        .response_too_large => error.ResponseTooLarge,
+        .invalid_logout_response => error.InvalidLogoutResponse,
+        .transport => |transport_err| switch (transport_err) {
+            .timeout => error.Timeout,
+            else => error.LogoutFailed,
+        },
+    };
+}
+
 test "synapse probe reads one nonempty password line from stdin" {
     try std.testing.expectEqualStrings("abc", try selectPassword("abc\n", 8));
     try std.testing.expectEqualStrings("abc", try selectPassword("abc\r\n", 8));
@@ -209,25 +296,52 @@ const login_flows_body = "{\"flows\":[{\"type\":\"m.login.application_service\"}
 const reply = TestServer.replyJson;
 const test_password = "synthetic-alice-password";
 const login_success_body = "{\"user_id\":\"@alice:matrix.test\",\"access_token\":\"tok\",\"device_id\":\"D\"}";
+const whoami_success_body = "{\"user_id\":\"@alice:matrix.test\",\"device_id\":\"D\",\"is_guest\":false}";
+const unknown_token_body = "{\"errcode\":\"M_UNKNOWN_TOKEN\",\"error\":\"Invalid access token\"}";
 const forbidden_body = "{\"errcode\":\"M_FORBIDDEN\",\"error\":\"Forbidden\"}";
+var mock_session_active = std.atomic.Value(bool).init(false);
 
 /// GET returns login flows; POST mimics Synapse password checks for alice.
 fn replyLogin(w: *std.Io.Writer, state: *TestServer) !bool {
     if (!std.mem.eql(u8, state.lastMethod(), "POST")) return reply(w, "200 OK", login_flows_body);
     const expected = "{\"type\":\"m.login.password\",\"identifier\":{\"type\":\"m.id.user\",\"user\":\"alice\"},\"password\":\"" ++ test_password ++ "\"}";
-    if (std.mem.eql(u8, state.lastBody(), expected)) return reply(w, "200 OK", login_success_body);
+    if (std.mem.eql(u8, state.lastBody(), expected)) {
+        mock_session_active.store(true, .release);
+        return reply(w, "200 OK", login_success_body);
+    }
     return reply(w, "403 Forbidden", forbidden_body);
+}
+
+fn replyAuthenticatedSession(w: *std.Io.Writer, path: []const u8, state: *TestServer) !bool {
+    if (std.mem.eql(u8, path, "/_matrix/client/v3/logout")) {
+        if (!std.mem.eql(u8, state.lastMethod(), "POST")) return error.UnexpectedMethod;
+        if (!std.mem.eql(u8, state.lastBody(), "{}")) return error.UnexpectedBody;
+        if (!std.mem.eql(u8, state.lastHeader("authorization") orelse "", "Bearer tok")) {
+            return reply(w, "401 Unauthorized", unknown_token_body);
+        }
+        mock_session_active.store(false, .release);
+        return reply(w, "200 OK", "{}");
+    }
+    if (std.mem.eql(u8, path, "/_matrix/client/v3/account/whoami")) {
+        if (state.lastHeader("authorization")) |auth_header| {
+            if (std.mem.eql(u8, auth_header, "Bearer tok") and mock_session_active.load(.acquire)) {
+                return reply(w, "200 OK", whoami_success_body);
+            }
+            return reply(w, "401 Unauthorized", unknown_token_body);
+        }
+        return reply(w, "401 Unauthorized", missing_token_body);
+    }
+    return error.UnexpectedTarget;
 }
 
 fn healthyHomeserver(_: std.Io, target: []const u8, w: *std.Io.Writer, state: *TestServer) !bool {
     const path = std.mem.cutPrefix(u8, target, "/Synapse/Local") orelse target;
     if (std.mem.eql(u8, path, "/_matrix/client/versions")) return reply(w, "200 OK", @embedFile("fixtures/versions.json"));
     if (std.mem.eql(u8, path, "/_matrix/client/v3/login")) return replyLogin(w, state);
-    if (std.mem.eql(u8, path, "/_matrix/client/v3/account/whoami")) return reply(w, "401 Unauthorized", missing_token_body);
-    return error.UnexpectedTarget;
+    return replyAuthenticatedSession(w, path, state);
 }
 
-test "synapse probe validates /versions, login flows, password login and 401 M_MISSING_TOKEN on one reusable HttpClient" {
+test "synapse probe validates /versions, login flows, session lifecycle and 401 M_MISSING_TOKEN on one reusable HttpClient" {
     const io = std.testing.io;
     const allocator = std.testing.allocator;
     var server: TestServer = undefined;
@@ -238,7 +352,7 @@ test "synapse probe validates /versions, login flows, password login and 401 M_M
     {
         const url = try server.url(&url_buf, "");
         try probeHomeserver(allocator, io, url, test_password, .{});
-        try std.testing.expectEqual(@as(usize, 5), server.requests.load(.acquire));
+        try std.testing.expectEqual(@as(usize, 8), server.requests.load(.acquire));
         try std.testing.expectEqual(@as(usize, 1), server.accepted.load(.acquire));
         try std.testing.expectEqualStrings("/_matrix/client/v3/account/whoami", server.lastTarget());
     }
@@ -350,6 +464,12 @@ test "synapse probe verifies actual HTTP 401 and M_MISSING_TOKEN on whoami" {
             if (std.mem.endsWith(u8, target, "/_matrix/client/v3/login")) {
                 if (std.mem.eql(u8, state.lastMethod(), "POST")) return replyLogin(w, state);
                 return reply(w, "200 OK", "{\"flows\":[{\"type\":\"m.login.password\"}]}");
+            }
+            if (std.mem.endsWith(u8, target, "/_matrix/client/v3/logout")) {
+                return replyAuthenticatedSession(w, "/_matrix/client/v3/logout", state);
+            }
+            if (std.mem.endsWith(u8, target, "/_matrix/client/v3/account/whoami") and state.lastHeader("authorization") != null) {
+                return replyAuthenticatedSession(w, "/_matrix/client/v3/account/whoami", state);
             }
             if (std.mem.eql(u8, target, "/ok-200/_matrix/client/v3/account/whoami")) {
                 return reply(w, "200 OK", missing_token_body);
@@ -508,6 +628,14 @@ test "synapse probe enforces bounded timeout across versions, login flows and wh
                 state.stall();
                 return false;
             }
+            if (std.mem.eql(u8, target, "/stall-logout/_matrix/client/v3/login")) return replyLogin(w, state);
+            if (std.mem.eql(u8, target, "/stall-logout/_matrix/client/v3/account/whoami")) {
+                return replyAuthenticatedSession(w, "/_matrix/client/v3/account/whoami", state);
+            }
+            if (std.mem.eql(u8, target, "/stall-logout/_matrix/client/v3/logout")) {
+                state.stall();
+                return false;
+            }
             return error.UnexpectedTarget;
         }
     }.handle;
@@ -538,6 +666,69 @@ test "synapse probe enforces bounded timeout across versions, login flows and wh
         probeHomeserver(allocator, io, try server.url(&url_buf, "/stall-whoami"), test_password, short_timeout),
     );
     try server.releaseStall();
+
+    try std.testing.expectError(
+        error.Timeout,
+        probeHomeserver(allocator, io, try server.url(&url_buf, "/stall-logout"), test_password, short_timeout),
+    );
+    try server.releaseStall();
+}
+
+test "synapse probe verifies authenticated whoami, logout and post-logout token revocation" {
+    const io = std.testing.io;
+    const allocator = std.testing.allocator;
+
+    const handler = struct {
+        fn handle(_: std.Io, target: []const u8, w: *std.Io.Writer, state: *TestServer) !bool {
+            if (std.mem.endsWith(u8, target, "/_matrix/client/versions")) return reply(w, "200 OK", versions_body);
+            if (std.mem.endsWith(u8, target, "/_matrix/client/v3/login")) return replyLogin(w, state);
+            if (std.mem.endsWith(u8, target, "/_matrix/client/v3/logout")) {
+                const path = std.mem.cutSuffix(u8, target, "/_matrix/client/v3/logout").?;
+                if (std.mem.eql(u8, path, "/logout-rejected")) return reply(w, "401 Unauthorized", unknown_token_body);
+                if (std.mem.eql(u8, path, "/logout-malformed")) return reply(w, "200 OK", "[]");
+                if (std.mem.eql(u8, path, "/token-not-revoked")) return reply(w, "200 OK", "{}");
+                return replyAuthenticatedSession(w, "/_matrix/client/v3/logout", state);
+            }
+            if (std.mem.endsWith(u8, target, "/_matrix/client/v3/account/whoami")) {
+                const path = std.mem.cutSuffix(u8, target, "/_matrix/client/v3/account/whoami").?;
+                if (std.mem.eql(u8, path, "/whoami-wrong-user")) {
+                    return reply(w, "200 OK", "{\"user_id\":\"@bob:matrix.test\",\"device_id\":\"D\",\"is_guest\":false}");
+                }
+                if (std.mem.eql(u8, path, "/whoami-wrong-device")) {
+                    return reply(w, "200 OK", "{\"user_id\":\"@alice:matrix.test\",\"device_id\":\"OTHER\",\"is_guest\":false}");
+                }
+                if (std.mem.eql(u8, path, "/whoami-guest")) {
+                    return reply(w, "200 OK", "{\"user_id\":\"@alice:matrix.test\",\"device_id\":\"D\",\"is_guest\":true}");
+                }
+                if (std.mem.eql(u8, path, "/token-not-revoked")) {
+                    return reply(w, "200 OK", whoami_success_body);
+                }
+                if (std.mem.eql(u8, path, "/wrong-revoked-errcode") and !mock_session_active.load(.acquire)) {
+                    return reply(w, "401 Unauthorized", missing_token_body);
+                }
+                return replyAuthenticatedSession(w, "/_matrix/client/v3/account/whoami", state);
+            }
+            return error.UnexpectedTarget;
+        }
+    }.handle;
+
+    var server: TestServer = undefined;
+    try server.start(io, handler);
+    defer server.deinit();
+
+    var url_buf: [128]u8 = undefined;
+    const cases = [_]struct { path: []const u8, err: anyerror }{
+        .{ .path = "/whoami-wrong-user", .err = error.UnexpectedUserId },
+        .{ .path = "/whoami-wrong-device", .err = error.UnexpectedDeviceId },
+        .{ .path = "/whoami-guest", .err = error.UnexpectedGuestSession },
+        .{ .path = "/logout-rejected", .err = error.LogoutRejected },
+        .{ .path = "/logout-malformed", .err = error.InvalidLogoutResponse },
+        .{ .path = "/token-not-revoked", .err = error.RevokedTokenAccepted },
+        .{ .path = "/wrong-revoked-errcode", .err = error.UnexpectedRevokedTokenError },
+    };
+    for (cases) |case| {
+        try std.testing.expectError(case.err, probeHomeserver(allocator, io, try server.url(&url_buf, case.path), test_password, .{}));
+    }
 }
 
 test "synapse probe cleans up after every allocation failure" {

@@ -1068,3 +1068,360 @@ test "login cleans up after every allocation failure" {
         }
     }
 }
+
+const whoami_fixture = @embedFile("fixtures/whoami_response.json");
+
+fn sessionHandler(_: std.Io, target: []const u8, w: *std.Io.Writer, state: *TestServer) !bool {
+    const method = state.lastMethod();
+    if (std.mem.endsWith(u8, target, "/_matrix/client/v3/account/whoami")) {
+        if (!std.mem.eql(u8, method, "GET")) return error.UnexpectedMethod;
+        const path = std.mem.cutSuffix(u8, target, "/_matrix/client/v3/account/whoami").?;
+        if (std.mem.eql(u8, path, "/redirect")) {
+            try w.writeAll("HTTP/1.1 302 Found\r\nLocation: /_matrix/client/v3/account/whoami\r\nContent-Length: 0\r\n\r\n");
+            return true;
+        }
+        if (std.mem.eql(u8, path, "/retry-once")) {
+            if (state.requests.load(.acquire) == 1) {
+                return TestServer.replyJson(w, "503 Service Unavailable", "{\"errcode\":\"M_UNKNOWN\",\"error\":\"busy\"}");
+            }
+            if (!std.mem.eql(u8, state.lastHeader("authorization") orelse "", "Bearer synthetic_tok_access")) {
+                return TestServer.replyJson(w, "401 Unauthorized", "{\"errcode\":\"M_UNKNOWN_TOKEN\",\"error\":\"Invalid token\"}");
+            }
+            return TestServer.replyJson(w, "200 OK", whoami_fixture);
+        }
+        if (std.mem.eql(u8, path, "/revoked")) {
+            return TestServer.replyJson(w, "401 Unauthorized", "{\"errcode\":\"M_UNKNOWN_TOKEN\",\"error\":\"Invalid token\",\"soft_logout\":false}");
+        }
+        if (std.mem.eql(u8, path, "/malformed")) {
+            return TestServer.replyJson(w, "200 OK", "{\"device_id\":\"SYNTHDEV\"}");
+        }
+        if (!std.mem.eql(u8, state.lastHeader("authorization") orelse "", "Bearer synthetic_tok_access")) {
+            return TestServer.replyJson(w, "401 Unauthorized", "{\"errcode\":\"M_UNKNOWN_TOKEN\",\"error\":\"Invalid token\"}");
+        }
+        if (std.mem.eql(u8, path, "") or std.mem.eql(u8, path, "/Synapse/Local")) {
+            return TestServer.replyJson(w, "200 OK", whoami_fixture);
+        }
+        return error.UnexpectedTarget;
+    }
+
+    if (std.mem.endsWith(u8, target, "/_matrix/client/v3/logout") or std.mem.endsWith(u8, target, "/_matrix/client/v3/logout/all")) {
+        if (!std.mem.eql(u8, method, "POST")) return error.UnexpectedMethod;
+        if (!std.mem.eql(u8, state.lastHeader("content-type") orelse "", "application/json")) return error.UnexpectedHeader;
+        if (!std.mem.eql(u8, state.lastBody(), "{}")) return error.UnexpectedBody;
+        const path = std.mem.cutSuffix(u8, target, "/_matrix/client/v3/logout/all") orelse
+            std.mem.cutSuffix(u8, target, "/_matrix/client/v3/logout").?;
+        if (std.mem.eql(u8, path, "/redirect")) {
+            try w.writeAll("HTTP/1.1 302 Found\r\nLocation: /_matrix/client/v3/logout\r\nContent-Length: 0\r\n\r\n");
+            return true;
+        }
+        if (std.mem.eql(u8, path, "/limited")) {
+            return TestServer.replyJson(w, "429 Too Many Requests", "{\"errcode\":\"M_LIMIT_EXCEEDED\",\"error\":\"Slow\",\"retry_after_ms\":0}");
+        }
+        if (std.mem.eql(u8, path, "/unrecognized")) {
+            return TestServer.replyJson(w, "404 Not Found", "{\"errcode\":\"M_UNRECOGNIZED\",\"error\":\"OAuth only\"}");
+        }
+        if (std.mem.eql(u8, path, "/malformed")) {
+            return TestServer.replyJson(w, "200 OK", "[]");
+        }
+        if (!std.mem.eql(u8, state.lastHeader("authorization") orelse "", "Bearer synthetic_tok_access")) {
+            return TestServer.replyJson(w, "401 Unauthorized", "{\"errcode\":\"M_UNKNOWN_TOKEN\",\"error\":\"Invalid token\"}");
+        }
+        if (std.mem.eql(u8, path, "") or std.mem.eql(u8, path, "/Synapse/Local")) {
+            return TestServer.replyJson(w, "200 OK", "{}");
+        }
+        return error.UnexpectedTarget;
+    }
+
+    return error.UnexpectedTarget;
+}
+
+test "Session lifecycle covers whoami, logout, logoutAll, HTTPS default and base paths" {
+    const io = std.testing.io;
+    const allocator = std.testing.allocator;
+    var server: TestServer = undefined;
+    try server.start(io, sessionHandler);
+    defer server.deinit();
+    var client = matrix.HttpClient.init(allocator, io);
+    defer client.deinit();
+    var url_buf: [128]u8 = undefined;
+
+    // Default HTTPS-only policy rejects loopback HTTP before connecting.
+    {
+        const plain_url = try server.url(&url_buf, "");
+        try std.testing.expectError(error.InsecureBaseUrl, auth.Session.init(allocator, .{
+            .base_url = plain_url,
+            .user_id = "@alice:example.org",
+            .access_token = "synthetic_tok_access",
+        }));
+        var who = try auth.whoami(&client, allocator, plain_url, "synthetic_tok_access", .{});
+        defer who.deinit(allocator);
+        try std.testing.expect(who == .failed and who.failed == .insecure_base_url);
+
+        var out = try auth.logout(&client, allocator, plain_url, "synthetic_tok_access", .{});
+        defer out.deinit();
+        try std.testing.expect(out == .failed and out.failed == .insecure_base_url);
+
+        var all = try auth.logoutAll(&client, allocator, plain_url, "synthetic_tok_access", .{});
+        defer all.deinit();
+        try std.testing.expect(all == .failed and all.failed == .insecure_base_url);
+
+        try std.testing.expectEqual(@as(usize, 0), server.accepted.load(.acquire));
+    }
+
+    var login_session = try auth.parseLoginResponse(allocator, login_fixture, auth.default_max_login_response_bytes);
+    defer login_session.deinit(allocator);
+
+    var session = try auth.Session.fromLogin(allocator, try server.url(&url_buf, "/Synapse/Local/"), .allow_loopback_http, login_session);
+    defer session.deinit(allocator);
+
+    {
+        server.requests.store(0, .release);
+        var who = try session.whoami(&client, allocator, .{});
+        defer who.deinit(allocator);
+        try std.testing.expectEqual(@as(usize, 1), server.requests.load(.acquire));
+        try std.testing.expectEqualStrings("GET", server.lastMethod());
+        try std.testing.expectEqualStrings("/Synapse/Local/_matrix/client/v3/account/whoami", server.lastTarget());
+        try std.testing.expectEqualStrings("Bearer synthetic_tok_access", server.lastHeader("authorization").?);
+        try std.testing.expect(who == .authenticated);
+        try std.testing.expectEqualStrings("@alice:example.org", who.authenticated.user_id);
+        try std.testing.expectEqualStrings("SYNTHDEV", who.authenticated.device_id.?);
+        try std.testing.expect(!who.authenticated.is_guest);
+    }
+
+    {
+        server.requests.store(0, .release);
+        var out = try session.logout(&client, allocator, .{});
+        defer out.deinit();
+        try std.testing.expectEqual(@as(usize, 1), server.requests.load(.acquire));
+        try std.testing.expectEqualStrings("POST", server.lastMethod());
+        try std.testing.expectEqualStrings("/Synapse/Local/_matrix/client/v3/logout", server.lastTarget());
+        try std.testing.expectEqualStrings("application/json", server.lastHeader("content-type").?);
+        try std.testing.expectEqualStrings("Bearer synthetic_tok_access", server.lastHeader("authorization").?);
+        try std.testing.expectEqualStrings("{}", server.lastBody());
+        try std.testing.expect(out == .logged_out);
+    }
+
+    {
+        server.requests.store(0, .release);
+        var all = try session.logoutAll(&client, allocator, .{});
+        defer all.deinit();
+        try std.testing.expectEqual(@as(usize, 1), server.requests.load(.acquire));
+        try std.testing.expectEqualStrings("POST", server.lastMethod());
+        try std.testing.expectEqualStrings("/Synapse/Local/_matrix/client/v3/logout/all", server.lastTarget());
+        try std.testing.expectEqualStrings("{}", server.lastBody());
+        try std.testing.expect(all == .logged_out);
+    }
+}
+
+test "whoami supports opt-in retries while whoami and logout reject redirects and classify errors" {
+    const io = std.testing.io;
+    const allocator = std.testing.allocator;
+    var server: TestServer = undefined;
+    try server.start(io, sessionHandler);
+    defer server.deinit();
+    var client = matrix.HttpClient.init(allocator, io);
+    defer client.deinit();
+    var url_buf: [128]u8 = undefined;
+
+    {
+        server.requests.store(0, .release);
+        var who = try auth.whoami(&client, allocator, try server.url(&url_buf, "/retry-once"), "synthetic_tok_access", .{
+            .scheme_policy = .allow_loopback_http,
+            .retry = .{ .max_retries = 1, .initial_delay_ms = 1, .max_delay_ms = 5 },
+        });
+        defer who.deinit(allocator);
+        try std.testing.expect(who == .authenticated);
+        try std.testing.expectEqual(@as(usize, 2), server.requests.load(.acquire));
+    }
+
+    {
+        server.requests.store(0, .release);
+        var who = try auth.whoami(&client, allocator, try server.url(&url_buf, "/redirect"), "synthetic_tok_access", .{
+            .scheme_policy = .allow_loopback_http,
+        });
+        defer who.deinit(allocator);
+        try std.testing.expect(who == .failed and who.failed == .http_status and who.failed.http_status == 302);
+        try std.testing.expectEqual(@as(usize, 1), server.requests.load(.acquire));
+    }
+
+    {
+        var who = try auth.whoami(&client, allocator, try server.url(&url_buf, "/revoked"), "synthetic_tok_access", .{
+            .scheme_policy = .allow_loopback_http,
+        });
+        defer who.deinit(allocator);
+        try std.testing.expect(who == .failed and who.failed == .matrix_error);
+        try std.testing.expectEqual(@as(u16, 401), who.failed.matrix_error.value.status);
+        try std.testing.expectEqualStrings("M_UNKNOWN_TOKEN", who.failed.matrix_error.value.errcode);
+    }
+
+    {
+        var who = try auth.whoami(&client, allocator, try server.url(&url_buf, "/malformed"), "synthetic_tok_access", .{
+            .scheme_policy = .allow_loopback_http,
+        });
+        defer who.deinit(allocator);
+        try std.testing.expect(who == .failed and who.failed == .invalid_whoami_response);
+    }
+
+    {
+        var who = try auth.whoami(&client, allocator, try server.url(&url_buf, ""), "synthetic_tok_access", .{
+            .scheme_policy = .allow_loopback_http,
+            .max_body_bytes = 8,
+        });
+        defer who.deinit(allocator);
+        try std.testing.expect(who == .failed and who.failed == .response_too_large);
+    }
+
+    {
+        server.requests.store(0, .release);
+        var out = try auth.logout(&client, allocator, try server.url(&url_buf, "/redirect"), "synthetic_tok_access", .{
+            .scheme_policy = .allow_loopback_http,
+        });
+        defer out.deinit();
+        try std.testing.expect(out == .failed and out.failed == .http_status and out.failed.http_status == 302);
+        try std.testing.expectEqual(@as(usize, 1), server.requests.load(.acquire));
+    }
+
+    {
+        server.requests.store(0, .release);
+        var out = try auth.logout(&client, allocator, try server.url(&url_buf, "/limited"), "synthetic_tok_access", .{
+            .scheme_policy = .allow_loopback_http,
+        });
+        defer out.deinit();
+        try std.testing.expect(out == .failed and out.failed == .matrix_error);
+        try std.testing.expectEqual(@as(u16, 429), out.failed.matrix_error.value.status);
+        try std.testing.expectEqual(@as(usize, 1), server.requests.load(.acquire));
+    }
+
+    {
+        var all = try auth.logoutAll(&client, allocator, try server.url(&url_buf, "/unrecognized"), "synthetic_tok_access", .{
+            .scheme_policy = .allow_loopback_http,
+        });
+        defer all.deinit();
+        try std.testing.expect(all.legacyAuthUnsupported());
+    }
+
+    {
+        var out = try auth.logout(&client, allocator, try server.url(&url_buf, "/malformed"), "synthetic_tok_access", .{
+            .scheme_policy = .allow_loopback_http,
+        });
+        defer out.deinit();
+        try std.testing.expect(out == .failed and out.failed == .invalid_logout_response);
+    }
+}
+
+test "whoami and logout enforce timeout and propagate cancellation" {
+    const io = std.testing.io;
+    const allocator = std.testing.allocator;
+    const handler = struct {
+        fn handle(_: std.Io, _: []const u8, _: *std.Io.Writer, state: *TestServer) !bool {
+            state.stall();
+            return false;
+        }
+    }.handle;
+    var server: TestServer = undefined;
+    try server.start(io, handler);
+    defer server.deinit();
+    var client = matrix.HttpClient.init(allocator, io);
+    defer client.deinit();
+    var url_buf: [128]u8 = undefined;
+    const url = try server.url(&url_buf, "");
+
+    {
+        var who = try auth.whoami(&client, allocator, url, "synthetic_tok_access", .{
+            .scheme_policy = .allow_loopback_http,
+            .timeout = .{ .duration = .{ .raw = .fromMilliseconds(150), .clock = .awake } },
+        });
+        defer who.deinit(allocator);
+        try std.testing.expect(who == .failed and who.failed == .transport);
+        try std.testing.expectEqual(auth.TransportFailure.timeout, who.failed.transport);
+    }
+    try server.releaseStall();
+
+    {
+        var out = try auth.logout(&client, allocator, url, "synthetic_tok_access", .{
+            .scheme_policy = .allow_loopback_http,
+            .timeout = .{ .duration = .{ .raw = .fromMilliseconds(150), .clock = .awake } },
+        });
+        defer out.deinit();
+        try std.testing.expect(out == .failed and out.failed == .transport);
+        try std.testing.expectEqual(auth.TransportFailure.timeout, out.failed.transport);
+    }
+    try server.releaseStall();
+
+    const WhoamiRunner = struct {
+        fn run(c: *matrix.HttpClient, alloc: std.mem.Allocator, base: []const u8) auth.WhoamiError!auth.WhoamiOutcome {
+            return auth.whoami(c, alloc, base, "synthetic_tok_access", .{ .scheme_policy = .allow_loopback_http, .timeout = .none });
+        }
+    };
+    var who_future = try io.concurrent(WhoamiRunner.run, .{ &client, allocator, url });
+    try server.expectCanceledAfterStall(&who_future, allocator);
+    try server.releaseStall();
+
+    const LogoutRunner = struct {
+        fn run(c: *matrix.HttpClient, alloc: std.mem.Allocator, base: []const u8) auth.LogoutError!auth.LogoutOutcome {
+            return auth.logout(c, alloc, base, "synthetic_tok_access", .{ .scheme_policy = .allow_loopback_http, .timeout = .none });
+        }
+    };
+    var out_future = try io.concurrent(LogoutRunner.run, .{ &client, allocator, url });
+    const entered = server.stall_entered.waitTimeout(io, .{ .duration = .{ .raw = .fromSeconds(2), .clock = .awake } });
+    if (out_future.cancel(io)) |result| {
+        var owned = result;
+        owned.deinit();
+        try entered;
+        return error.TestUnexpectedResult;
+    } else |err| {
+        try entered;
+        try std.testing.expectEqual(error.Canceled, err);
+    }
+    try server.releaseStall();
+}
+
+test "whoami and logout clean up after every allocation failure" {
+    const io = std.testing.io;
+    const allocator = std.testing.allocator;
+    var server: TestServer = undefined;
+    try server.start(io, sessionHandler);
+    defer server.deinit();
+    var client = matrix.HttpClient.init(allocator, io);
+    defer client.deinit();
+    var url_buf: [128]u8 = undefined;
+    const url = try server.url(&url_buf, "");
+
+    var fail_index: usize = 0;
+    while (true) : (fail_index += 1) {
+        var failing = std.testing.FailingAllocator.init(allocator, .{ .fail_index = fail_index, .resize_fail_index = 0 });
+        if (auth.whoami(&client, failing.allocator(), url, "synthetic_tok_access", .{ .scheme_policy = .allow_loopback_http })) |outcome| {
+            var owned = outcome;
+            owned.deinit(failing.allocator());
+            try std.testing.expect(!failing.has_induced_failure);
+            try std.testing.expectEqual(failing.allocated_bytes, failing.freed_bytes);
+            try std.testing.expectEqual(failing.allocations, failing.deallocations);
+            try std.testing.expect(fail_index > 0);
+            break;
+        } else |err| {
+            try std.testing.expectEqual(error.OutOfMemory, err);
+            try std.testing.expect(failing.has_induced_failure);
+            try std.testing.expectEqual(failing.allocated_bytes, failing.freed_bytes);
+            try std.testing.expectEqual(failing.allocations, failing.deallocations);
+        }
+    }
+
+    fail_index = 0;
+    while (true) : (fail_index += 1) {
+        var failing = std.testing.FailingAllocator.init(allocator, .{ .fail_index = fail_index, .resize_fail_index = 0 });
+        if (auth.logout(&client, failing.allocator(), url, "synthetic_tok_access", .{ .scheme_policy = .allow_loopback_http })) |outcome| {
+            var owned = outcome;
+            owned.deinit();
+            try std.testing.expect(!failing.has_induced_failure);
+            try std.testing.expectEqual(failing.allocated_bytes, failing.freed_bytes);
+            try std.testing.expectEqual(failing.allocations, failing.deallocations);
+            try std.testing.expect(fail_index > 0);
+            break;
+        } else |err| {
+            try std.testing.expectEqual(error.OutOfMemory, err);
+            try std.testing.expect(failing.has_induced_failure);
+            try std.testing.expectEqual(failing.allocated_bytes, failing.freed_bytes);
+            try std.testing.expectEqual(failing.allocations, failing.deallocations);
+        }
+    }
+}

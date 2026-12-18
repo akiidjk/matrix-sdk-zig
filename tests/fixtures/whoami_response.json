@@ -1,0 +1,6 @@
+{
+  "user_id": "@alice:example.org",
+  "device_id": "SYNTHDEV",
+  "is_guest": false,
+  "org.example.extra": "ignored"
+}
