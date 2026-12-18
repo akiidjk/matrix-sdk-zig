@@ -1,0 +1,6 @@
+{
+  "access_token": "synthetic_tok_access_v2",
+  "refresh_token": "synthetic_tok_refresh_v2",
+  "expires_in_ms": 120000,
+  "org.example.extra": "ignored"
+}
