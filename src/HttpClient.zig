@@ -45,6 +45,7 @@ pub const GetOptions = struct {
     credential_policy: CredentialPolicy = .https_only,
 };
 
+/// Options for `post` and `put`.
 pub const PostOptions = struct {
     /// Optional `Content-Type` header value (for example `json_content_type`).
     /// Conflicts with a `Content-Type` entry in `headers`.
@@ -63,7 +64,7 @@ pub const Response = struct {
     location: ?[]u8 = null,
     retry_after: ?[]u8 = null,
 
-    /// Releases all buffers owned by this response using the allocator passed to `get` or `post`.
+    /// Releases all buffers owned by this response using the allocator passed to the request.
     pub fn deinit(self: *Response, allocator: std.mem.Allocator) void {
         allocator.free(self.body);
         if (self.content_type) |value| allocator.free(value);
@@ -143,10 +144,32 @@ pub fn post(
     body: []const u8,
     options: PostOptions,
 ) Error!Response {
+    return self.sendBody(.POST, allocator, url, body, options);
+}
+
+/// Performs an HTTP PUT with the contract of `post`, including no automatic retry.
+pub fn put(
+    self: *HttpClient,
+    allocator: std.mem.Allocator,
+    url: []const u8,
+    body: []const u8,
+    options: PostOptions,
+) Error!Response {
+    return self.sendBody(.PUT, allocator, url, body, options);
+}
+
+fn sendBody(
+    self: *HttpClient,
+    method: std.http.Method,
+    allocator: std.mem.Allocator,
+    url: []const u8,
+    body: []const u8,
+    options: PostOptions,
+) Error!Response {
     const uri = try parseAndValidateUri(url);
     const validated = try validateRequest(uri, options.headers, options.content_type, options.credential_policy, .none);
     return self.executeWithTimeout(allocator, .{
-        .method = .POST,
+        .method = method,
         .uri = uri,
         .body = body,
         .content_type = options.content_type,
