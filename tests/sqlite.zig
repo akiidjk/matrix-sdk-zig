@@ -1,0 +1,263 @@
+const std = @import("std");
+const matrix = @import("matrix");
+const Store = @import("matrix_sqlite").Store;
+const batches = @import("support/sync_batches.zig");
+
+const io = std.testing.io;
+const allocator = std.testing.allocator;
+const alice: Store.Account = .{ .user_id = "@alice:example.org", .device_id = "SYNTHDEV" };
+
+const Database = struct {
+    tmp: std.testing.TmpDir,
+    buf: [128]u8 = undefined,
+    len: usize = 0,
+
+    fn init() !Database {
+        var self: Database = .{ .tmp = std.testing.tmpDir(.{}) };
+        self.len = (try std.fmt.bufPrint(&self.buf, ".zig-cache/tmp/{s}/sync.db", .{self.tmp.sub_path})).len;
+        return self;
+    }
+
+    fn deinit(self: *Database) void {
+        self.tmp.cleanup();
+    }
+
+    fn path(self: *const Database) []const u8 {
+        return self.buf[0..self.len];
+    }
+
+    fn open(self: *const Database) !Store {
+        return Store.open(io, allocator, self.path(), alice);
+    }
+
+    /// Applies `bodies` in order and saves each one.
+    fn fill(self: *const Database, bodies: []const []const u8) !void {
+        var db = try self.open();
+        defer db.close();
+        var store = try db.load(allocator);
+        defer store.deinit();
+        for (bodies) |body| {
+            var applied = try batches.apply(&store, store.next_batch, body);
+            defer applied.deinit();
+            try db.save(applied.changes);
+        }
+    }
+};
+
+test "reopening after every batch restores the same state" {
+    var database = try Database.init();
+    defer database.deinit();
+    var expected = matrix.SyncStore.init(allocator);
+    defer expected.deinit();
+    for (batches.history) |body| {
+        try database.fill(&.{body});
+        try batches.step(&expected, expected.next_batch, body);
+        var db = try database.open();
+        defer db.close();
+        var loaded = try db.load(allocator);
+        defer loaded.deinit();
+        try batches.expectSameStore(&expected, &loaded);
+    }
+}
+
+test "a new database is empty and private to its owner" {
+    var database = try Database.init();
+    defer database.deinit();
+    var db = try database.open();
+    defer db.close();
+    var store = try db.load(allocator);
+    defer store.deinit();
+    try std.testing.expect(store.next_batch == null);
+    try std.testing.expectEqual(0, store.rooms.count());
+
+    if (@hasDecl(std.Io.File.Permissions, "toMode")) {
+        for ([_][]const u8{ "sync.db", "sync.db-wal", "sync.db-shm" }) |name| {
+            const stat = try database.tmp.dir.statFile(io, name, .{});
+            try std.testing.expectEqual(0o600, stat.permissions.toMode() & 0o777);
+        }
+    }
+}
+
+test "unusual bytes and extreme counts survive" {
+    var database = try Database.init();
+    defer database.deinit();
+    const body = batches.joined("s1", "{\"unread_notifications\":{\"highlight_count\":18446744073709551615},\"state\":{\"events\":[" ++
+        "{\"type\":\"a\\u0000b\",\"state_key\":\"\\u0000\",\"content\":{}},{\"type\":\"a\",\"state_key\":\"\\u0000b\\u0000\",\"content\":{}}]}}");
+    try database.fill(&.{body});
+    var expected = matrix.SyncStore.init(allocator);
+    defer expected.deinit();
+    try batches.step(&expected, null, body);
+    var db = try database.open();
+    defer db.close();
+    var loaded = try db.load(allocator);
+    defer loaded.deinit();
+    try std.testing.expectEqual(2, loaded.room("!r").?.state.count());
+    try batches.expectSameStore(&expected, &loaded);
+}
+
+test "save refuses changes that do not follow the checkpoint" {
+    var database = try Database.init();
+    defer database.deinit();
+    var first = try database.open();
+    defer first.close();
+    var second = try database.open();
+    defer second.close();
+    var store = matrix.SyncStore.init(allocator);
+    defer store.deinit();
+    var one = try batches.apply(&store, null, batches.history[0]);
+    defer one.deinit();
+    var two = try batches.apply(&store, "s1", batches.history[1]);
+    defer two.deinit();
+
+    try std.testing.expectError(error.StaleChanges, first.save(two.changes));
+    try first.save(one.changes);
+    try std.testing.expectError(error.StaleChanges, second.save(one.changes));
+    try second.save(two.changes);
+    try std.testing.expectError(error.StaleChanges, first.save(two.changes));
+    var loaded = try first.load(allocator);
+    defer loaded.deinit();
+    try batches.expectSameStore(&store, &loaded);
+}
+
+test "a failed save keeps the old checkpoint and can be repeated" {
+    var database = try Database.init();
+    defer database.deinit();
+    try database.fill(batches.history[0..1]);
+    var db = try database.open();
+    defer db.close();
+    var before = try db.load(allocator);
+    defer before.deinit();
+    var store = try db.load(allocator);
+    defer store.deinit();
+
+    const body = try std.mem.concat(allocator, u8, &.{
+        "{\"next_batch\":\"s2\",\"to_device\":{\"events\":[{\"type\":\"x\"}]},\"rooms\":{\"join\":{\"!r\":{\"state\":{\"events\":[{\"type\":\"big\",\"state_key\":\"\",\"content\":\"",
+        &@as([400_000]u8, @splat('a')),
+        "\"}]}}}}}",
+    });
+    defer allocator.free(body);
+    var applied = try batches.apply(&store, "s1", body);
+    defer applied.deinit();
+
+    try db.connection.exec("PRAGMA max_page_count = 60");
+    try std.testing.expectError(error.DiskFull, db.save(applied.changes));
+    {
+        var loaded = try db.load(allocator);
+        defer loaded.deinit();
+        try batches.expectSameStore(&before, &loaded);
+        var pending = try db.toDevice(allocator);
+        defer pending.deinit();
+        try std.testing.expectEqual(0, pending.items.len);
+    }
+    try db.connection.exec("PRAGMA max_page_count = 100000");
+    try db.save(applied.changes);
+    var loaded = try db.load(allocator);
+    defer loaded.deinit();
+    try batches.expectSameStore(&store, &loaded);
+}
+
+test "timeline pages keep server order, gaps and unique events" {
+    var database = try Database.init();
+    defer database.deinit();
+    try database.fill(&.{
+        batches.initial,
+        comptime batches.joined("s2", "{\"timeline\":{\"limited\":true,\"prev_batch\":\"p1\",\"events\":[" ++ batches.message("$m2") ++ "," ++ batches.message("$m3") ++ "]}}"),
+        comptime batches.joined("s3", "{\"timeline\":{\"limited\":true,\"events\":[]}}"),
+    });
+    var db = try database.open();
+    defer db.close();
+    // A duplicate older than the in-memory window reaches `save`, which keeps the first copy.
+    try db.connection.exec("INSERT INTO timeline (room, event_id, json) VALUES (1, CAST('$m3' AS BLOB), x'00') ON CONFLICT DO NOTHING");
+
+    var newest = try db.timeline(allocator, "!r", null, 2);
+    defer newest.deinit();
+    try std.testing.expectEqual(2, newest.items.len);
+    try std.testing.expectEqualStrings("$m3", newest.items[0].event_id);
+    try std.testing.expectEqualStrings(batches.message("$m2"), newest.items[1].event.bytes);
+    var older = try db.timeline(allocator, "!r", newest.items[1].position, 10);
+    defer older.deinit();
+    try std.testing.expectEqual(1, older.items.len);
+    try std.testing.expectEqualStrings("$m1", older.items[0].event_id);
+
+    var gaps = try db.gaps(allocator, "!r");
+    defer gaps.deinit();
+    try std.testing.expectEqual(2, gaps.items.len);
+    try std.testing.expectEqualStrings("s1", gaps.items[0].from);
+    try std.testing.expectEqualStrings("p1", gaps.items[0].to.?);
+    try std.testing.expect(older.items[0].position < gaps.items[0].position);
+    try std.testing.expect(gaps.items[0].position <= newest.items[1].position);
+    try std.testing.expect(gaps.items[1].position > newest.items[0].position);
+    try std.testing.expect(gaps.items[1].to == null);
+
+    var unknown = try db.timeline(allocator, "!other", null, 10);
+    defer unknown.deinit();
+    try std.testing.expectEqual(0, unknown.items.len);
+}
+
+test "to-device messages stay until they are deleted" {
+    var database = try Database.init();
+    defer database.deinit();
+    try database.fill(&.{
+        "{\"next_batch\":\"s1\",\"to_device\":{\"events\":[{\"n\":1},{\"n\":2}]}}",
+        "{\"next_batch\":\"s2\",\"to_device\":{\"events\":[{\"n\":3}]}}",
+    });
+    var db = try database.open();
+    defer db.close();
+    var all = try db.toDevice(allocator);
+    defer all.deinit();
+    try std.testing.expectEqual(3, all.items.len);
+    try std.testing.expectEqualStrings("{\"n\":1}", all.items[0].event.bytes);
+    try db.deleteToDevice(all.items[1].id);
+    var rest = try db.toDevice(allocator);
+    defer rest.deinit();
+    try std.testing.expectEqual(1, rest.items.len);
+    try std.testing.expectEqualStrings("{\"n\":3}", rest.items[0].event.bytes);
+}
+
+test "open refuses files it must not touch" {
+    var database = try Database.init();
+    defer database.deinit();
+    try database.fill(batches.history[0..1]);
+    const path = database.path();
+    try std.testing.expectError(error.WrongAccount, Store.open(io, allocator, path, .{ .user_id = alice.user_id, .device_id = "OTHER" }));
+    try std.testing.expectError(error.WrongAccount, Store.open(io, allocator, path, .{ .user_id = "@bob:example.org", .device_id = alice.device_id }));
+
+    {
+        var db = try database.open();
+        defer db.close();
+        try db.connection.exec("PRAGMA user_version = 99");
+    }
+    try std.testing.expectError(error.NewerVersion, database.open());
+    for ([_][]const u8{ "", ":memory:", "a\x00b", ".zig-cache/missing-directory/sync.db" }) |bad|
+        try std.testing.expectError(error.CannotOpen, Store.open(io, allocator, bad, alice));
+
+    var other = try Database.init();
+    defer other.deinit();
+    try other.tmp.dir.writeFile(io, .{ .sub_path = "sync.db", .data = &@as([4096]u8, @splat('x')) });
+    try std.testing.expectError(error.Corrupt, other.open());
+
+    var foreign = try Database.init();
+    defer foreign.deinit();
+    {
+        var db = try foreign.open();
+        defer db.close();
+        try db.connection.exec("PRAGMA application_id = 1");
+    }
+    try std.testing.expectError(error.UnknownDatabase, foreign.open());
+}
+
+test "load cleans up after every allocation failure" {
+    var database = try Database.init();
+    defer database.deinit();
+    try database.fill(&batches.history);
+    var db = try database.open();
+    defer db.close();
+    try std.testing.checkAllAllocationFailures(allocator, struct {
+        fn run(failing: std.mem.Allocator, target: *Store) !void {
+            var store = try target.load(failing);
+            store.deinit();
+            var events = try target.timeline(failing, "!r", null, 10);
+            events.deinit();
+        }
+    }.run, .{&db});
+}
