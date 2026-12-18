@@ -21,7 +21,7 @@ pub fn build(b: *std.Build) void {
     consumer.addImport("expected", metadata);
     const check = b.step("check", "Check formatting and compile tests and examples");
     const fmt = b.addFmt(.{
-        .paths = &.{ b.path("src"), b.path("tests"), b.path("examples"), b.path("build.zig"), b.path("build.zig.zon") },
+        .paths = &.{ b.path("src"), b.path("sqlite"), b.path("tests"), b.path("examples"), b.path("build.zig"), b.path("build.zig.zon") },
         .check = true,
     });
     check.dependOn(&fmt.step);
@@ -42,6 +42,34 @@ pub fn build(b: *std.Build) void {
     check.dependOn(&tests.step);
     test_step.dependOn(&b.addRunArtifact(tests).step);
     b.getInstallStep().dependOn(&tests.step);
+
+    // Consumers opt in, so others neither download nor compile SQLite.
+    const sqlite_enabled = b.option(bool, "sqlite", "Provide the matrix_sqlite module (default: only in this repository)") orelse
+        b.isRoot();
+    // A null dependency makes the build runner fetch it and start over.
+    if (sqlite_enabled) if (b.lazyDependency("sqlite", .{})) |sqlite| {
+        const matrix_sqlite = b.addModule("matrix_sqlite", .{
+            .root_source_file = b.path("sqlite/root.zig"),
+            .target = target,
+            .optimize = optimize,
+            .link_libc = true,
+            .imports = &.{.{ .name = "matrix", .module = matrix }},
+        });
+        matrix_sqlite.addCSourceFile(.{
+            .file = sqlite.path("sqlite3.c"),
+            .flags = &.{
+                "-DSQLITE_THREADSAFE=2", // A connection must not be used by two threads at once.
+                "-DSQLITE_DQS=0",
+                "-DSQLITE_OMIT_LOAD_EXTENSION",
+                "-DSQLITE_OMIT_DEPRECATED",
+            },
+        });
+        const sqlite_tests = b.addTest(.{ .root_module = matrix_sqlite });
+        check.dependOn(&sqlite_tests.step);
+        const run_sqlite_tests = b.addRunArtifact(sqlite_tests);
+        test_step.dependOn(&run_sqlite_tests.step);
+        b.step("test-sqlite", "Run SQLite storage tests").dependOn(&run_sqlite_tests.step);
+    };
 
     const examples = b.step("examples", "Compile SDK examples");
     check.dependOn(examples);
