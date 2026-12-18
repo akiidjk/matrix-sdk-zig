@@ -3,7 +3,6 @@ const auth = @This();
 const discovery = @import("discovery.zig");
 const HttpClient = @import("HttpClient.zig");
 const json = @import("json.zig");
-const send_api = @import("send.zig");
 const sync_api = @import("sync.zig");
 const transport_error = @import("transport_error.zig");
 const uia = @import("uia.zig");
@@ -1984,17 +1983,6 @@ pub const Session = struct {
         options: sync_api.Options,
     ) sync_api.Error!sync_api.Outcome {
         return sync_api.sync(client, allocator, self.base_url, self.access_token, self.scheme_policy, options);
-    }
-
-    /// Calls `matrix.send.sendText` with this session's homeserver and token.
-    pub fn sendText(
-        self: Session,
-        client: *HttpClient,
-        allocator: std.mem.Allocator,
-        message: send_api.TextMessage,
-        options: send_api.Options,
-    ) send_api.Error!send_api.Outcome {
-        return send_api.sendText(client, allocator, self.base_url, self.access_token, self.scheme_policy, message, options);
     }
 
     pub fn logout(

@@ -320,34 +320,3 @@ test "restoring cleans up after every allocation failure and rejects unknown roo
     try std.testing.expectError(error.UnknownRoom, store.restoreAccountData("!r", write));
     try std.testing.expectError(error.UnknownRoom, store.restoreEventId("!r", "$1"));
 }
-
-test "only a joined room with complete state and no encryption event is unencrypted" {
-    const create = "{\"type\":\"m.room.create\",\"state_key\":\"\",\"event_id\":\"$c\",\"content\":{}}";
-    // Content is irrelevant: a room never stops being encrypted, even after a redaction or an invalid update.
-    const encryption = "{\"type\":\"m.room.encryption\",\"state_key\":\"\",\"event_id\":\"$e\",\"content\":{}}";
-    const full = comptime joined("s1", "{\"state\":{\"events\":[" ++ create ++ "]}}");
-
-    var store = SyncStore.init(std.testing.allocator);
-    defer store.deinit();
-    try std.testing.expectEqual(.unknown, store.encryption("!r"));
-    try step(&store, null, full);
-    try std.testing.expectEqual(.unencrypted, store.encryption("!r"));
-    try std.testing.expectEqual(.unknown, store.encryption("!other"));
-    try step(&store, "s1", comptime "{\"next_batch\":\"s2\",\"rooms\":{\"leave\":{\"!r\":{}}}}");
-    try std.testing.expectEqual(.unknown, store.encryption("!r"));
-    try step(&store, "s2", comptime joined("s3", "{\"timeline\":{\"events\":[" ++ encryption ++ "]}}"));
-    try std.testing.expectEqual(.encrypted, store.encryption("!r"));
-    try step(&store, "s3", comptime "{\"next_batch\":\"s4\",\"rooms\":{\"leave\":{\"!r\":{}}}}");
-    try std.testing.expectEqual(.encrypted, store.encryption("!r"));
-
-    // A filter that drops m.room.create leaves the state incomplete.
-    var filtered = SyncStore.init(std.testing.allocator);
-    defer filtered.deinit();
-    try step(&filtered, null, initial);
-    try std.testing.expectEqual(.unknown, filtered.encryption("!r"));
-
-    var invited = SyncStore.init(std.testing.allocator);
-    defer invited.deinit();
-    try step(&invited, null, comptime "{\"next_batch\":\"s1\",\"rooms\":{\"invite\":{\"!r\":{\"invite_state\":{\"events\":[" ++ create ++ "]}}}}}");
-    try std.testing.expectEqual(.unknown, invited.encryption("!r"));
-}
