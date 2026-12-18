@@ -4,6 +4,7 @@ const discovery = @import("discovery.zig");
 const HttpClient = @import("HttpClient.zig");
 const json = @import("json.zig");
 const transport_error = @import("transport_error.zig");
+const uia = @import("uia.zig");
 const uri = @import("uri.zig");
 const UserId = @import("UserId.zig");
 const DeviceId = @import("identifiers.zig").DeviceId;
@@ -13,12 +14,15 @@ pub const default_max_login_response_bytes: usize = 64 * 1024;
 pub const default_max_whoami_bytes: usize = 64 * 1024;
 pub const default_max_logout_bytes: usize = 64 * 1024;
 pub const default_max_refresh_bytes: usize = 64 * 1024;
+pub const default_max_register_bytes: usize = 64 * 1024;
 const login_path = "/_matrix/client/v3/login";
 const sso_redirect_path = "/_matrix/client/v3/login/sso/redirect";
 const whoami_path = "/_matrix/client/v3/account/whoami";
 const logout_path = "/_matrix/client/v3/logout";
 const logout_all_path = "/_matrix/client/v3/logout/all";
 const refresh_path = "/_matrix/client/v3/refresh";
+const register_path = "/_matrix/client/v3/register";
+const register_available_path = "/_matrix/client/v3/register/available";
 const bearer_prefix = "Bearer ";
 const statusFailure = transport_error.statusFailure;
 const isUnrecognized = transport_error.isUnrecognized;
@@ -680,19 +684,19 @@ pub const LoginRequest = struct {
         }
         try w.endObject();
     }
-
-    /// Sizes the buffer first so no reallocation leaves unzeroed secret copies behind.
-    /// Free with `freeSecret`.
-    fn serialize(self: LoginRequest, allocator: std.mem.Allocator) std.mem.Allocator.Error![]u8 {
-        var counter: std.Io.Writer.Discarding = .init(&.{});
-        self.writeJson(&counter.writer) catch unreachable;
-        const out = try allocator.alloc(u8, @intCast(counter.fullCount()));
-        var fixed: std.Io.Writer = .fixed(out);
-        self.writeJson(&fixed) catch unreachable;
-        std.debug.assert(fixed.end == out.len);
-        return out;
-    }
 };
+
+/// Sizes the buffer first so no reallocation leaves unzeroed secret copies behind.
+/// Free with `freeSecret`.
+fn serializeExact(allocator: std.mem.Allocator, request: anytype) std.mem.Allocator.Error![]u8 {
+    var counter: std.Io.Writer.Discarding = .init(&.{});
+    request.writeJson(&counter.writer) catch unreachable;
+    const out = try allocator.alloc(u8, @intCast(counter.fullCount()));
+    var fixed: std.Io.Writer = .fixed(out);
+    request.writeJson(&fixed) catch unreachable;
+    std.debug.assert(fixed.end == out.len);
+    return out;
+}
 
 /// Caller-owned result of a successful login. Release with `deinit`, which zeroes the tokens.
 pub const LoginSession = struct {
@@ -931,7 +935,7 @@ fn loginWith(
     defer allocator.free(target_url);
     if (!request.isValid()) return .{ .failed = .invalid_request };
 
-    const body = try request.serialize(allocator);
+    const body = try serializeExact(allocator, request);
     defer freeSecret(allocator, body);
 
     var response_zeroing: ZeroingAllocator = .{ .child = allocator };
@@ -1457,6 +1461,354 @@ fn refreshWith(
     return .{ .refreshed = tokens };
 }
 
+/// Whether `GET /_matrix/client/v3/register/available` found the username unused, or why it did not say.
+pub const AvailabilityFailure = union(enum) {
+    invalid_base_url,
+    insecure_base_url,
+    /// The username failed local validation; nothing was sent.
+    invalid_username,
+    /// Includes `400 M_USER_IN_USE`, `M_INVALID_USERNAME` and `M_EXCLUSIVE`.
+    matrix_error: MatrixHttpError,
+    http_status: u16,
+    response_too_large,
+    invalid_response,
+    transport: TransportFailure,
+
+    pub fn deinit(self: *AvailabilityFailure) void {
+        switch (self.*) {
+            .matrix_error => |*err| err.deinit(),
+            else => {},
+        }
+        self.* = undefined;
+    }
+};
+
+pub const AvailabilityOutcome = union(enum) {
+    available: bool,
+    failed: AvailabilityFailure,
+
+    pub fn deinit(self: *AvailabilityOutcome) void {
+        switch (self.*) {
+            .available => {},
+            .failed => |*reason| reason.deinit(),
+        }
+        self.* = undefined;
+    }
+
+    pub fn legacyAuthUnsupported(self: AvailabilityOutcome) bool {
+        return self == .failed and self.failed == .matrix_error and isUnrecognized(self.failed.matrix_error);
+    }
+};
+
+pub const AvailabilityOptions = struct {
+    scheme_policy: SchemePolicy = .https_only,
+    max_body_bytes: usize = default_max_register_bytes,
+    timeout: std.Io.Timeout = HttpClient.default_timeout,
+    retry: HttpClient.RetryPolicy = .none,
+};
+
+pub const AvailabilityError = error{ Canceled, ConcurrencyUnavailable, OutOfMemory };
+
+/// Queries unauthenticated `GET <base_url>/_matrix/client/v3/register/available?username=...`.
+/// Validates the URL and username before network I/O and never follows redirects.
+/// Caller owns the returned outcome and must call `deinit`.
+pub fn checkUsernameAvailable(
+    client: *HttpClient,
+    allocator: std.mem.Allocator,
+    base_url: []const u8,
+    username: []const u8,
+    options: AvailabilityOptions,
+) AvailabilityError!AvailabilityOutcome {
+    return checkUsernameAvailableWith(client, allocator, base_url, username, options);
+}
+
+fn checkUsernameAvailableWith(
+    transport: anytype,
+    allocator: std.mem.Allocator,
+    base_url: []const u8,
+    username: []const u8,
+    options: AvailabilityOptions,
+) AvailabilityError!AvailabilityOutcome {
+    const endpoint = endpointUrl(allocator, base_url, options.scheme_policy, register_available_path) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.InvalidBaseUrl => return .{ .failed = .invalid_base_url },
+        error.InsecureBaseUrl => return .{ .failed = .insecure_base_url },
+    };
+    defer allocator.free(endpoint);
+    if (!isValidUsername(username)) return .{ .failed = .invalid_username };
+
+    var target_url: std.Io.Writer.Allocating = .init(allocator);
+    defer target_url.deinit();
+    writeAvailableUrl(&target_url.writer, endpoint, username) catch return error.OutOfMemory;
+
+    var response = transport.get(allocator, target_url.written(), .{
+        .max_body_bytes = options.max_body_bytes,
+        .timeout = options.timeout,
+        .redirects = .none,
+        .retry = options.retry,
+    }) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.Canceled => return error.Canceled,
+        error.ConcurrencyUnavailable => return error.ConcurrencyUnavailable,
+        error.ResponseTooLarge => return .{ .failed = .response_too_large },
+        else => return .{ .failed = .{ .transport = transport_error.map(err) } },
+    };
+    defer response.deinit(allocator);
+
+    if (response.status != 200) return .{ .failed = try statusFailure(AvailabilityFailure, allocator, response) };
+
+    const doc = json.parse(struct { available: bool }, allocator, response.body) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return .{ .failed = .invalid_response },
+    };
+    defer doc.deinit();
+    return .{ .available = doc.value.available };
+}
+
+fn writeAvailableUrl(w: *std.Io.Writer, endpoint: []const u8, username: []const u8) std.Io.Writer.Error!void {
+    try w.writeAll(endpoint);
+    try w.writeAll("?username=");
+    try uri.encode(w, username);
+}
+
+pub const RegisterKind = enum { user, guest };
+
+/// Slices and secrets are borrowed. With no fields set, the server answers with a UIA challenge
+/// (or registers directly if it needs none).
+pub const RegisterRequest = struct {
+    kind: RegisterKind = .user,
+    /// Nonempty UTF-8 without NUL, CR or LF when set.
+    username: ?[]const u8 = null,
+    /// Nonempty UTF-8 without NUL when set.
+    password: ?[]const u8 = null,
+    /// Must pass `DeviceId.parse` when set.
+    device_id: ?[]const u8 = null,
+    initial_device_display_name: ?[]const u8 = null,
+    /// Asks the server to create the account without logging in: success is `.registered`.
+    inhibit_login: bool = false,
+    refresh_token: bool = false,
+    auth: ?uia.UiaAuth = null,
+
+    /// Never prints the username, password, display name or auth secrets.
+    /// `{any}` bypasses this and prints secrets.
+    pub fn format(self: RegisterRequest, w: *std.Io.Writer) std.Io.Writer.Error!void {
+        try w.print("RegisterRequest{{ kind={t}, password={s}, device_id={?s}, inhibit_login={}, refresh_token={}, auth=", .{
+            self.kind,
+            if (self.password != null) "[REDACTED]" else "null",
+            self.device_id,
+            self.inhibit_login,
+            self.refresh_token,
+        });
+        if (self.auth) |auth_data| try auth_data.format(w) else try w.writeAll("null");
+        try w.writeAll(" }");
+    }
+
+    fn isValid(self: RegisterRequest) bool {
+        if (self.username) |name| if (!isValidUsername(name)) return false;
+        if (self.password) |password| if (!isValidText(password)) return false;
+        if (self.device_id) |id| _ = DeviceId.parse(id) catch return false;
+        if (self.initial_device_display_name) |name| if (!isValidText(name)) return false;
+        if (self.auth) |auth_data| if (!auth_data.isValid()) return false;
+        return true;
+    }
+
+    fn writeJson(self: RegisterRequest, writer: *std.Io.Writer) std.json.Stringify.Error!void {
+        var w: std.json.Stringify = .{ .writer = writer };
+        try w.beginObject();
+        if (self.username) |name| {
+            try w.objectField("username");
+            try w.write(name);
+        }
+        if (self.password) |password| {
+            try w.objectField("password");
+            try w.write(password);
+        }
+        if (self.device_id) |id| {
+            try w.objectField("device_id");
+            try w.write(id);
+        }
+        if (self.initial_device_display_name) |name| {
+            try w.objectField("initial_device_display_name");
+            try w.write(name);
+        }
+        if (self.inhibit_login) {
+            try w.objectField("inhibit_login");
+            try w.write(true);
+        }
+        if (self.refresh_token) {
+            try w.objectField("refresh_token");
+            try w.write(true);
+        }
+        if (self.auth) |auth_data| {
+            try w.objectField("auth");
+            try auth_data.writeJson(&w);
+        }
+        try w.endObject();
+    }
+};
+
+fn isValidUsername(bytes: []const u8) bool {
+    return isValidText(bytes) and std.mem.findAny(u8, bytes, "\r\n") == null;
+}
+
+/// Caller-owned account created with `inhibit_login`, so no session was issued.
+pub const RegisteredUser = struct {
+    /// Validated with `UserId.parseHistorical`.
+    user_id: []u8,
+
+    pub fn deinit(self: *RegisteredUser, allocator: std.mem.Allocator) void {
+        allocator.free(self.user_id);
+        self.* = undefined;
+    }
+
+    /// Borrows `user_id` until `deinit`.
+    pub fn userId(self: RegisteredUser) UserId {
+        return UserId.parseHistorical(self.user_id) catch unreachable;
+    }
+};
+
+pub const RegisterFailure = union(enum) {
+    invalid_base_url,
+    insecure_base_url,
+    /// The request failed local validation; nothing was sent.
+    invalid_request,
+    matrix_error: MatrixHttpError,
+    http_status: u16,
+    response_too_large,
+    invalid_register_response,
+    transport: TransportFailure,
+
+    pub fn deinit(self: *RegisterFailure) void {
+        switch (self.*) {
+            .matrix_error => |*err| err.deinit(),
+            else => {},
+        }
+        self.* = undefined;
+    }
+};
+
+pub const RegisterOutcome = union(enum) {
+    authenticated: LoginSession,
+    /// The request set `inhibit_login`.
+    registered: RegisteredUser,
+    /// Another UIA stage is needed: repeat the request with `auth` set. `auth.session` can borrow
+    /// from this challenge, so keep this outcome alive until that call returns.
+    uia_required: uia.UiaChallenge,
+    failed: RegisterFailure,
+
+    pub fn deinit(self: *RegisterOutcome, allocator: std.mem.Allocator) void {
+        switch (self.*) {
+            .authenticated => |*session| session.deinit(allocator),
+            .registered => |*user| user.deinit(allocator),
+            .uia_required => |*challenge| challenge.deinit(allocator),
+            .failed => |*reason| reason.deinit(),
+        }
+        self.* = undefined;
+    }
+
+    /// Returns true for HTTP 404 with errcode `M_UNRECOGNIZED`, leaving `.failed.matrix_error` intact.
+    pub fn legacyAuthUnsupported(self: RegisterOutcome) bool {
+        return self == .failed and self.failed == .matrix_error and isUnrecognized(self.failed.matrix_error);
+    }
+};
+
+pub const RegisterOptions = struct {
+    scheme_policy: SchemePolicy = .https_only,
+    max_body_bytes: usize = default_max_register_bytes,
+    timeout: std.Io.Timeout = HttpClient.default_timeout,
+};
+
+pub const RegisterError = error{ Canceled, ConcurrencyUnavailable, OutOfMemory };
+
+/// Submits unauthenticated `POST <base_url>/_matrix/client/v3/register` (`?kind=guest` for guests).
+/// Validates the URL and request before network I/O. Never retries and never follows redirects.
+/// HTTP 401 with a UIA challenge is `.uia_required`. Zeroes the serialized request and the response body.
+/// Caller owns the returned `RegisterOutcome` and must call `deinit`.
+pub fn register(
+    client: *HttpClient,
+    allocator: std.mem.Allocator,
+    base_url: []const u8,
+    request: RegisterRequest,
+    options: RegisterOptions,
+) RegisterError!RegisterOutcome {
+    return registerWith(client, allocator, base_url, request, options);
+}
+
+fn registerWith(
+    transport: anytype,
+    allocator: std.mem.Allocator,
+    base_url: []const u8,
+    request: RegisterRequest,
+    options: RegisterOptions,
+) RegisterError!RegisterOutcome {
+    const path = switch (request.kind) {
+        .user => register_path,
+        .guest => register_path ++ "?kind=guest",
+    };
+    const target_url = endpointUrl(allocator, base_url, options.scheme_policy, path) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.InvalidBaseUrl => return .{ .failed = .invalid_base_url },
+        error.InsecureBaseUrl => return .{ .failed = .insecure_base_url },
+    };
+    defer allocator.free(target_url);
+    if (!request.isValid()) return .{ .failed = .invalid_request };
+
+    const body = try serializeExact(allocator, request);
+    defer freeSecret(allocator, body);
+
+    var response_zeroing: ZeroingAllocator = .{ .child = allocator };
+    var response = transport.post(response_zeroing.allocator(), target_url, body, .{
+        .content_type = HttpClient.json_content_type,
+        .max_body_bytes = options.max_body_bytes,
+        .timeout = options.timeout,
+    }) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.Canceled => return error.Canceled,
+        error.ConcurrencyUnavailable => return error.ConcurrencyUnavailable,
+        error.ResponseTooLarge => return .{ .failed = .response_too_large },
+        else => return .{ .failed = .{ .transport = transport_error.map(err) } },
+    };
+    defer response.deinit(response_zeroing.allocator());
+
+    if (response.status == 401) {
+        if (uia.parseUiaChallenge(allocator, response.body, options.max_body_bytes)) |challenge| {
+            return .{ .uia_required = challenge };
+        } else |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            // An ordinary 401 error: classified below.
+            error.InvalidUiaChallenge, error.ResponseTooLarge => {},
+        }
+    }
+    if (response.status != 200) return .{ .failed = try statusFailure(RegisterFailure, allocator, response) };
+
+    if (request.inhibit_login) {
+        const user = parseRegisteredUser(allocator, response.body) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.InvalidRegisterResponse => return .{ .failed = .invalid_register_response },
+        };
+        return .{ .registered = user };
+    }
+    const session = parseLoginResponse(allocator, response.body, options.max_body_bytes) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.ResponseTooLarge => return .{ .failed = .response_too_large },
+        error.InvalidLoginResponse => return .{ .failed = .invalid_register_response },
+    };
+    return .{ .authenticated = session };
+}
+
+fn parseRegisteredUser(allocator: std.mem.Allocator, body: []const u8) error{ InvalidRegisterResponse, OutOfMemory }!RegisteredUser {
+    // A server that ignores `inhibit_login` sends tokens: wipe the parser's copies.
+    var zeroing: ZeroingAllocator = .{ .child = allocator };
+    const doc = json.parse(struct { user_id: json.String }, zeroing.allocator(), body) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return error.InvalidRegisterResponse,
+    };
+    defer doc.deinit();
+    const user_id = doc.value.user_id.bytes;
+    _ = UserId.parseHistorical(user_id) catch return error.InvalidRegisterResponse;
+    return .{ .user_id = try allocator.dupe(u8, user_id) };
+}
+
 pub const SessionInit = struct {
     base_url: []const u8,
     scheme_policy: SchemePolicy = .https_only,
@@ -1978,7 +2330,7 @@ test "getLoginFlows cleans up after every allocation failure with deterministic 
 const minimal_login_response = "{\"user_id\":\"@alice:example.org\",\"access_token\":\"synthetic_tok_access\",\"device_id\":\"SYNTHDEV\"}";
 
 fn expectSerialized(expected: []const u8, request: LoginRequest) !void {
-    const body = try request.serialize(std.testing.allocator);
+    const body = try serializeExact(std.testing.allocator, request);
     defer freeSecret(std.testing.allocator, body);
     try std.testing.expectEqualStrings(expected, body);
 }
@@ -3263,4 +3615,348 @@ test "extractSsoLoginTokenAlloc decodes exactly one loginToken before the fragme
         .{ .url = "zatrix:/sso?loginToken=%ff", .err = error.InvalidLoginToken },
     };
     for (cases) |case| try std.testing.expectError(case.err, extractSsoLoginTokenAlloc(allocator, case.url));
+}
+
+fn expectNoLeaksUnderOom(comptime func: fn (std.mem.Allocator) anyerror!void) !void {
+    // Not checkAllAllocationFailures: see the getLoginFlows OOM sweep above.
+    var fail_index: usize = 0;
+    while (true) : (fail_index += 1) {
+        var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = fail_index, .resize_fail_index = 0 });
+        if (func(failing.allocator())) |_| {
+            try std.testing.expect(!failing.has_induced_failure);
+            try std.testing.expectEqual(failing.allocated_bytes, failing.freed_bytes);
+            try std.testing.expect(fail_index > 0);
+            return;
+        } else |err| {
+            try std.testing.expectEqual(error.OutOfMemory, err);
+            try std.testing.expectEqual(failing.allocated_bytes, failing.freed_bytes);
+        }
+    }
+}
+
+const available_url = "https://hs.example.org/_matrix/client/v3/register/available?username=alice";
+const register_url = "https://hs.example.org/_matrix/client/v3/register";
+const registered_body = "{\"user_id\":\"@alice:example.org\"}";
+const uia_body = "{\"flows\":[{\"stages\":[\"m.login.registration_token\",\"m.login.dummy\"]}],\"session\":\"synthetic-session\"}";
+
+test "checkUsernameAvailable validates the URL and username before network I/O" {
+    for ([_][]const u8{ "", "a\x00b", "a\rb", "a\nb", "\xff" }) |username| {
+        var stub: StubTransport = .{ .result = .{ .ok = .{ .status = 200, .body = "{\"available\":true}" } } };
+        var outcome = try checkUsernameAvailableWith(&stub, std.testing.allocator, "https://hs.example.org", username, .{});
+        defer outcome.deinit();
+        try std.testing.expect(outcome == .failed and outcome.failed == .invalid_username);
+        try std.testing.expectEqual(0, stub.get_calls);
+    }
+    for ([_]struct { url: []const u8, tag: std.meta.Tag(AvailabilityFailure) }{
+        .{ .url = "http://127.0.0.1:8008", .tag = .insecure_base_url },
+        .{ .url = "not a url", .tag = .invalid_base_url },
+    }) |case| {
+        var stub: StubTransport = .{ .result = .{ .ok = .{ .status = 200, .body = "{\"available\":true}" } } };
+        var outcome = try checkUsernameAvailableWith(&stub, std.testing.allocator, case.url, "alice", .{});
+        defer outcome.deinit();
+        try std.testing.expectEqual(case.tag, std.meta.activeTag(outcome.failed));
+        try std.testing.expectEqual(0, stub.get_calls);
+    }
+}
+
+test "checkUsernameAvailable encodes the username and forwards GET options without redirects" {
+    var stub: StubTransport = .{
+        .expected_url = "https://matrix.example.org/Sub/_matrix/client/v3/register/available?username=a%20b%26c%3D%C3%A9",
+        .result = .{ .ok = .{ .status = 200, .body = "{\"available\":true,\"org.example\":1}" } },
+    };
+    const retry: HttpClient.RetryPolicy = .{ .max_retries = 2, .initial_delay_ms = 1, .max_delay_ms = 2 };
+    var outcome = try checkUsernameAvailableWith(&stub, std.testing.allocator, "https://matrix.example.org/Sub/", "a b&c=é", .{
+        .max_body_bytes = 512,
+        .retry = retry,
+    });
+    defer outcome.deinit();
+    try std.testing.expect(outcome.available);
+    try std.testing.expectEqual(HttpClient.RedirectPolicy.none, stub.observed_redirects.?);
+    try std.testing.expectEqual(retry, stub.observed_retry.?);
+    try std.testing.expectEqual(512, stub.observed_max_bytes.?);
+    try std.testing.expectEqual(0, stub.observed_headers_len.?);
+}
+
+test "checkUsernameAvailable classifies responses, Matrix errors and transport failures" {
+    const Tag = std.meta.Tag(AvailabilityFailure);
+    const deep = @as([200]u8, @splat('[')) ++ @as([200]u8, @splat(']'));
+    for ([_][]const u8{
+        "",
+        "{}",
+        "[]",
+        "{\"available\":1}",
+        "{\"available\":\"true\"}",
+        "{\"available\":null}",
+        "{\"available\":true,\"available\":true}",
+        "{\"available\":true} true",
+        "{\"available\":true,\"x\":" ++ deep ++ "}",
+    }) |body| {
+        var stub: StubTransport = .{ .expected_url = available_url, .result = .{ .ok = .{ .status = 200, .body = body } } };
+        var outcome = try checkUsernameAvailableWith(&stub, std.testing.allocator, "https://hs.example.org", "alice", .{});
+        defer outcome.deinit();
+        try std.testing.expectEqual(Tag.invalid_response, std.meta.activeTag(outcome.failed));
+    }
+    for ([_]struct { status: u16, errcode: []const u8 }{
+        .{ .status = 400, .errcode = "M_USER_IN_USE" },
+        .{ .status = 400, .errcode = "M_INVALID_USERNAME" },
+        .{ .status = 400, .errcode = "M_EXCLUSIVE" },
+        .{ .status = 404, .errcode = "M_UNRECOGNIZED" },
+    }) |case| {
+        var buf: [128]u8 = undefined;
+        const body = try std.fmt.bufPrint(&buf, "{{\"errcode\":\"{s}\",\"error\":\"x\"}}", .{case.errcode});
+        var stub: StubTransport = .{ .expected_url = available_url, .result = .{ .ok = .{ .status = case.status, .body = body } } };
+        var outcome = try checkUsernameAvailableWith(&stub, std.testing.allocator, "https://hs.example.org", "alice", .{});
+        defer outcome.deinit();
+        try std.testing.expectEqualStrings(case.errcode, outcome.failed.matrix_error.value.errcode);
+        try std.testing.expectEqual(case.status == 404, outcome.legacyAuthUnsupported());
+    }
+    {
+        var stub: StubTransport = .{ .expected_url = available_url, .result = .{ .err = error.Timeout } };
+        var outcome = try checkUsernameAvailableWith(&stub, std.testing.allocator, "https://hs.example.org", "alice", .{});
+        defer outcome.deinit();
+        try std.testing.expectEqual(TransportFailure.timeout, outcome.failed.transport);
+    }
+    {
+        var stub: StubTransport = .{ .expected_url = available_url, .result = .{ .err = error.Canceled } };
+        try std.testing.expectError(error.Canceled, checkUsernameAvailableWith(&stub, std.testing.allocator, "https://hs.example.org", "alice", .{}));
+    }
+    {
+        var stub: StubTransport = .{ .expected_url = available_url, .result = .{ .ok = .{ .status = 200, .body = "{\"available\":true}" } } };
+        var outcome = try checkUsernameAvailableWith(&stub, std.testing.allocator, "https://hs.example.org", "alice", .{ .max_body_bytes = 4 });
+        defer outcome.deinit();
+        try std.testing.expectEqual(Tag.response_too_large, std.meta.activeTag(outcome.failed));
+    }
+}
+
+fn expectRegisterBody(expected: []const u8, request: RegisterRequest) !void {
+    const body = try serializeExact(std.testing.allocator, request);
+    defer freeSecret(std.testing.allocator, body);
+    try std.testing.expectEqualStrings(expected, body);
+}
+
+test "RegisterRequest serializes optional fields and UIA stages" {
+    try expectRegisterBody("{}", RegisterRequest{});
+    try expectRegisterBody("{}", RegisterRequest{ .kind = .guest });
+    try expectRegisterBody(
+        \\{"username":"a\"b","password":"p\\w\n","device_id":"SYNTHDEV","initial_device_display_name":"Zig","inhibit_login":true,"refresh_token":true,"auth":{"type":"m.login.registration_token","token":"synthetic-token","session":"s"}}
+    , RegisterRequest{
+        .username = "a\"b",
+        .password = "p\\w\n",
+        .device_id = "SYNTHDEV",
+        .initial_device_display_name = "Zig",
+        .inhibit_login = true,
+        .refresh_token = true,
+        .auth = .{ .registration_token = .{ .token = "synthetic-token", .session = "s" } },
+    });
+    try expectRegisterBody(
+        \\{"auth":{"type":"m.login.dummy"}}
+    , RegisterRequest{ .auth = .{ .dummy = .{} } });
+}
+
+test "register rejects invalid URLs and requests before network I/O" {
+    var requests: std.ArrayList(RegisterRequest) = .empty;
+    defer requests.deinit(std.testing.allocator);
+    for ([_][]const u8{ "", "a\x00b", "\xff" }) |bad| {
+        try requests.appendSlice(std.testing.allocator, &.{
+            .{ .username = bad },
+            .{ .password = bad },
+            .{ .device_id = bad },
+            .{ .initial_device_display_name = bad },
+            .{ .auth = .{ .dummy = .{ .session = bad } } },
+            .{ .auth = .{ .registration_token = .{ .token = bad } } },
+        });
+    }
+    try requests.appendSlice(std.testing.allocator, &.{ .{ .username = "a\rb" }, .{ .username = "a\nb" } });
+    for (requests.items) |request| {
+        var stub: StubTransport = .{ .expected_url = register_url, .result = .{ .ok = .{ .status = 200, .body = minimal_login_response } } };
+        var outcome = try registerWith(&stub, std.testing.allocator, "https://hs.example.org", request, .{});
+        defer outcome.deinit(std.testing.allocator);
+        try std.testing.expect(outcome == .failed and outcome.failed == .invalid_request);
+        try std.testing.expectEqual(0, stub.post_calls);
+    }
+    for ([_]struct { url: []const u8, tag: std.meta.Tag(RegisterFailure) }{
+        .{ .url = "http://127.0.0.1:8008", .tag = .insecure_base_url },
+        .{ .url = "https://user:pw@hs.example.org", .tag = .invalid_base_url },
+    }) |case| {
+        var stub: StubTransport = .{ .result = .{ .ok = .{ .status = 200, .body = minimal_login_response } } };
+        var outcome = try registerWith(&stub, std.testing.allocator, case.url, .{}, .{});
+        defer outcome.deinit(std.testing.allocator);
+        try std.testing.expectEqual(case.tag, std.meta.activeTag(outcome.failed));
+        try std.testing.expectEqual(0, stub.post_calls);
+    }
+}
+
+test "register posts JSON to the user or guest endpoint and decodes the session or the bare user" {
+    const request: RegisterRequest = .{ .username = "alice", .password = "synthetic-password" };
+    {
+        var stub: StubTransport = .{ .expected_url = register_url, .result = .{ .ok = .{ .status = 200, .body = minimal_login_response } } };
+        var outcome = try registerWith(&stub, std.testing.allocator, "https://hs.example.org/", request, .{ .max_body_bytes = 4096 });
+        defer outcome.deinit(std.testing.allocator);
+        try std.testing.expectEqualStrings("SYNTHDEV", outcome.authenticated.device_id);
+        try std.testing.expectEqualStrings("{\"username\":\"alice\",\"password\":\"synthetic-password\"}", stub.sentBody());
+        try std.testing.expectEqualStrings(HttpClient.json_content_type, stub.observed_content_type.?);
+        try std.testing.expectEqual(0, stub.observed_headers_len.?);
+        try std.testing.expectEqual(4096, stub.observed_max_bytes.?);
+        try std.testing.expect(stub.observed_redirects == null and stub.observed_retry == null);
+    }
+    {
+        var stub: StubTransport = .{ .expected_url = register_url ++ "?kind=guest", .result = .{ .ok = .{ .status = 200, .body = minimal_login_response } } };
+        var outcome = try registerWith(&stub, std.testing.allocator, "https://hs.example.org", .{ .kind = .guest }, .{});
+        defer outcome.deinit(std.testing.allocator);
+        try std.testing.expect(outcome == .authenticated);
+        try std.testing.expectEqualStrings("{}", stub.sentBody());
+    }
+    {
+        var stub: StubTransport = .{ .expected_url = register_url, .result = .{ .ok = .{ .status = 200, .body = registered_body } } };
+        var outcome = try registerWith(&stub, std.testing.allocator, "https://hs.example.org", .{ .inhibit_login = true }, .{});
+        defer outcome.deinit(std.testing.allocator);
+        try std.testing.expectEqualStrings("alice", outcome.registered.userId().localpart);
+    }
+    // Without `inhibit_login` a bare `user_id` is not a session.
+    {
+        var stub: StubTransport = .{ .expected_url = register_url, .result = .{ .ok = .{ .status = 200, .body = registered_body } } };
+        var outcome = try registerWith(&stub, std.testing.allocator, "https://hs.example.org", .{}, .{});
+        defer outcome.deinit(std.testing.allocator);
+        try std.testing.expect(outcome == .failed and outcome.failed == .invalid_register_response);
+    }
+    for ([_][]const u8{ "", "{}", "[]", "{\"user_id\":1}", "{\"user_id\":[65]}", "{\"user_id\":\"alice\"}", "{\"user_id\":\"@a:b\",\"user_id\":\"@a:b\"}" }) |body| {
+        var stub: StubTransport = .{ .expected_url = register_url, .result = .{ .ok = .{ .status = 200, .body = body } } };
+        var outcome = try registerWith(&stub, std.testing.allocator, "https://hs.example.org", .{ .inhibit_login = true }, .{});
+        defer outcome.deinit(std.testing.allocator);
+        try std.testing.expect(outcome == .failed and outcome.failed == .invalid_register_response);
+    }
+}
+
+test "register separates UIA challenges from Matrix errors, statuses and transport failures" {
+    {
+        var stub: StubTransport = .{ .expected_url = register_url, .result = .{ .ok = .{ .status = 401, .body = uia_body } } };
+        var outcome = try registerWith(&stub, std.testing.allocator, "https://hs.example.org", .{}, .{});
+        defer outcome.deinit(std.testing.allocator);
+        try std.testing.expectEqualStrings("synthetic-session", outcome.uia_required.session.?);
+        try std.testing.expectEqualStrings("m.login.registration_token", outcome.uia_required.nextStageForFlow(0).?);
+    }
+    for ([_]struct { status: u16, body: []const u8, errcode: ?[]const u8 }{
+        .{ .status = 401, .body = "{\"errcode\":\"M_UNKNOWN_TOKEN\",\"error\":\"x\"}", .errcode = "M_UNKNOWN_TOKEN" },
+        .{ .status = 401, .body = "{\"flows\":1}", .errcode = null },
+        .{ .status = 401, .body = "", .errcode = null },
+        // Only HTTP 401 carries UIA.
+        .{ .status = 403, .body = uia_body, .errcode = null },
+        .{ .status = 403, .body = "{\"errcode\":\"M_FORBIDDEN\",\"error\":\"Registration has been disabled\"}", .errcode = "M_FORBIDDEN" },
+        .{ .status = 400, .body = "{\"errcode\":\"M_USER_IN_USE\",\"error\":\"x\"}", .errcode = "M_USER_IN_USE" },
+        .{ .status = 404, .body = "{\"errcode\":\"M_UNRECOGNIZED\",\"error\":\"x\"}", .errcode = "M_UNRECOGNIZED" },
+        .{ .status = 302, .body = "", .errcode = null },
+    }) |case| {
+        var stub: StubTransport = .{ .expected_url = register_url, .result = .{ .ok = .{ .status = case.status, .body = case.body } } };
+        var outcome = try registerWith(&stub, std.testing.allocator, "https://hs.example.org", .{}, .{});
+        defer outcome.deinit(std.testing.allocator);
+        try std.testing.expect(outcome == .failed);
+        if (case.errcode) |errcode| {
+            try std.testing.expectEqualStrings(errcode, outcome.failed.matrix_error.value.errcode);
+        } else {
+            try std.testing.expectEqual(case.status, outcome.failed.http_status);
+        }
+        try std.testing.expectEqual(case.status == 404, outcome.legacyAuthUnsupported());
+        try std.testing.expectEqual(1, stub.post_calls);
+    }
+    {
+        var stub: StubTransport = .{ .expected_url = register_url, .result = .{ .err = error.ConnectionFailed } };
+        var outcome = try registerWith(&stub, std.testing.allocator, "https://hs.example.org", .{}, .{});
+        defer outcome.deinit(std.testing.allocator);
+        try std.testing.expectEqual(TransportFailure.connection_failed, outcome.failed.transport);
+        try std.testing.expectEqual(1, stub.post_calls);
+    }
+    for ([_]HttpClient.Error{ error.Canceled, error.ConcurrencyUnavailable }) |err| {
+        var stub: StubTransport = .{ .expected_url = register_url, .result = .{ .err = err } };
+        try std.testing.expectError(err, registerWith(&stub, std.testing.allocator, "https://hs.example.org", .{}, .{}));
+    }
+    {
+        var stub: StubTransport = .{ .expected_url = register_url, .result = .{ .ok = .{ .status = 401, .body = uia_body } } };
+        var outcome = try registerWith(&stub, std.testing.allocator, "https://hs.example.org", .{}, .{ .max_body_bytes = 8 });
+        defer outcome.deinit(std.testing.allocator);
+        try std.testing.expect(outcome == .failed and outcome.failed == .response_too_large);
+    }
+}
+
+test "register formatting redacts the password and UIA secrets" {
+    var buf: [256]u8 = undefined;
+    const request: RegisterRequest = .{
+        .username = "synthetic-name",
+        .password = "synthetic-password",
+        .initial_device_display_name = "synthetic-display",
+        .auth = .{ .registration_token = .{ .token = "synthetic-token" } },
+    };
+    const text = try std.fmt.bufPrint(&buf, "{f}", .{request});
+    try std.testing.expect(std.mem.find(u8, text, "synthetic") == null);
+    try std.testing.expect(std.mem.find(u8, text, "m.login.registration_token(token=[REDACTED])") != null);
+}
+
+/// Checks that no freed or live byte of the backing buffer still holds `secret`.
+fn expectWiped(buffer: []const u8, secret: []const u8) !void {
+    try std.testing.expect(std.mem.find(u8, buffer, secret) == null);
+}
+
+test "register wipes the serialized request, response and parser buffers" {
+    const responses = [_]struct { status: u16, body: []const u8, request: RegisterRequest }{
+        .{
+            .status = 200,
+            .body = "{\"user_id\":\"@alice:example.org\",\"access_token\":\"secretresponsetoken\",\"device_id\":\"D\",\"refresh_token\":\"secretrefreshtoken\"}",
+            .request = .{},
+        },
+        // A server that ignores `inhibit_login` still sends tokens.
+        .{
+            .status = 200,
+            .body = "{\"user_id\":\"@alice:example.org\",\"access_token\":\"secretresponsetoken\"}",
+            .request = .{ .inhibit_login = true },
+        },
+        .{ .status = 401, .body = uia_body, .request = .{} },
+    };
+    for (responses) |case| {
+        var backing: [32 * 1024]u8 = undefined;
+        @memset(&backing, 0);
+        var fba = std.heap.FixedBufferAllocator.init(&backing);
+        var stub: StubTransport = .{ .expected_url = register_url, .result = .{ .ok = .{ .status = case.status, .body = case.body } } };
+        var request = case.request;
+        request.password = "secretpassword";
+        request.auth = .{ .registration_token = .{ .token = "secretuiatoken" } };
+        var outcome = try registerWith(&stub, fba.allocator(), "https://hs.example.org", request, .{});
+        outcome.deinit(fba.allocator());
+        for ([_][]const u8{ "secretpassword", "secretuiatoken", "secretresponsetoken", "secretrefreshtoken" }) |secret| {
+            try expectWiped(&backing, secret);
+        }
+    }
+}
+
+test "checkUsernameAvailable and register clean up after every allocation failure" {
+    try expectNoLeaksUnderOom(struct {
+        fn call(allocator: std.mem.Allocator) !void {
+            var stub: StubTransport = .{ .expected_url = available_url, .result = .{ .ok = .{ .status = 200, .body = "{\"available\":true}" } } };
+            var outcome = try checkUsernameAvailableWith(&stub, allocator, "https://hs.example.org", "alice", .{});
+            defer outcome.deinit();
+            try std.testing.expect(outcome == .available);
+        }
+    }.call);
+    try expectNoLeaksUnderOom(struct {
+        fn call(allocator: std.mem.Allocator) !void {
+            var stub: StubTransport = .{ .expected_url = register_url, .result = .{ .ok = .{ .status = 401, .body = uia_body } } };
+            var outcome = try registerWith(&stub, allocator, "https://hs.example.org", .{ .password = "p" }, .{});
+            defer outcome.deinit(allocator);
+            try std.testing.expect(outcome == .uia_required);
+        }
+    }.call);
+    try expectNoLeaksUnderOom(struct {
+        fn call(allocator: std.mem.Allocator) !void {
+            var stub: StubTransport = .{ .expected_url = register_url, .result = .{ .ok = .{ .status = 200, .body = minimal_login_response } } };
+            var outcome = try registerWith(&stub, allocator, "https://hs.example.org", .{}, .{});
+            defer outcome.deinit(allocator);
+            try std.testing.expect(outcome == .authenticated);
+        }
+    }.call);
+    try expectNoLeaksUnderOom(struct {
+        fn call(allocator: std.mem.Allocator) !void {
+            var stub: StubTransport = .{ .expected_url = register_url, .result = .{ .ok = .{ .status = 200, .body = registered_body } } };
+            var outcome = try registerWith(&stub, allocator, "https://hs.example.org", .{ .inhibit_login = true }, .{});
+            defer outcome.deinit(allocator);
+            try std.testing.expect(outcome == .registered);
+        }
+    }.call);
 }
