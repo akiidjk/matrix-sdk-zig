@@ -73,6 +73,13 @@ const ProbeError = error{
     RegistrationNotRejected,
     UnexpectedRegisterError,
     RegisterFailed,
+    SyncRejected,
+    InvalidSyncResponse,
+    SyncFailed,
+    RoomActionFailed,
+    RoomNotSynced,
+    UnexpectedRoomState,
+    UnexpectedGap,
 } || matrix.HttpClient.Error || matrix.JsonError || matrix.MatrixError.ParseError || matrix.auth.SessionInitError;
 
 fn probeHomeserver(
@@ -216,6 +223,8 @@ fn probeHomeserver(
         }
     }
 
+    try probeSync(&client, allocator, &session, deadline);
+
     {
         var out = try session.logout(&client, allocator, .{
             .max_body_bytes = options.max_body_bytes,
@@ -283,6 +292,149 @@ fn probeHomeserver(
             .invalid_request, .http_status, .invalid_register_response => return error.RegisterFailed,
         },
     }
+}
+
+/// Creates one private room, misses events in it on purpose, then leaves it.
+fn probeSync(
+    client: *matrix.HttpClient,
+    allocator: std.mem.Allocator,
+    session: *const matrix.auth.Session,
+    deadline: std.Io.Timeout,
+) ProbeError!void {
+    var syncer = matrix.SyncClient.init(allocator, client, session);
+    defer syncer.deinit();
+    const options: matrix.SyncClient.NextOptions = .{
+        .timeout_ms = 1000,
+        .filter = "{\"room\":{\"timeline\":{\"limit\":1}}}",
+        .timeout = deadline,
+    };
+    {
+        var initial = try syncer.next(options);
+        defer initial.deinit(allocator);
+        if (initial == .failed) return syncError(initial.failed);
+    }
+
+    const created = try postJson(client, allocator, session, deadline, "/_matrix/client/v3/createRoom", "{\"name\":\"probe\"}");
+    defer allocator.free(created);
+    const doc = try matrix.parseJson(allocator, created);
+    defer doc.deinit();
+    if (doc.value != .object) return error.RoomActionFailed;
+    const id_value = doc.value.object.get("room_id") orelse return error.RoomActionFailed;
+    if (id_value != .string) return error.RoomActionFailed;
+    const room_id = id_value.string;
+
+    {
+        var update = try nextRoomUpdate(&syncer, options, room_id);
+        defer update.deinit(allocator);
+        const room = syncer.store.room(room_id).?;
+        if (room.membership != .join or room.stateEvent("m.room.name", "") == null) return error.UnexpectedRoomState;
+        const joined = update.updated.response.batch().rooms.join.map.get(room_id) orelse return error.UnexpectedRoomState;
+        if (joined.state_after == null) return error.UnexpectedRoomState;
+        if (update.updated.changes.rooms[0].gap != null) return error.UnexpectedGap;
+    }
+
+    const bob = "{\"user_id\":\"@bob:matrix.test\"}";
+    try roomAction(client, allocator, session, deadline, room_id, "invite", bob);
+    try roomAction(client, allocator, session, deadline, room_id, "kick", bob);
+    {
+        // Two events with a timeline limit of one.
+        var update = try nextRoomUpdate(&syncer, options, room_id);
+        defer update.deinit(allocator);
+        const change = update.updated.changes.rooms[0];
+        const gap = change.gap orelse return error.UnexpectedGap;
+        if (gap.to == null or change.timeline.len != 1) return error.UnexpectedGap;
+        const raw = syncer.store.room(room_id).?.stateEvent("m.room.member", "@bob:matrix.test") orelse return error.UnexpectedRoomState;
+        var member = raw.decode(allocator) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.InvalidEvent => return error.UnexpectedRoomState,
+        };
+        defer member.deinit();
+        const membership = member.value.raw.object.get("content").?.object.get("membership") orelse return error.UnexpectedRoomState;
+        if (membership != .string or !std.mem.eql(u8, membership.string, "leave")) return error.UnexpectedRoomState;
+    }
+
+    try roomAction(client, allocator, session, deadline, room_id, "leave", "{}");
+    var update = try nextRoomUpdate(&syncer, options, room_id);
+    defer update.deinit(allocator);
+    if (syncer.store.room(room_id).?.membership != .leave) return error.UnexpectedRoomState;
+}
+
+/// Skips batches without rooms, such as presence updates.
+fn nextRoomUpdate(syncer: *matrix.SyncClient, options: matrix.SyncClient.NextOptions, room_id: []const u8) ProbeError!matrix.SyncClient.Outcome {
+    for (0..5) |_| {
+        var outcome = try syncer.next(options);
+        errdefer outcome.deinit(syncer.store.allocator);
+        switch (outcome) {
+            .failed => |reason| return syncError(reason),
+            .updated => |update| if (update.changes.rooms.len != 0) {
+                if (!std.mem.eql(u8, update.changes.rooms[0].room_id, room_id)) return error.RoomNotSynced;
+                return outcome;
+            },
+        }
+        outcome.deinit(syncer.store.allocator);
+    }
+    return error.RoomNotSynced;
+}
+
+fn roomAction(
+    client: *matrix.HttpClient,
+    allocator: std.mem.Allocator,
+    session: *const matrix.auth.Session,
+    deadline: std.Io.Timeout,
+    room_id: []const u8,
+    action: []const u8,
+    body: []const u8,
+) ProbeError!void {
+    var path: std.Io.Writer.Allocating = .init(allocator);
+    defer path.deinit();
+    writeRoomPath(&path.writer, room_id, action) catch return error.OutOfMemory;
+    allocator.free(try postJson(client, allocator, session, deadline, path.written(), body));
+}
+
+fn writeRoomPath(w: *std.Io.Writer, room_id: []const u8, action: []const u8) std.Io.Writer.Error!void {
+    try w.writeAll("/_matrix/client/v3/rooms/");
+    try std.Uri.Component.percentEncode(w, room_id, std.ascii.isAlphanumeric);
+    try w.print("/{s}", .{action});
+}
+
+/// The SDK has no room endpoints yet. Returns the caller-owned 200 response body.
+fn postJson(
+    client: *matrix.HttpClient,
+    allocator: std.mem.Allocator,
+    session: *const matrix.auth.Session,
+    deadline: std.Io.Timeout,
+    path: []const u8,
+    body: []const u8,
+) ProbeError![]u8 {
+    const url = try std.mem.concat(allocator, u8, &.{ session.base_url, path });
+    defer allocator.free(url);
+    const bearer = try std.mem.concat(allocator, u8, &.{ "Bearer ", session.access_token });
+    defer {
+        std.crypto.secureZero(u8, bearer);
+        allocator.free(bearer);
+    }
+    var response = try client.post(allocator, url, body, .{
+        .content_type = matrix.HttpClient.json_content_type,
+        .timeout = deadline,
+        .headers = &.{.{ .name = "authorization", .value = bearer }},
+        .credential_policy = .allow_loopback_http,
+    });
+    defer response.deinit(allocator);
+    if (response.status != 200) return error.RoomActionFailed;
+    return allocator.dupe(u8, response.body);
+}
+
+fn syncError(reason: matrix.sync.Failure) ProbeError {
+    return switch (reason) {
+        .invalid_base_url, .insecure_base_url => error.InvalidHomeserverUrl,
+        .invalid_access_token, .matrix_error, .http_status => error.SyncRejected,
+        .response_too_large => error.ResponseTooLarge,
+        .invalid_sync_response => error.InvalidSyncResponse,
+        .transport => |transport_err| switch (transport_err) {
+            .timeout => error.Timeout,
+            else => error.SyncFailed,
+        },
+    };
 }
 
 fn passwordLogin(password: []const u8) matrix.auth.LoginRequest {
@@ -422,7 +574,28 @@ fn replyAuthenticatedSession(w: *std.Io.Writer, path: []const u8, state: *TestSe
         }
         return reply(w, "401 Unauthorized", missing_token_body);
     }
-    return error.UnexpectedTarget;
+    return replyRooms(w, path, state);
+}
+
+const mock_room = "/_matrix/client/v3/rooms/%21r%3Amatrix%2Etest/";
+const mock_name = "{\"type\":\"m.room.name\",\"state_key\":\"\",\"event_id\":\"$n\",\"content\":{\"name\":\"probe\"}}";
+const mock_kick = "{\"type\":\"m.room.member\",\"state_key\":\"@bob:matrix.test\",\"event_id\":\"$k\",\"content\":{\"membership\":\"leave\"}}";
+
+/// Answers each sync from its `since` token, so it needs no state.
+fn replyRooms(w: *std.Io.Writer, path: []const u8, state: *TestServer) !bool {
+    if (!std.mem.eql(u8, state.lastHeader("authorization") orelse "", "Bearer tok2")) return reply(w, "401 Unauthorized", unknown_token_body);
+    if (std.mem.eql(u8, path, "/_matrix/client/v3/createRoom")) return reply(w, "200 OK", "{\"room_id\":\"!r:matrix.test\"}");
+    if (std.mem.startsWith(u8, path, mock_room)) return reply(w, "200 OK", "{}");
+    if (!std.mem.startsWith(u8, path, "/_matrix/client/v3/sync?")) return error.UnexpectedTarget;
+    const join = "\"rooms\":{\"join\":{\"!r:matrix.test\":{\"state_after\":{\"events\":[";
+    const replies = [_]struct { since: []const u8, body: []const u8 }{
+        .{ .since = "&since=s1&", .body = "{\"next_batch\":\"s2\"}" },
+        .{ .since = "&since=s2&", .body = "{\"next_batch\":\"s3\"," ++ join ++ mock_name ++ "]},\"timeline\":{\"limited\":true,\"prev_batch\":\"p1\",\"events\":[" ++ mock_name ++ "]}}}}}" },
+        .{ .since = "&since=s3&", .body = "{\"next_batch\":\"s4\"," ++ join ++ mock_kick ++ "]},\"timeline\":{\"limited\":true,\"prev_batch\":\"p2\",\"events\":[" ++ mock_kick ++ "]}}}}}" },
+        .{ .since = "&since=s4&", .body = "{\"next_batch\":\"s5\",\"rooms\":{\"leave\":{\"!r:matrix.test\":{\"state_after\":{\"events\":[]}}}}}" },
+    };
+    for (replies) |candidate| if (std.mem.find(u8, path, candidate.since) != null) return reply(w, "200 OK", candidate.body);
+    return reply(w, "200 OK", "{\"next_batch\":\"s1\"}");
 }
 
 fn healthyHomeserver(_: std.Io, target: []const u8, w: *std.Io.Writer, state: *TestServer) !bool {
@@ -451,7 +624,7 @@ test "synapse probe validates /versions, login flows, session lifecycle, 401 M_M
     {
         const url = try server.url(&url_buf, "");
         try probeHomeserver(allocator, io, url, test_password, .{});
-        try std.testing.expectEqual(@as(usize, 11), server.requests.load(.acquire));
+        try std.testing.expectEqual(@as(usize, 20), server.requests.load(.acquire));
         try std.testing.expectEqual(@as(usize, 1), server.accepted.load(.acquire));
         try std.testing.expectEqualStrings(register_path, server.lastTarget());
     }
@@ -597,7 +770,7 @@ test "synapse probe verifies actual HTTP 401 and M_MISSING_TOKEN on whoami" {
             if (std.mem.eql(u8, target, "/oversized/_matrix/client/v3/account/whoami")) {
                 return reply(w, "401 Unauthorized", "{\"errcode\":\"M_MISSING_TOKEN\",\"error\":\"Missing access token with extra padding exceeding the login response limit\"}");
             }
-            return error.UnexpectedTarget;
+            return replyRooms(w, target[std.mem.find(u8, target, "/_matrix").?..], state);
         }
     }.handle;
 
@@ -783,7 +956,7 @@ test "synapse probe enforces bounded timeout across versions, login flows and wh
                 state.stall();
                 return false;
             }
-            return error.UnexpectedTarget;
+            return replyRooms(w, target[std.mem.find(u8, target, "/_matrix").?..], state);
         }
     }.handle;
 
@@ -880,7 +1053,7 @@ test "synapse probe verifies refresh, authenticated whoami, logout and post-logo
                 }
                 return replyAuthenticatedSession(w, "/_matrix/client/v3/account/whoami", state);
             }
-            return error.UnexpectedTarget;
+            return replyRooms(w, target[std.mem.find(u8, target, "/_matrix").?..], state);
         }
     }.handle;
 
