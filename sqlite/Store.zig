@@ -32,7 +32,8 @@ const busy_timeout_ms = 5000;
 /// Each entry upgrades the database by one version. Never edit a released entry.
 const migrations = [_][]const u8{
     // Rows of `timeline` are in server order. A gap lies before the first event whose id is at least
-    // its position, so ids must never be reused.
+    // its position, so ids must never be reused. `seen` orders events by their last arrival, which
+    // differs from `id` when the server repeats an old event.
     \\CREATE TABLE account (
     \\  id INTEGER PRIMARY KEY CHECK (id = 1),
     \\  user_id BLOB NOT NULL,
@@ -74,9 +75,11 @@ const migrations = [_][]const u8{
     \\  room INTEGER NOT NULL REFERENCES room (id),
     \\  event_id BLOB NOT NULL,
     \\  json BLOB NOT NULL,
+    \\  seen INTEGER NOT NULL,
     \\  UNIQUE (room, event_id)
     \\) STRICT;
     \\CREATE INDEX timeline_order ON timeline (room, id);
+    \\CREATE INDEX timeline_seen ON timeline (room, seen);
     \\CREATE TABLE gap (
     \\  id INTEGER PRIMARY KEY,
     \\  room INTEGER NOT NULL REFERENCES room (id),
@@ -108,10 +111,16 @@ pub fn open(io: std.Io, allocator: std.mem.Allocator, path: []const u8, account:
     var connection = try Connection.open(path_z, .{ .create = false });
     errdefer connection.close();
     connection.setBusyTimeout(busy_timeout_ms);
-    try checkVersion(connection, migrations.len);
+    {
+        // One read transaction, so another process that creates the tables cannot change the answer halfway.
+        try connection.exec("BEGIN");
+        defer connection.rollback();
+        try checkVersion(connection, migrations.len);
+    }
+    try enableWal(io, connection);
     // FULL keeps a commit across power loss. The next sync request deletes messages on the server,
     // so losing a commit would lose them.
-    try connection.exec("PRAGMA journal_mode = WAL; PRAGMA synchronous = FULL; PRAGMA foreign_keys = ON; PRAGMA trusted_schema = OFF");
+    try connection.exec("PRAGMA synchronous = FULL; PRAGMA foreign_keys = ON; PRAGMA trusted_schema = OFF");
     try migrate(connection, &migrations);
     try bindAccount(connection, account);
     return .{ .connection = connection };
@@ -124,6 +133,24 @@ pub fn close(self: *Store) void {
 
 // Windows files inherit the access list of their directory.
 const private_file: std.Io.File.Permissions = if (@hasDecl(std.Io.File.Permissions, "fromMode")) .fromMode(0o600) else .default_file;
+
+/// SQLite can report a busy file here at once, without its own busy timeout.
+fn enableWal(io: std.Io, connection: Connection) OpenError!void {
+    connection.setBusyTimeout(0);
+    defer connection.setBusyTimeout(busy_timeout_ms);
+    const wait_ms = 10;
+    for (0..busy_timeout_ms / wait_ms) |_| {
+        connection.exec("PRAGMA journal_mode = WAL") catch |err| switch (err) {
+            error.Busy => {
+                try io.sleep(.fromMilliseconds(wait_ms), .awake);
+                continue;
+            },
+            else => return err,
+        };
+        return;
+    }
+    return error.Busy;
+}
 
 /// Rejects foreign and newer files before anything is written.
 fn checkVersion(connection: Connection, supported: usize) OpenError!void {
@@ -248,7 +275,11 @@ fn saveRoom(connection: Connection, change: SyncStore.RoomChange) Connection.Err
         \\INSERT INTO gap (room, position, from_token, to_token)
         \\VALUES (?, coalesce((SELECT seq FROM sqlite_sequence WHERE name = 'timeline'), 0) + 1, ?, ?)
     , &.{ key, .{ .blob = gap.from }, .optional(gap.to) });
-    var insert = try connection.prepare("INSERT INTO timeline (room, event_id, json) VALUES (?, ?, ?) ON CONFLICT DO NOTHING");
+    var insert = try connection.prepare(
+        \\INSERT INTO timeline (room, event_id, json, seen)
+        \\VALUES (?1, ?2, ?3, (SELECT coalesce(max(seen), 0) + 1 FROM timeline WHERE room = ?1))
+        \\ON CONFLICT DO UPDATE SET seen = excluded.seen
+    );
     defer insert.deinit();
     for (change.timeline) |event| try insert.run(&.{ key, .{ .blob = event.event_id }, .{ .blob = event.event.bytes } });
 }
@@ -319,7 +350,7 @@ fn loadRooms(connection: Connection, allocator: std.mem.Allocator, store: *SyncS
     var heroes = try connection.prepare("SELECT user_id FROM hero WHERE room = ? ORDER BY position");
     defer heroes.deinit();
     var events = try connection.prepare(std.fmt.comptimePrint(
-        "SELECT event_id FROM (SELECT id, event_id FROM timeline WHERE room = ? ORDER BY id DESC LIMIT {d}) ORDER BY id",
+        "SELECT event_id FROM (SELECT seen, event_id FROM timeline WHERE room = ? ORDER BY seen DESC LIMIT {d}) ORDER BY seen",
         .{SyncStore.recent_event_count},
     ));
     defer events.deinit();
