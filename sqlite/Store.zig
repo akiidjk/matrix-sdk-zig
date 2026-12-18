@@ -572,8 +572,10 @@ pub fn deleteOutbox(self: *Store, transaction_id: []const u8) Connection.Error!b
     defer delete.deinit();
     try delete.bind(&.{.{ .blob = transaction_id }});
     const deleted = try delete.step();
-    // The deletion commits when the statement completes.
-    while (try delete.step()) {}
+    if (deleted) {
+        // The deletion commits when the statement completes.
+        while (try delete.step()) {}
+    }
     return deleted;
 }
 
@@ -648,7 +650,11 @@ pub fn loadOutbox(self: *Store, allocator: std.mem.Allocator) Connection.Error!m
     };
     // Deleted entries can have had higher positions than the remaining ones.
     const last_position = try queryInt(connection, "SELECT coalesce((SELECT seq FROM sqlite_sequence WHERE name = 'outbox'), 0)");
-    loaded.next_position = @max(loaded.next_position, last_position +| 1);
+    if (last_position == std.math.maxInt(i64)) {
+        loaded.next_position = null;
+    } else if (loaded.next_position) |next| {
+        loaded.next_position = @max(next, last_position + 1);
+    }
     return loaded;
 }
 

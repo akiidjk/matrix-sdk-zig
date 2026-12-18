@@ -260,6 +260,35 @@ test "restore orders by position, advances next_position, and rejects invalid en
     try std.testing.expectEqualStrings("tenth", outbox.get("t10").?.body);
 }
 
+test "restoring at max position prevents position reuse on duplicate restore or enqueue" {
+    var outbox = Outbox.init(allocator);
+    defer outbox.deinit();
+
+    const max_pos = std.math.maxInt(i64);
+    try outbox.restore(.{
+        .position = max_pos,
+        .room_id = "!r:example.org",
+        .transaction_id = "t-max",
+        .msgtype = .text,
+        .body = "last",
+        .status = .pending,
+    });
+    try std.testing.expectError(error.DuplicatePosition, outbox.restore(.{
+        .position = max_pos,
+        .room_id = "!r:example.org",
+        .transaction_id = "t-max-dup",
+        .msgtype = .text,
+        .body = "dup",
+        .status = .pending,
+    }));
+    try std.testing.expectError(error.PositionExhausted, outbox.enqueue(.{
+        .room_id = "!r:example.org",
+        .transaction_id = "t-after-max",
+        .body = "overflow",
+    }));
+    try std.testing.expectEqual(@as(usize, 1), outbox.count());
+}
+
 test "classifyFailure separates retryable and terminal send failures" {
     try std.testing.expectEqual(Outbox.FailureDisposition.terminal, Outbox.classifyFailure(.encrypted_room));
     try std.testing.expectEqual(Outbox.FailureDisposition.terminal, Outbox.classifyFailure(.not_joined));
