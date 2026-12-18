@@ -10,7 +10,8 @@ const send = @import("send.zig");
 const Outbox = @This();
 
 allocator: std.mem.Allocator,
-next_position: i64 = 1,
+/// Next position for `enqueue`, or `null` once `std.math.maxInt(i64)` has been used.
+next_position: ?i64 = 1,
 items: std.ArrayList(StoredEntry) = .empty,
 /// Maps borrowed `StoredEntry.transaction_id` to its index in `items`.
 by_txn: std.StringHashMapUnmanaged(usize) = .empty,
@@ -56,6 +57,7 @@ pub const Entry = struct {
 pub const EnqueueError = error{
     InvalidMessage,
     DuplicateTransactionId,
+    PositionExhausted,
     OutOfMemory,
 };
 
@@ -168,7 +170,7 @@ fn classifyMatrixError(status: u16, errcode: []const u8) FailureDisposition {
 pub fn enqueue(self: *Outbox, message: send.TextMessage) EnqueueError!i64 {
     if (!send.isValid(message)) return error.InvalidMessage;
     if (self.by_txn.contains(message.transaction_id)) return error.DuplicateTransactionId;
-    const position = self.next_position;
+    const position = self.next_position orelse return error.PositionExhausted;
     try self.insertStaged(.{
         .position = position,
         .room_id = message.room_id,
@@ -178,7 +180,7 @@ pub fn enqueue(self: *Outbox, message: send.TextMessage) EnqueueError!i64 {
         .status = .pending,
         .event_id = null,
     });
-    self.next_position = std.math.add(i64, position, 1) catch std.math.maxInt(i64);
+    self.next_position = std.math.add(i64, position, 1) catch null;
     return position;
 }
 
@@ -187,14 +189,16 @@ pub fn enqueue(self: *Outbox, message: send.TextMessage) EnqueueError!i64 {
 pub fn restore(self: *Outbox, entry: Entry) RestoreError!void {
     if (!isValidEntry(entry)) return error.InvalidEntry;
     if (self.by_txn.contains(entry.transaction_id)) return error.DuplicateTransactionId;
-    if (entry.position < self.next_position) {
+    if (self.next_position == null or entry.position < self.next_position.?) {
         for (self.items.items) |existing| {
             if (existing.position == entry.position) return error.DuplicatePosition;
         }
     }
     try self.insertStaged(entry);
-    if (entry.position >= self.next_position) {
-        self.next_position = std.math.add(i64, entry.position, 1) catch std.math.maxInt(i64);
+    if (self.next_position) |next| {
+        if (entry.position >= next) {
+            self.next_position = std.math.add(i64, entry.position, 1) catch null;
+        }
     }
 }
 
