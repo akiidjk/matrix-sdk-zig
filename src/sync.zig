@@ -1,7 +1,19 @@
 //! Matrix v1.19 `GET /_matrix/client/v3/sync`.
 const std = @import("std");
+const discovery = @import("discovery.zig");
+const endpoint = @import("endpoint.zig");
 const Event = @import("Event.zig");
+const HttpClient = @import("HttpClient.zig");
 const json = @import("json.zig");
+const secret = @import("secret.zig");
+const transport_error = @import("transport_error.zig");
+const uri = @import("uri.zig");
+
+/// An initial sync of a large account exceeds the 1 MiB default of `HttpClient`.
+pub const default_max_body_bytes: usize = 64 * 1024 * 1024;
+const sync_path = "/_matrix/client/v3/sync";
+// How long past the long-poll `timeout_ms` the server may take to answer.
+const response_margin_ms = 30_000;
 
 /// One event kept as undecoded JSON. A malformed or deeply nested event sent by any room member
 /// must not make the rest of the batch unreadable, since every retry would return it again.
@@ -129,6 +141,154 @@ pub fn parseBatch(allocator: std.mem.Allocator, body: []const u8) ParseError!std
         return error.InvalidSyncResponse;
     }
     return doc;
+}
+
+pub const Presence = enum { offline, online, unavailable };
+
+/// Slices are borrowed for the duration of the call.
+pub const Options = struct {
+    /// `next_batch` of the last applied batch, or null for an initial sync.
+    since: ?[]const u8 = null,
+    /// Long-poll duration. The server answers immediately when 0.
+    timeout_ms: u32 = 0,
+    /// A filter ID, or a filter JSON object sent inline.
+    filter: ?[]const u8 = null,
+    /// Return the complete state of every joined room. The server ignores `timeout_ms`.
+    full_state: bool = false,
+    /// The server marks the user online when null.
+    set_presence: ?Presence = null,
+    /// Ask for `state_after` (v1.16). Older servers ignore it and send `state`.
+    use_state_after: bool = false,
+    max_body_bytes: usize = default_max_body_bytes,
+    /// Total deadline including retries. Null allows `timeout_ms` plus 30 seconds.
+    /// An initial sync of a large account can need more.
+    timeout: ?std.Io.Timeout = null,
+    retry: HttpClient.RetryPolicy = .none,
+};
+
+/// Owns the response body and the batch that borrows it.
+pub const Response = struct {
+    body: []u8,
+    doc: std.json.Parsed(Batch),
+
+    /// Valid until `deinit`.
+    pub fn batch(self: *const Response) *const Batch {
+        return &self.doc.value;
+    }
+
+    pub fn deinit(self: *Response, allocator: std.mem.Allocator) void {
+        self.doc.deinit();
+        allocator.free(self.body);
+        self.* = undefined;
+    }
+};
+
+pub const Failure = union(enum) {
+    invalid_base_url,
+    insecure_base_url,
+    /// The access token failed local validation; nothing was sent.
+    invalid_access_token,
+    /// Non-200 HTTP error carrying a valid Matrix standard error JSON payload.
+    matrix_error: transport_error.MatrixHttpError,
+    /// Non-200 HTTP response without a valid Matrix error payload (including unfollowed 3xx).
+    http_status: u16,
+    response_too_large,
+    /// HTTP 200 response rejected by `parseBatch`.
+    invalid_sync_response,
+    transport: transport_error.TransportFailure,
+
+    pub fn deinit(self: *Failure) void {
+        switch (self.*) {
+            .matrix_error => |*err| err.deinit(),
+            else => {},
+        }
+        self.* = undefined;
+    }
+};
+
+pub const Outcome = union(enum) {
+    synced: Response,
+    failed: Failure,
+
+    pub fn deinit(self: *Outcome, allocator: std.mem.Allocator) void {
+        switch (self.*) {
+            .synced => |*response| response.deinit(allocator),
+            .failed => |*reason| reason.deinit(),
+        }
+        self.* = undefined;
+    }
+};
+
+pub const Error = error{ Canceled, ConcurrencyUnavailable, OutOfMemory };
+
+/// Sends one authenticated `GET <base_url>/_matrix/client/v3/sync`. Never follows redirects.
+/// Sending `since` acknowledges the to-device messages of the batch that returned it.
+/// Zeroes the temporary `Authorization` header buffer before freeing it.
+/// Caller owns the returned `Outcome` and must call `deinit`.
+pub fn sync(
+    client: *HttpClient,
+    allocator: std.mem.Allocator,
+    base_url: []const u8,
+    access_token: []const u8,
+    scheme_policy: discovery.SchemePolicy,
+    options: Options,
+) Error!Outcome {
+    const base = endpoint.url(allocator, base_url, scheme_policy, sync_path) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.InvalidBaseUrl => return .{ .failed = .invalid_base_url },
+        error.InsecureBaseUrl => return .{ .failed = .insecure_base_url },
+    };
+    defer allocator.free(base);
+    if (!secret.isValidToken(access_token)) return .{ .failed = .invalid_access_token };
+
+    var target: std.Io.Writer.Allocating = .init(allocator);
+    defer target.deinit();
+    writeTarget(&target.writer, base, options) catch return error.OutOfMemory;
+
+    const auth_header = try endpoint.formatBearerHeader(allocator, access_token);
+    defer secret.freeSecret(allocator, auth_header);
+
+    var response = client.get(allocator, target.written(), .{
+        .max_body_bytes = options.max_body_bytes,
+        .timeout = options.timeout orelse .{ .duration = .{
+            .raw = .fromMilliseconds(@as(i64, options.timeout_ms) + response_margin_ms),
+            .clock = .awake,
+        } },
+        .retry = options.retry,
+        .headers = &.{.{ .name = "authorization", .value = auth_header }},
+        .credential_policy = endpoint.credentialPolicy(scheme_policy),
+    }) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.Canceled => return error.Canceled,
+        error.ConcurrencyUnavailable => return error.ConcurrencyUnavailable,
+        error.ResponseTooLarge => return .{ .failed = .response_too_large },
+        else => return .{ .failed = .{ .transport = transport_error.map(err) } },
+    };
+    defer response.deinit(allocator);
+    if (response.status != 200) return .{ .failed = try transport_error.statusFailure(Failure, allocator, response) };
+
+    const doc = parseBatch(allocator, response.body) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.InvalidSyncResponse => return .{ .failed = .invalid_sync_response },
+    };
+    const body = response.body;
+    response.body = &.{}; // Now owned by the outcome.
+    return .{ .synced = .{ .body = body, .doc = doc } };
+}
+
+fn writeTarget(w: *std.Io.Writer, base: []const u8, options: Options) std.Io.Writer.Error!void {
+    try w.print("{s}?timeout={d}", .{ base, options.timeout_ms });
+    if (options.since) |since| {
+        try w.writeAll("&since=");
+        try uri.encode(w, since);
+    }
+    if (options.filter) |filter| {
+        try w.writeAll("&filter=");
+        try uri.encode(w, filter);
+    }
+    if (options.full_state) try w.writeAll("&full_state=true");
+    if (options.set_presence) |presence| try w.print("&set_presence={t}", .{presence});
+    if (options.use_state_after) try w.writeAll("&use_state_after=true");
 }
 
 test "fuzz batch parsing" {
