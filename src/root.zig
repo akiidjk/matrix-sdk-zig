@@ -22,6 +22,7 @@ pub const oauth = @import("oauth.zig");
 pub const uia = @import("uia.zig");
 pub const sync = @import("sync.zig");
 pub const SyncStore = @import("SyncStore.zig");
+pub const SyncClient = @import("SyncClient.zig");
 const json = @import("json.zig");
 pub const JsonError = json.Error;
 
