@@ -135,6 +135,7 @@ test {
     _ = @import("retry.zig");
     _ = @import("discovery.zig");
     _ = @import("auth.zig");
+    _ = @import("oauth.zig");
     _ = @import("synapse.zig");
 }
 

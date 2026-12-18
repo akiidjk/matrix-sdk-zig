@@ -3,8 +3,8 @@ const auth = @This();
 const discovery = @import("discovery.zig");
 const HttpClient = @import("HttpClient.zig");
 const json = @import("json.zig");
-const MatrixError = @import("MatrixError.zig");
 const transport_error = @import("transport_error.zig");
+const uri = @import("uri.zig");
 const UserId = @import("UserId.zig");
 const DeviceId = @import("identifiers.zig").DeviceId;
 
@@ -14,11 +14,17 @@ pub const default_max_whoami_bytes: usize = 64 * 1024;
 pub const default_max_logout_bytes: usize = 64 * 1024;
 pub const default_max_refresh_bytes: usize = 64 * 1024;
 const login_path = "/_matrix/client/v3/login";
+const sso_redirect_path = "/_matrix/client/v3/login/sso/redirect";
 const whoami_path = "/_matrix/client/v3/account/whoami";
 const logout_path = "/_matrix/client/v3/logout";
 const logout_all_path = "/_matrix/client/v3/logout/all";
 const refresh_path = "/_matrix/client/v3/refresh";
 const bearer_prefix = "Bearer ";
+const statusFailure = transport_error.statusFailure;
+const isUnrecognized = transport_error.isUnrecognized;
+const ZeroingAllocator = @import("secret.zig").ZeroingAllocator;
+const freeSecret = @import("secret.zig").freeSecret;
+const isValidToken = @import("secret.zig").isValidToken;
 
 pub const SchemePolicy = discovery.SchemePolicy;
 pub const TransportFailure = transport_error.TransportFailure;
@@ -120,17 +126,7 @@ pub const LoginFlows = struct {
     }
 };
 
-pub const MatrixHttpError = struct {
-    /// Owns the parsed JSON tree referenced by `value`.
-    parsed: std.json.Parsed(std.json.Value),
-    /// Decoded Matrix standard error response; valid until `deinit`.
-    value: MatrixError,
-
-    pub fn deinit(self: *MatrixHttpError) void {
-        self.parsed.deinit();
-        self.* = undefined;
-    }
-};
+pub const MatrixHttpError = transport_error.MatrixHttpError;
 
 pub const ErrorReason = union(enum) {
     invalid_base_url,
@@ -212,6 +208,60 @@ fn endpointUrl(
     @memcpy(out[0..normalized.len], normalized);
     @memcpy(out[normalized.len..], path);
     return out;
+}
+
+pub const SsoRedirectUrlError = error{ InvalidBaseUrl, InsecureBaseUrl, InvalidRedirectUrl, InvalidIdpId, OutOfMemory };
+
+/// Builds the legacy SSO URL `<base_url>/_matrix/client/v3/login/sso/redirect{/idp_id}?redirectUrl=...`
+/// to open in a user agent. The homeserver sends the user back to `redirect_url` with a `loginToken`
+/// parameter: read it with `extractSsoLoginTokenAlloc` and submit it with `login` and `.token`.
+/// `redirect_url` may be `https`, loopback `http` or an app scheme such as `zatrix:/sso`.
+/// Caller owns the returned slice.
+pub fn ssoRedirectUrl(
+    allocator: std.mem.Allocator,
+    raw_base_url: []const u8,
+    policy: SchemePolicy,
+    redirect_url: []const u8,
+    idp_id: ?[]const u8,
+) SsoRedirectUrlError![]u8 {
+    const base_url = try discovery.validateBaseUrl(allocator, raw_base_url, policy);
+    defer allocator.free(base_url);
+    if (!uri.isSafeRedirect(redirect_url)) return error.InvalidRedirectUrl;
+    if (idp_id) |id| {
+        // `.` and `..` would be collapsed as path segments by the user agent, even when encoded.
+        if (!isValidText(id) or std.mem.findAny(u8, id, "\r\n") != null or
+            std.mem.eql(u8, id, ".") or std.mem.eql(u8, id, "..")) return error.InvalidIdpId;
+    }
+
+    var out: std.Io.Writer.Allocating = .init(allocator);
+    defer out.deinit();
+    writeSsoUrl(&out.writer, base_url, redirect_url, idp_id) catch return error.OutOfMemory;
+    return out.toOwnedSlice();
+}
+
+fn writeSsoUrl(w: *std.Io.Writer, base_url: []const u8, redirect_url: []const u8, idp_id: ?[]const u8) std.Io.Writer.Error!void {
+    try w.writeAll(base_url);
+    try w.writeAll(sso_redirect_path);
+    if (idp_id) |id| {
+        try w.writeByte('/');
+        try uri.encode(w, id);
+    }
+    try w.writeAll("?redirectUrl=");
+    try uri.encode(w, redirect_url);
+}
+
+pub const ExtractSsoTokenError = error{ InvalidCallbackUrl, MissingLoginToken, DuplicateLoginToken, InvalidLoginToken, OutOfMemory };
+
+/// Returns the percent-decoded `loginToken` query parameter of the SSO callback URL.
+/// The token is a one-time credential: the caller owns the slice and should wipe it with
+/// `std.crypto.secureZero` before freeing it.
+pub fn extractSsoLoginTokenAlloc(allocator: std.mem.Allocator, callback_url: []const u8) ExtractSsoTokenError![]u8 {
+    if (!uri.isAbsolute(callback_url)) return error.InvalidCallbackUrl;
+    const encoded = uri.queryParam(uri.query(callback_url), "loginToken") catch return error.DuplicateLoginToken;
+    return uri.decodeAlloc(allocator, encoded orelse return error.MissingLoginToken, false) catch |err| switch (err) {
+        error.OutOfMemory => error.OutOfMemory,
+        error.InvalidEncoding => error.InvalidLoginToken,
+    };
 }
 
 const RawLoginFlowsResponse = struct {
@@ -390,25 +440,6 @@ fn getLoginFlowsWith(
         error.InvalidLoginFlows => return .{ .failed = .invalid_login_flows },
     };
     return .{ .flows = flows };
-}
-
-fn parseMatrixErrorResponse(
-    allocator: std.mem.Allocator,
-    status: u16,
-    body: []const u8,
-) std.mem.Allocator.Error!?MatrixHttpError {
-    const parsed = json.parse(std.json.Value, allocator, body) catch |err| switch (err) {
-        error.OutOfMemory => return error.OutOfMemory,
-        else => return null,
-    };
-    const value = MatrixError.fromValue(status, parsed.value) catch {
-        parsed.deinit();
-        return null;
-    };
-    return .{
-        .parsed = parsed,
-        .value = value,
-    };
 }
 
 fn isValidNonEmptyText(bytes: []const u8) bool {
@@ -1709,67 +1740,9 @@ fn formatBearerHeader(allocator: std.mem.Allocator, access_token: []const u8) st
     return out;
 }
 
-fn statusFailure(comptime Failure: type, allocator: std.mem.Allocator, response: HttpClient.Response) std.mem.Allocator.Error!Failure {
-    if (response.status >= 400 and response.body.len != 0) {
-        if (try parseMatrixErrorResponse(allocator, response.status, response.body)) |matrix_err| {
-            return .{ .matrix_error = matrix_err };
-        }
-    }
-    return .{ .http_status = response.status };
-}
-
-fn isUnrecognized(err: MatrixHttpError) bool {
-    return err.value.status == 404 and std.mem.eql(u8, err.value.errcode, "M_UNRECOGNIZED");
-}
-
 fn isValidText(bytes: []const u8) bool {
     return isValidNonEmptyText(bytes) and std.unicode.utf8ValidateSlice(bytes);
 }
-
-/// Nonempty visible ASCII (0x21..0x7e), safe to place in an `Authorization: Bearer` header.
-fn isValidToken(bytes: []const u8) bool {
-    if (bytes.len == 0) return false;
-    for (bytes) |byte| {
-        if (byte < 0x21 or byte > 0x7e) return false;
-    }
-    return true;
-}
-
-fn freeSecret(allocator: std.mem.Allocator, bytes: []u8) void {
-    std.crypto.secureZero(u8, bytes);
-    allocator.free(bytes);
-}
-
-/// Zeroes every buffer it frees so JSON parser copies of tokens do not outlive parsing.
-const ZeroingAllocator = struct {
-    child: std.mem.Allocator,
-
-    fn allocator(self: *ZeroingAllocator) std.mem.Allocator {
-        return .{ .ptr = self, .vtable = &.{
-            .alloc = alloc,
-            .resize = resize,
-            .remap = std.mem.Allocator.noRemap,
-            .free = free,
-        } };
-    }
-
-    fn alloc(ctx: *anyopaque, len: usize, alignment: std.mem.Alignment, ret_addr: usize) ?[*]u8 {
-        const self: *ZeroingAllocator = @ptrCast(@alignCast(ctx));
-        return self.child.rawAlloc(len, alignment, ret_addr);
-    }
-
-    // Refuse shrinking so callers copy and free, which zeroes the whole old buffer.
-    fn resize(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ret_addr: usize) bool {
-        const self: *ZeroingAllocator = @ptrCast(@alignCast(ctx));
-        return new_len >= memory.len and self.child.rawResize(memory, alignment, new_len, ret_addr);
-    }
-
-    fn free(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, ret_addr: usize) void {
-        const self: *ZeroingAllocator = @ptrCast(@alignCast(ctx));
-        std.crypto.secureZero(u8, memory);
-        self.child.rawFree(memory, alignment, ret_addr);
-    }
-};
 
 const StubTransport = struct {
     expected_url: []const u8 = "https://hs.example.org/_matrix/client/v3/login",
@@ -2315,18 +2288,6 @@ test "login classifies Matrix errors, statuses, malformed bodies and transport f
         var stub: StubTransport = .{ .result = .{ .err = err } };
         try std.testing.expectError(err, loginWith(&stub, std.testing.allocator, "https://hs.example.org", request, .{}));
     }
-}
-
-test "ZeroingAllocator zeroes freed memory and refuses shrinking" {
-    var backing: [64]u8 = undefined;
-    var fba = std.heap.FixedBufferAllocator.init(&backing);
-    var zeroing: ZeroingAllocator = .{ .child = fba.allocator() };
-    const a = zeroing.allocator();
-    const buf = try a.alloc(u8, 16);
-    @memset(buf, 'S');
-    try std.testing.expect(!a.resize(buf, 8));
-    a.free(buf);
-    try std.testing.expect(std.mem.allEqual(u8, backing[0..16], 0));
 }
 
 test "login cleans up after every allocation failure" {
@@ -3240,4 +3201,66 @@ test "Session.refresh rotates tokens atomically, zeroes replaced secrets and pre
             try std.testing.expectEqual(failing.allocations, failing.deallocations);
         }
     }
+}
+
+test "ssoRedirectUrl preserves the base path and percent-encodes the redirect URL and IdP id" {
+    const allocator = std.testing.allocator;
+    const plain = try ssoRedirectUrl(allocator, "HTTPS://HS.example.org/base/", .https_only, "zatrix:/sso?a=1&b=%20", null);
+    defer allocator.free(plain);
+    try std.testing.expectEqualStrings(
+        "https://hs.example.org/base/_matrix/client/v3/login/sso/redirect?redirectUrl=zatrix%3A%2Fsso%3Fa%3D1%26b%3D%2520",
+        plain,
+    );
+    const idp = try ssoRedirectUrl(allocator, "http://127.0.0.1:8008", .allow_loopback_http, "http://[::1]:5000/cb#x", "a/b c?é");
+    defer allocator.free(idp);
+    try std.testing.expectEqualStrings(
+        "http://127.0.0.1:8008/_matrix/client/v3/login/sso/redirect/a%2Fb%20c%3F%C3%A9?redirectUrl=http%3A%2F%2F%5B%3A%3A1%5D%3A5000%2Fcb%23x",
+        idp,
+    );
+}
+
+test "ssoRedirectUrl rejects unsafe base URLs, redirect URLs and IdP ids" {
+    const allocator = std.testing.allocator;
+    const ok = "https://app.example.org/cb";
+    try std.testing.expectError(error.InsecureBaseUrl, ssoRedirectUrl(allocator, "http://127.0.0.1", .https_only, ok, null));
+    try std.testing.expectError(error.InvalidBaseUrl, ssoRedirectUrl(allocator, "hs.example.org", .https_only, ok, null));
+    for ([_][]const u8{
+        "",                   "/relative",                    "app.example.org",          "javascript:alert(1)",
+        "JavaScript:x",       "data:text/html,x",             "vbscript:x",               "file:///etc/passwd",
+        "http://example.org", "http://localhost@example.org", "http://user@127.0.0.1/cb", "https://user@app.example.org/cb",
+        "https:/nohost",      "zatrix:/a b",                  "zatrix:/a\n",              "zatrix:/\x00",
+    }) |redirect| {
+        try std.testing.expectError(error.InvalidRedirectUrl, ssoRedirectUrl(allocator, "https://hs.example.org", .https_only, redirect, null));
+    }
+    for ([_][]const u8{ "", ".", "..", "a\x00", "a\r", "a\n", "\xff" }) |idp| {
+        try std.testing.expectError(error.InvalidIdpId, ssoRedirectUrl(allocator, "https://hs.example.org", .https_only, ok, idp));
+    }
+}
+
+test "extractSsoLoginTokenAlloc decodes exactly one loginToken before the fragment" {
+    const allocator = std.testing.allocator;
+    const token = try extractSsoLoginTokenAlloc(allocator, "zatrix:/sso?x=1&loginToken=syn%2Bth+etic%3d#loginToken=other");
+    defer {
+        std.crypto.secureZero(u8, token);
+        allocator.free(token);
+    }
+    try std.testing.expectEqualStrings("syn+th+etic=", token);
+
+    const cases = [_]struct { url: []const u8, err: ExtractSsoTokenError }{
+        .{ .url = "", .err = error.InvalidCallbackUrl },
+        .{ .url = "no-scheme?loginToken=a", .err = error.InvalidCallbackUrl },
+        .{ .url = "zatrix:/sso?loginToken=a b", .err = error.InvalidCallbackUrl },
+        .{ .url = "zatrix:/sso", .err = error.MissingLoginToken },
+        .{ .url = "zatrix:/sso#?loginToken=a", .err = error.MissingLoginToken },
+        .{ .url = "zatrix:/sso?logintoken=a", .err = error.MissingLoginToken },
+        .{ .url = "zatrix:/sso?loginToken=a&loginToken=a", .err = error.DuplicateLoginToken },
+        .{ .url = "zatrix:/sso?loginToken=", .err = error.InvalidLoginToken },
+        .{ .url = "zatrix:/sso?loginToken", .err = error.InvalidLoginToken },
+        .{ .url = "zatrix:/sso?loginToken=%", .err = error.InvalidLoginToken },
+        .{ .url = "zatrix:/sso?loginToken=%4", .err = error.InvalidLoginToken },
+        .{ .url = "zatrix:/sso?loginToken=%+1", .err = error.InvalidLoginToken },
+        .{ .url = "zatrix:/sso?loginToken=%00", .err = error.InvalidLoginToken },
+        .{ .url = "zatrix:/sso?loginToken=%ff", .err = error.InvalidLoginToken },
+    };
+    for (cases) |case| try std.testing.expectError(case.err, extractSsoLoginTokenAlloc(allocator, case.url));
 }

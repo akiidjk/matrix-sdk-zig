@@ -1,0 +1,7 @@
+{
+  "access_token": "synthetic_tok_oauth_access",
+  "token_type": "Bearer",
+  "expires_in": 299,
+  "refresh_token": "synthetic_tok_oauth_refresh",
+  "scope": "urn:matrix:client:api:* urn:matrix:client:device:SYNTHDEV"
+}
