@@ -70,6 +70,9 @@ const ProbeError = error{
     LogoutFailed,
     RevokedTokenAccepted,
     UnexpectedRevokedTokenError,
+    RegistrationNotRejected,
+    UnexpectedRegisterError,
+    RegisterFailed,
 } || matrix.HttpClient.Error || matrix.JsonError || matrix.MatrixError.ParseError || matrix.auth.SessionInitError;
 
 fn probeHomeserver(
@@ -255,6 +258,31 @@ fn probeHomeserver(
 
     const failure = try matrix.MatrixError.fromValue(response.status, doc.value);
     if (!std.mem.eql(u8, failure.errcode, "M_MISSING_TOKEN")) return error.UnexpectedMatrixError;
+
+    // The pinned Synapse sets `enable_registration: false`, so nothing is ever created.
+    var registration = try matrix.auth.register(&client, allocator, homeserver.base_url, .{
+        .username = "probe-register",
+        .password = wrong_password,
+    }, .{
+        .scheme_policy = .allow_loopback_http,
+        .max_body_bytes = options.max_body_bytes,
+        .timeout = deadline,
+    });
+    defer registration.deinit(allocator);
+    switch (registration) {
+        .authenticated, .registered, .uia_required => return error.RegistrationNotRejected,
+        .failed => |reason| switch (reason) {
+            .matrix_error => |err| if (err.value.status != 403 or !std.mem.eql(u8, err.value.errcode, "M_FORBIDDEN"))
+                return error.UnexpectedRegisterError,
+            .invalid_base_url, .insecure_base_url => return error.InvalidHomeserverUrl,
+            .response_too_large => return error.ResponseTooLarge,
+            .transport => |transport_err| return switch (transport_err) {
+                .timeout => error.Timeout,
+                else => error.RegisterFailed,
+            },
+            .invalid_request, .http_status, .invalid_register_response => return error.RegisterFailed,
+        },
+    }
 }
 
 fn passwordLogin(password: []const u8) matrix.auth.LoginRequest {
@@ -354,6 +382,7 @@ const unknown_token_body = "{\"errcode\":\"M_UNKNOWN_TOKEN\",\"error\":\"Invalid
 const unrecognized_body = "{\"errcode\":\"M_UNRECOGNIZED\",\"error\":\"x\"}";
 const auth_metadata_path = "/_matrix/client/v1/auth_metadata";
 const forbidden_body = "{\"errcode\":\"M_FORBIDDEN\",\"error\":\"Forbidden\"}";
+const register_path = "/_matrix/client/v3/register";
 var mock_session_active = std.atomic.Value(bool).init(false);
 
 /// GET returns login flows; POST mimics Synapse password checks for alice.
@@ -401,10 +430,17 @@ fn healthyHomeserver(_: std.Io, target: []const u8, w: *std.Io.Writer, state: *T
     if (std.mem.eql(u8, path, "/_matrix/client/versions")) return reply(w, "200 OK", @embedFile("fixtures/versions.json"));
     if (std.mem.eql(u8, path, auth_metadata_path)) return reply(w, "404 Not Found", unrecognized_body);
     if (std.mem.eql(u8, path, "/_matrix/client/v3/login")) return replyLogin(w, state);
+    if (std.mem.eql(u8, path, register_path)) return replyRegister(w, state);
     return replyAuthenticatedSession(w, path, state);
 }
 
-test "synapse probe validates /versions, login flows, session lifecycle and 401 M_MISSING_TOKEN on one reusable HttpClient" {
+fn replyRegister(w: *std.Io.Writer, state: *TestServer) !bool {
+    if (!std.mem.eql(u8, state.lastMethod(), "POST")) return error.UnexpectedMethod;
+    if (!std.mem.eql(u8, state.lastBody(), "{\"username\":\"probe-register\",\"password\":\"" ++ wrong_password ++ "\"}")) return error.UnexpectedBody;
+    return reply(w, "403 Forbidden", forbidden_body);
+}
+
+test "synapse probe validates /versions, login flows, session lifecycle, 401 M_MISSING_TOKEN and disabled registration on one reusable HttpClient" {
     const io = std.testing.io;
     const allocator = std.testing.allocator;
     var server: TestServer = undefined;
@@ -415,19 +451,19 @@ test "synapse probe validates /versions, login flows, session lifecycle and 401 
     {
         const url = try server.url(&url_buf, "");
         try probeHomeserver(allocator, io, url, test_password, .{});
-        try std.testing.expectEqual(@as(usize, 10), server.requests.load(.acquire));
+        try std.testing.expectEqual(@as(usize, 11), server.requests.load(.acquire));
         try std.testing.expectEqual(@as(usize, 1), server.accepted.load(.acquire));
-        try std.testing.expectEqualStrings("/_matrix/client/v3/account/whoami", server.lastTarget());
+        try std.testing.expectEqualStrings(register_path, server.lastTarget());
     }
     {
         const url = try server.url(&url_buf, "/");
         try probeHomeserver(allocator, io, url, test_password, .{});
-        try std.testing.expectEqualStrings("/_matrix/client/v3/account/whoami", server.lastTarget());
+        try std.testing.expectEqualStrings(register_path, server.lastTarget());
     }
     {
         const url = try server.url(&url_buf, "/Synapse/Local/");
         try probeHomeserver(allocator, io, url, test_password, .{});
-        try std.testing.expectEqualStrings("/Synapse/Local/_matrix/client/v3/account/whoami", server.lastTarget());
+        try std.testing.expectEqualStrings("/Synapse/Local" ++ register_path, server.lastTarget());
     }
 }
 
@@ -899,4 +935,45 @@ test "synapse probe cleans up after every allocation failure" {
             try std.testing.expectEqual(failing.allocations, failing.deallocations);
         }
     }
+}
+
+test "synapse probe requires 403 M_FORBIDDEN from disabled registration" {
+    const io = std.testing.io;
+    const allocator = std.testing.allocator;
+
+    const handler = struct {
+        fn handle(handler_io: std.Io, target: []const u8, w: *std.Io.Writer, state: *TestServer) !bool {
+            const path = std.mem.cutSuffix(u8, target, register_path) orelse
+                return healthyHomeserver(handler_io, target[std.mem.find(u8, target, "/_matrix").?..], w, state);
+            if (std.mem.eql(u8, path, "/open")) return reply(w, "401 Unauthorized", "{\"flows\":[{\"stages\":[\"m.login.dummy\"]}]}");
+            if (std.mem.eql(u8, path, "/created")) return reply(w, "200 OK", login_success_body);
+            if (std.mem.eql(u8, path, "/wrong-errcode")) return reply(w, "403 Forbidden", unknown_token_body);
+            if (std.mem.eql(u8, path, "/unrecognized")) return reply(w, "404 Not Found", unrecognized_body);
+            if (std.mem.eql(u8, path, "/plain")) return reply(w, "403 Forbidden", "no");
+            if (std.mem.eql(u8, path, "/stall")) {
+                state.stall();
+                return false;
+            }
+            return error.UnexpectedTarget;
+        }
+    }.handle;
+
+    var server: TestServer = undefined;
+    try server.start(io, handler);
+    defer server.deinit();
+
+    var url_buf: [128]u8 = undefined;
+    for ([_]struct { path: []const u8, err: anyerror }{
+        .{ .path = "/open", .err = error.RegistrationNotRejected },
+        .{ .path = "/created", .err = error.RegistrationNotRejected },
+        .{ .path = "/wrong-errcode", .err = error.UnexpectedRegisterError },
+        .{ .path = "/unrecognized", .err = error.UnexpectedRegisterError },
+        .{ .path = "/plain", .err = error.RegisterFailed },
+    }) |case| {
+        try std.testing.expectError(case.err, probeHomeserver(allocator, io, try server.url(&url_buf, case.path), test_password, .{}));
+    }
+    try std.testing.expectError(error.Timeout, probeHomeserver(allocator, io, try server.url(&url_buf, "/stall"), test_password, .{
+        .timeout = .{ .duration = .{ .raw = .fromMilliseconds(500), .clock = .awake } },
+    }));
+    try server.releaseStall();
 }
