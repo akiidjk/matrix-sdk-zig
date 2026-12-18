@@ -1,11 +1,13 @@
-//! Kills a process that saves batches without pause, then checks that the database reopens at a
-//! complete checkpoint. This covers process death, not power loss.
+//! Kills a process that saves batches and outbox entries without pause, then checks that the database
+//! reopens at a complete checkpoint with an intact outbox. This covers process death, not power loss.
 const std = @import("std");
 const matrix = @import("matrix");
 const Store = @import("matrix_sqlite").Store;
 
 const account: Store.Account = .{ .user_id = "@alice:example.org", .device_id = "SYNTHDEV" };
 const events_per_batch = 50;
+/// Takes about as long as saving a batch, so kills land in both.
+const entries_per_round = 4;
 const rounds = 12;
 
 /// Without arguments beyond its own path this is the parent. The child also receives a database path.
@@ -18,14 +20,28 @@ pub fn main(init: std.process.Init) !void {
     }
 }
 
-/// Saves batches forever and prints one byte after each commit.
+/// Settles outbox entries and saves a batch forever, and prints one byte after each round.
 fn child(io: std.Io, allocator: std.mem.Allocator, path: []const u8) !void {
     var db = try Store.open(io, allocator, path, account);
     defer db.close();
     var store = try db.load(allocator);
     defer store.deinit();
+    var entries: u64 = blk: {
+        var queue = try db.loadOutbox(allocator);
+        defer queue.deinit();
+        break :blk queue.count();
+    };
+    // The previous process can have died with its last entry pending.
+    if (entries > 0) settleOutbox(&db, entries) catch |err| if (err != error.InvalidTransition) return err;
     const stdout = std.Io.File.stdout();
     while (true) {
+        for (0..entries_per_round) |_| {
+            entries += 1;
+            var buf: [2][32]u8 = undefined;
+            const position = try db.enqueueOutbox(outboxMessage(&buf, entries));
+            if (position != entries) return error.UnexpectedPosition;
+            try settleOutbox(&db, entries);
+        }
         const body = try writeBatch(allocator, try checkpoint(store) + 1);
         defer allocator.free(body);
         const doc = try matrix.sync.parseBatch(allocator, body);
@@ -35,6 +51,25 @@ fn child(io: std.Io, allocator: std.mem.Allocator, path: []const u8) !void {
         try db.save(changes);
         try stdout.writeStreamingAll(io, ".");
     }
+}
+
+/// Entry `n` has position `n`.
+fn outboxMessage(buf: *[2][32]u8, n: u64) matrix.send.TextMessage {
+    return .{
+        .room_id = "!r:example.org",
+        .transaction_id = std.fmt.bufPrint(&buf[0], "t{d}", .{n}) catch unreachable,
+        .msgtype = std.enums.fromInt(matrix.send.MessageType, n % 3).?,
+        .body = std.fmt.bufPrint(&buf[1], "body {d}", .{n}) catch unreachable,
+    };
+}
+
+/// Odd entries are sent and even ones fail.
+fn settleOutbox(db: *Store, n: u64) !void {
+    var buf: [2][32]u8 = undefined;
+    const transaction_id = outboxMessage(&buf, n).transaction_id;
+    if (n % 2 == 0) return db.markOutboxFailed(transaction_id);
+    var event_buf: [32]u8 = undefined;
+    try db.markOutboxSent(transaction_id, try std.fmt.bufPrint(&event_buf, "$sent{d}", .{n}));
 }
 
 fn checkpoint(store: matrix.SyncStore) !u64 {
@@ -70,6 +105,7 @@ fn parent(io: std.Io, allocator: std.mem.Allocator, self_path: []const u8) !void
     errdefer std.debug.print("crash test seed: {x}\n", .{seed});
     var prng = std.Random.DefaultPrng.init(seed);
     var saved: u64 = 0;
+    var settled: u64 = 0;
     for (0..rounds) |_| {
         var process = try std.process.spawn(io, .{
             .argv = &.{ self_path, self_path, db_path },
@@ -80,13 +116,16 @@ fn parent(io: std.Io, allocator: std.mem.Allocator, self_path: []const u8) !void
         var reader = process.stdout.?.reader(io, &buf);
         const commits = prng.random().intRangeAtMost(u64, 1, 10);
         for (0..commits) |_| if (try reader.interface.takeByte() != '.') return error.UnexpectedOutput;
-        // Land at a random point of one of the next saves.
-        try io.sleep(.fromMicroseconds(prng.random().uintLessThan(u16, 5000)), .awake);
+        // Land at a random point of one of the next rounds.
+        try io.sleep(.fromMicroseconds(prng.random().uintLessThan(u16, 30_000)), .awake);
         process.kill(io);
 
         const found = try verify(io, allocator, db_path);
         if (found < saved + commits) return error.CommittedBatchLost;
         saved = found;
+        const found_settled = try verifyOutbox(io, allocator, db_path);
+        if (found_settled < settled + commits * entries_per_round) return error.CommittedOutboxEntryLost;
+        settled = found_settled;
     }
 }
 
@@ -126,6 +165,29 @@ fn verify(io: std.Io, allocator: std.mem.Allocator, path: []const u8) !u64 {
     if (gaps.items.len != n - 1) return error.PartialBatch;
     for (gaps.items, 1..) |gap, batch| try expect(try std.fmt.bufPrint(&buf, "{d}", .{batch}), gap.from);
     return n;
+}
+
+/// Returns the number of settled entries after checking every entry. Only the last one can be pending.
+fn verifyOutbox(io: std.Io, allocator: std.mem.Allocator, path: []const u8) !u64 {
+    var db = try Store.open(io, allocator, path, account);
+    defer db.close();
+    var queue = try db.loadOutbox(allocator);
+    defer queue.deinit();
+    const entries = try queue.list(allocator);
+    defer allocator.free(entries);
+    for (entries, 1..) |entry, n| {
+        var buf: [2][32]u8 = undefined;
+        const message = outboxMessage(&buf, n);
+        if (entry.position != n or entry.msgtype != message.msgtype) return error.PartialOutboxEntry;
+        try expect(message.room_id, entry.room_id);
+        try expect(message.transaction_id, entry.transaction_id);
+        try expect(message.body, entry.body);
+        if (entry.status == .pending and n == entries.len) return n - 1;
+        if (entry.status != @as(matrix.Outbox.Status, if (n % 2 == 0) .failed else .sent)) return error.PartialOutboxEntry;
+        var event_buf: [32]u8 = undefined;
+        if (entry.event_id) |id| try expect(try std.fmt.bufPrint(&event_buf, "$sent{d}", .{n}), id);
+    }
+    return entries.len;
 }
 
 fn expect(expected: []const u8, actual: []const u8) error{PartialBatch}!void {
