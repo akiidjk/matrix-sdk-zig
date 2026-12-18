@@ -166,8 +166,6 @@ test "timeline pages keep server order, gaps and unique events" {
     });
     var db = try database.open();
     defer db.close();
-    // A duplicate older than the in-memory window reaches `save`, which keeps the first copy.
-    try db.connection.exec("INSERT INTO timeline (room, event_id, json) VALUES (1, CAST('$m3' AS BLOB), x'00') ON CONFLICT DO NOTHING");
 
     var newest = try db.timeline(allocator, "!r", null, 2);
     defer newest.deinit();
@@ -192,6 +190,60 @@ test "timeline pages keep server order, gaps and unique events" {
     var unknown = try db.timeline(allocator, "!other", null, 10);
     defer unknown.deinit();
     try std.testing.expectEqual(0, unknown.items.len);
+}
+
+test "an event repeated after leaving the in-memory window stays known after reopening" {
+    var database = try Database.init();
+    defer database.deinit();
+    var live = matrix.SyncStore.init(allocator);
+    defer live.deinit();
+    {
+        var db = try database.open();
+        defer db.close();
+        // One event more than the window pushes $0 out, so the live store accepts it again.
+        for (0..matrix.SyncStore.recent_event_count + 2) |i| {
+            var buf: [256]u8 = undefined;
+            const body = try std.fmt.bufPrint(
+                &buf,
+                "{{\"next_batch\":\"s{d}\",\"rooms\":{{\"join\":{{\"!r\":{{\"timeline\":{{\"events\":[{{\"type\":\"x\",\"event_id\":\"${d}\",\"content\":{{}}}}]}}}}}}}}}}",
+                .{ i, i % (matrix.SyncStore.recent_event_count + 1) },
+            );
+            var applied = try batches.apply(&live, live.next_batch, body);
+            defer applied.deinit();
+            try std.testing.expectEqual(1, applied.changes.rooms[0].timeline.len);
+            try db.save(applied.changes);
+        }
+        var events = try db.timeline(allocator, "!r", null, 1000);
+        defer events.deinit();
+        try std.testing.expectEqual(matrix.SyncStore.recent_event_count + 1, events.items.len);
+        // History keeps the first copy in its place.
+        try std.testing.expectEqualStrings("$0", events.items[events.items.len - 1].event_id);
+    }
+    var db = try database.open();
+    defer db.close();
+    var loaded = try db.load(allocator);
+    defer loaded.deinit();
+    try batches.expectSameStore(&live, &loaded);
+}
+
+test "stores can open a new database at the same time" {
+    for (0..50) |_| {
+        var database = try Database.init();
+        defer database.deinit();
+        var results: [4]?anyerror = @splat(null);
+        var threads: [results.len]std.Thread = undefined;
+        for (&threads, &results) |*thread, *result| thread.* = try std.Thread.spawn(.{}, struct {
+            fn run(db_path: []const u8, failure: *?anyerror) void {
+                var db = Store.open(io, std.heap.page_allocator, db_path, alice) catch |err| {
+                    failure.* = err;
+                    return;
+                };
+                db.close();
+            }
+        }.run, .{ database.path(), result });
+        for (threads) |thread| thread.join();
+        for (results) |result| try std.testing.expectEqual(null, result);
+    }
 }
 
 test "to-device messages stay until they are deleted" {
