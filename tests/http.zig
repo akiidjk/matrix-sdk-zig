@@ -1131,6 +1131,49 @@ test "unsafe headers, overrides, duplicates, redirect forwarding and plaintext c
     try std.testing.expectEqual(@as(usize, 0), server.accepted.load(.acquire));
 }
 
+test "PUT sends its body once with credentials and without redirects" {
+    const io = std.testing.io;
+    const allocator = std.testing.allocator;
+    const handler = struct {
+        fn handle(_: std.Io, target: []const u8, w: *std.Io.Writer, _: *TestServer) !bool {
+            if (std.mem.eql(u8, target, "/drop")) return false;
+            const status = if (std.mem.eql(u8, target, "/busy")) "503 Service Unavailable" else if (std.mem.eql(u8, target, "/moved")) "308 Permanent Redirect\r\nLocation: /ok" else "200 OK";
+            return TestServer.replyJson(w, status, "{}");
+        }
+    }.handle;
+    var server: TestServer = undefined;
+    try server.start(io, handler);
+    defer server.deinit();
+    var client = matrix.HttpClient.init(allocator, io);
+    defer client.deinit();
+
+    const options: matrix.HttpClient.PostOptions = .{
+        .content_type = matrix.HttpClient.json_content_type,
+        .headers = &.{.{ .name = "authorization", .value = "Bearer synthetic" }},
+        .credential_policy = .allow_loopback_http,
+    };
+    var url_buf: [128]u8 = undefined;
+    for ([_][]const u8{ "/ok", "/busy", "/moved" }, [_]u16{ 200, 503, 308 }, 1..) |path, status, requests| {
+        var response = try client.put(allocator, try server.url(&url_buf, path), "{\"a\":1}", options);
+        defer response.deinit(allocator);
+        try std.testing.expectEqual(status, response.status);
+        try std.testing.expectEqualStrings("PUT", server.lastMethod());
+        try std.testing.expectEqualStrings("{\"a\":1}", server.lastBody());
+        try std.testing.expectEqualStrings("7", server.lastHeader("content-length").?);
+        try std.testing.expectEqualStrings("application/json", server.lastHeader("content-type").?);
+        try std.testing.expectEqualStrings("Bearer synthetic", server.lastHeader("authorization").?);
+        try std.testing.expectEqual(requests, server.requests.load(.acquire));
+    }
+    const dropped = client.put(allocator, try server.url(&url_buf, "/drop"), "{}", options);
+    try std.testing.expect(dropped == error.ConnectionFailed or dropped == error.TruncatedResponse);
+    try std.testing.expectEqual(4, server.requests.load(.acquire));
+
+    var plaintext = options;
+    plaintext.credential_policy = .https_only;
+    try std.testing.expectError(error.InsecureCredentials, client.put(allocator, try server.url(&url_buf, "/ok"), "{}", plaintext));
+    try std.testing.expectEqual(4, server.requests.load(.acquire));
+}
+
 test "POST enforces response limits, deadline, cancellation, cleanup and OOM recovery" {
     const io = std.testing.io;
     const allocator = std.testing.allocator;
