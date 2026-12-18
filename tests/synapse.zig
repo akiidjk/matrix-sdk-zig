@@ -344,7 +344,13 @@ fn probeSync(
         const gap = change.gap orelse return error.UnexpectedGap;
         if (gap.to == null or change.timeline.len != 1) return error.UnexpectedGap;
         const raw = syncer.store.room(room_id).?.stateEvent("m.room.member", "@bob:matrix.test") orelse return error.UnexpectedRoomState;
-        if (std.mem.find(u8, raw.bytes, "\"leave\"") == null) return error.UnexpectedRoomState;
+        var member = raw.decode(allocator) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.InvalidEvent => return error.UnexpectedRoomState,
+        };
+        defer member.deinit();
+        const membership = member.value.raw.object.get("content").?.object.get("membership") orelse return error.UnexpectedRoomState;
+        if (membership != .string or !std.mem.eql(u8, membership.string, "leave")) return error.UnexpectedRoomState;
     }
 
     try roomAction(client, allocator, session, deadline, room_id, "leave", "{}");
