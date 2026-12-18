@@ -1,9 +1,12 @@
 const std = @import("std");
 const matrix = @import("matrix");
+const Store = @import("matrix_sqlite").Store;
 
 const ProbeOptions = struct {
     max_body_bytes: usize = matrix.discovery.default_max_versions_bytes,
     timeout: std.Io.Timeout = .{ .duration = .{ .raw = .fromSeconds(10), .clock = .awake } },
+    /// Holds a temporary sync database.
+    parent_dir: []const u8 = ".zig-cache/tmp",
 };
 
 const expected_user_id = "@alice:matrix.test";
@@ -19,7 +22,9 @@ pub fn main(init: std.process.Init) !void {
     var stdin = std.Io.File.stdin().reader(init.io, &.{});
     const len = try stdin.interface.readSliceShort(&password_buf);
     const password = try selectPassword(password_buf[0..len], password_buf.len);
-    try probeHomeserver(init.gpa, init.io, base_url, password, .{});
+    try probeHomeserver(init.gpa, init.io, base_url, password, .{
+        .parent_dir = init.environ_map.get("TMPDIR") orelse "/tmp",
+    });
 }
 
 fn selectPassword(input: []const u8, capacity: usize) error{ MissingPassword, PasswordTooLong }![]const u8 {
@@ -80,6 +85,8 @@ const ProbeError = error{
     RoomNotSynced,
     UnexpectedRoomState,
     UnexpectedGap,
+    StorageFailed,
+    NotRestored,
 } || matrix.HttpClient.Error || matrix.JsonError || matrix.MatrixError.ParseError || matrix.auth.SessionInitError;
 
 fn probeHomeserver(
@@ -223,7 +230,7 @@ fn probeHomeserver(
         }
     }
 
-    try probeSync(&client, allocator, &session, deadline);
+    try probeSync(io, &client, allocator, &session, deadline, options.parent_dir);
 
     {
         var out = try session.logout(&client, allocator, .{
@@ -294,81 +301,137 @@ fn probeHomeserver(
     }
 }
 
-/// Creates one private room, misses events in it on purpose, then leaves it.
+/// Creates one private room, misses events in it while closed, then leaves it.
+/// Each block opens the database again, as an application does after a restart.
 fn probeSync(
+    io: std.Io,
     client: *matrix.HttpClient,
     allocator: std.mem.Allocator,
     session: *const matrix.auth.Session,
     deadline: std.Io.Timeout,
+    parent_dir: []const u8,
 ) ProbeError!void {
-    var syncer = matrix.SyncClient.init(allocator, client, session);
-    defer syncer.deinit();
+    var random: [8]u8 = undefined;
+    io.random(&random);
+    const dir_path = try std.fmt.allocPrint(allocator, "{s}/synapse-probe-{x}", .{ parent_dir, &random });
+    defer allocator.free(dir_path);
+    std.Io.Dir.cwd().createDirPath(io, dir_path) catch return error.StorageFailed;
+    defer std.Io.Dir.cwd().deleteTree(io, dir_path) catch {};
+    const path = try std.fs.path.join(allocator, &.{ dir_path, "sync.db" });
+    defer allocator.free(path);
+    const account: Store.Account = .{ .user_id = session.user_id, .device_id = session.device_id orelse return error.UnexpectedDeviceId };
+
     const options: matrix.SyncClient.NextOptions = .{
         .timeout_ms = 1000,
         .filter = "{\"room\":{\"timeline\":{\"limit\":1}}}",
         .timeout = deadline,
     };
-    {
-        var initial = try syncer.next(options);
-        defer initial.deinit(allocator);
-        if (initial == .failed) return syncError(initial.failed);
-    }
-
-    const created = try postJson(client, allocator, session, deadline, "/_matrix/client/v3/createRoom", "{\"name\":\"probe\"}");
-    defer allocator.free(created);
-    const doc = try matrix.parseJson(allocator, created);
-    defer doc.deinit();
-    if (doc.value != .object) return error.RoomActionFailed;
-    const id_value = doc.value.object.get("room_id") orelse return error.RoomActionFailed;
-    if (id_value != .string) return error.RoomActionFailed;
-    const room_id = id_value.string;
-
-    {
-        var update = try nextRoomUpdate(&syncer, options, room_id);
+    const room_id = blk: {
+        var db = Store.open(io, allocator, path, account) catch |err| return storeError(err);
+        defer db.close();
+        var syncer = matrix.SyncClient.init(allocator, client, session);
+        defer syncer.deinit();
+        {
+            var initial = try syncer.next(options);
+            defer initial.deinit(allocator);
+            switch (initial) {
+                .updated => |update| db.save(update.changes) catch |err| return storeError(err),
+                .failed => |reason| return syncError(reason),
+            }
+        }
+        const room_id = try createRoom(client, allocator, session, deadline);
+        errdefer allocator.free(room_id);
+        var update = try nextRoomUpdate(&syncer, &db, options, room_id);
         defer update.deinit(allocator);
         const room = syncer.store.room(room_id).?;
         if (room.membership != .join or room.stateEvent("m.room.name", "") == null) return error.UnexpectedRoomState;
         const joined = update.updated.response.batch().rooms.join.map.get(room_id) orelse return error.UnexpectedRoomState;
         if (joined.state_after == null) return error.UnexpectedRoomState;
         if (update.updated.changes.rooms[0].gap != null) return error.UnexpectedGap;
-    }
+        break :blk room_id;
+    };
+    defer allocator.free(room_id);
 
     const bob = "{\"user_id\":\"@bob:matrix.test\"}";
     try roomAction(client, allocator, session, deadline, room_id, "invite", bob);
     try roomAction(client, allocator, session, deadline, room_id, "kick", bob);
     {
-        // Two events with a timeline limit of one.
-        var update = try nextRoomUpdate(&syncer, options, room_id);
+        var db = Store.open(io, allocator, path, account) catch |err| return storeError(err);
+        defer db.close();
+        var syncer = matrix.SyncClient.init(allocator, client, session);
+        defer syncer.deinit();
+        syncer.store = db.load(allocator) catch |err| return storeError(err);
+        const loaded = syncer.store.room(room_id) orelse return error.NotRestored;
+        if (loaded.stateEvent("m.room.name", "") == null) return error.NotRestored;
+        {
+            // Two events with a timeline limit of one.
+            var update = try nextRoomUpdate(&syncer, &db, options, room_id);
+            defer update.deinit(allocator);
+            const change = update.updated.changes.rooms[0];
+            const gap = change.gap orelse return error.UnexpectedGap;
+            if (gap.to == null or change.timeline.len != 1) return error.UnexpectedGap;
+            const room = syncer.store.room(room_id).?;
+            // An incremental batch omits the unchanged name, so it can only come from the database.
+            if (room.stateEvent("m.room.name", "") == null) return error.NotRestored;
+            const raw = room.stateEvent("m.room.member", "@bob:matrix.test") orelse return error.UnexpectedRoomState;
+            var member = raw.decode(allocator) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                error.InvalidEvent => return error.UnexpectedRoomState,
+            };
+            defer member.deinit();
+            const membership = member.value.raw.object.get("content").?.object.get("membership") orelse return error.UnexpectedRoomState;
+            if (membership != .string or !std.mem.eql(u8, membership.string, "leave")) return error.UnexpectedRoomState;
+        }
+        try roomAction(client, allocator, session, deadline, room_id, "leave", "{}");
+        var update = try nextRoomUpdate(&syncer, &db, options, room_id);
         defer update.deinit(allocator);
-        const change = update.updated.changes.rooms[0];
-        const gap = change.gap orelse return error.UnexpectedGap;
-        if (gap.to == null or change.timeline.len != 1) return error.UnexpectedGap;
-        const raw = syncer.store.room(room_id).?.stateEvent("m.room.member", "@bob:matrix.test") orelse return error.UnexpectedRoomState;
-        var member = raw.decode(allocator) catch |err| switch (err) {
-            error.OutOfMemory => return error.OutOfMemory,
-            error.InvalidEvent => return error.UnexpectedRoomState,
-        };
-        defer member.deinit();
-        const membership = member.value.raw.object.get("content").?.object.get("membership") orelse return error.UnexpectedRoomState;
-        if (membership != .string or !std.mem.eql(u8, membership.string, "leave")) return error.UnexpectedRoomState;
+        if (syncer.store.room(room_id).?.membership != .leave) return error.UnexpectedRoomState;
     }
 
-    try roomAction(client, allocator, session, deadline, room_id, "leave", "{}");
-    var update = try nextRoomUpdate(&syncer, options, room_id);
-    defer update.deinit(allocator);
-    if (syncer.store.room(room_id).?.membership != .leave) return error.UnexpectedRoomState;
+    var db = Store.open(io, allocator, path, account) catch |err| return storeError(err);
+    defer db.close();
+    var store = db.load(allocator) catch |err| return storeError(err);
+    defer store.deinit();
+    const room = store.room(room_id) orelse return error.NotRestored;
+    if (room.membership != .leave) return error.NotRestored;
+    var gaps = db.gaps(allocator, room_id) catch |err| return storeError(err);
+    defer gaps.deinit();
+    if (gaps.items.len == 0) return error.NotRestored;
 }
 
-/// Skips batches without rooms, such as presence updates.
-fn nextRoomUpdate(syncer: *matrix.SyncClient, options: matrix.SyncClient.NextOptions, room_id: []const u8) ProbeError!matrix.SyncClient.Outcome {
+fn storeError(err: (Store.OpenError || Store.SaveError)) ProbeError {
+    return if (err == error.OutOfMemory) error.OutOfMemory else error.StorageFailed;
+}
+
+fn createRoom(
+    client: *matrix.HttpClient,
+    allocator: std.mem.Allocator,
+    session: *const matrix.auth.Session,
+    deadline: std.Io.Timeout,
+) ProbeError![]u8 {
+    const created = try postJson(client, allocator, session, deadline, "/_matrix/client/v3/createRoom", "{\"name\":\"probe\"}");
+    defer allocator.free(created);
+    const doc = try matrix.parseJson(allocator, created);
+    defer doc.deinit();
+    if (doc.value != .object) return error.RoomActionFailed;
+    const room_id = doc.value.object.get("room_id") orelse return error.RoomActionFailed;
+    if (room_id != .string) return error.RoomActionFailed;
+    return allocator.dupe(u8, room_id.string);
+}
+
+/// Saves every batch and skips those without rooms, such as presence updates.
+fn nextRoomUpdate(syncer: *matrix.SyncClient, db: *Store, options: matrix.SyncClient.NextOptions, room_id: []const u8) ProbeError!matrix.SyncClient.Outcome {
     for (0..5) |_| {
         var outcome = try syncer.next(options);
         errdefer outcome.deinit(syncer.store.allocator);
         switch (outcome) {
             .failed => |reason| return syncError(reason),
-            .updated => |update| if (update.changes.rooms.len != 0) {
-                if (!std.mem.eql(u8, update.changes.rooms[0].room_id, room_id)) return error.RoomNotSynced;
-                return outcome;
+            .updated => |update| {
+                db.save(update.changes) catch |err| return storeError(err);
+                if (update.changes.rooms.len != 0) {
+                    if (!std.mem.eql(u8, update.changes.rooms[0].room_id, room_id)) return error.RoomNotSynced;
+                    return outcome;
+                }
             },
         }
         outcome.deinit(syncer.store.allocator);
