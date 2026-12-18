@@ -218,7 +218,7 @@ fn serverRefusal(http: *HttpClient, allocator: std.mem.Allocator, url: []const u
     return .{ .encryption_check = reason };
 }
 
-fn isValid(message: TextMessage) bool {
+pub fn isValid(message: TextMessage) bool {
     _ = identifiers.RoomId.parse(message.room_id) catch return false;
     const id = message.transaction_id;
     if (id.len == 0 or std.mem.findScalar(u8, id, 0) != null or !std.unicode.utf8ValidateSlice(id)) return false;
