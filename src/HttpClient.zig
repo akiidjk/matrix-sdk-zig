@@ -372,12 +372,38 @@ fn ensureTlsInitialized(self: *HttpClient) Error!void {
     // Windows certificate enumeration does not check cancellation.
     try io.checkCancel();
     // No handshake uses the bundle before `now` is set.
-    client.ca_bundle.rescan(client.allocator, io, now) catch |err| return switch (err) {
+    if (@import("builtin").os.tag == .windows) {
+        try self.loadWindowsRoots(now);
+    } else client.ca_bundle.rescan(client.allocator, io, now) catch |err| return switch (err) {
         error.Canceled => error.Canceled,
         error.OutOfMemory => error.OutOfMemory,
         else => error.TlsFailed,
     };
     client.now = now;
+}
+
+// Zig 0.17 rescanWindows leaks the current context on allocation failure,
+// triggering CertCloseStore's outstanding-context assertion in safety builds.
+fn loadWindowsRoots(self: *HttpClient, now: std.Io.Timestamp) Error!void {
+    const crypt = std.os.windows.crypt32;
+    const store = crypt.CertOpenSystemStoreW(.NULL, std.unicode.utf8ToUtf16LeStringLiteral("ROOT")) orelse return error.TlsFailed;
+    defer std.debug.assert(crypt.CertCloseStore(store, .{ .CHECK = std.debug.runtime_safety }).toBool());
+
+    const bundle = &self.client.ca_bundle;
+    bundle.bytes.clearRetainingCapacity();
+    bundle.map.clearRetainingCapacity();
+    var current = crypt.CertEnumCertificatesInStore(store, null);
+    while (current) |cert| : (current = crypt.CertEnumCertificatesInStore(store, cert)) {
+        // Advancing the enumeration releases cert on the success path.
+        errdefer std.debug.assert(crypt.CertFreeCertificateContext(cert).toBool());
+        try self.client.io.checkCancel();
+        const start = std.math.cast(u32, bundle.bytes.items.len) orelse return error.TlsFailed;
+        try bundle.bytes.appendSlice(self.client.allocator, cert.pbCertEncoded[0..cert.cbCertEncoded]);
+        bundle.parseCert(self.client.allocator, start, now.toSeconds()) catch |err| return switch (err) {
+            error.OutOfMemory => error.OutOfMemory,
+            else => error.TlsFailed,
+        };
+    }
 }
 
 fn executeAttempt(
