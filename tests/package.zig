@@ -138,6 +138,7 @@ test {
     _ = @import("oauth.zig");
     _ = @import("register.zig");
     _ = @import("sync.zig");
+    _ = @import("sync_store.zig");
     _ = @import("synapse.zig");
 }
 
