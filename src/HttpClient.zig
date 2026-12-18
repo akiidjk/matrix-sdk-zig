@@ -13,6 +13,8 @@ pub const json_content_type: []const u8 = "application/json";
 pub const Header = std.http.Header;
 
 client: std.http.Client,
+/// Serializes the first root certificate load. Never held during network I/O.
+tls_init_mutex: std.Io.Mutex = .init,
 
 /// Guards only `Authorization` and `Cookie` headers against plaintext `http://` transmission.
 /// Use HTTPS for sensitive data in request bodies and other custom headers.
@@ -45,6 +47,7 @@ pub const GetOptions = struct {
     credential_policy: CredentialPolicy = .https_only,
 };
 
+/// Options for `post` and `put`.
 pub const PostOptions = struct {
     /// Optional `Content-Type` header value (for example `json_content_type`).
     /// Conflicts with a `Content-Type` entry in `headers`.
@@ -63,7 +66,7 @@ pub const Response = struct {
     location: ?[]u8 = null,
     retry_after: ?[]u8 = null,
 
-    /// Releases all buffers owned by this response using the allocator passed to `get` or `post`.
+    /// Releases all buffers owned by this response using the allocator passed to the request.
     pub fn deinit(self: *Response, allocator: std.mem.Allocator) void {
         allocator.free(self.body);
         if (self.content_type) |value| allocator.free(value);
@@ -136,8 +139,33 @@ pub fn get(
 /// Rejects invalid/conflicting headers, framing/routing overrides and disallowed plaintext credentials before connecting.
 /// `url`, `body`, `options.content_type` and `options.headers` are borrowed only for the duration of the call.
 /// Timed requests require a concurrent `std.Io` implementation.
+///
+/// The server may have processed the request after any error except `InvalidUrl`, `UnsupportedScheme`,
+/// `InvalidHeader`, `InsecureCredentials` and `ConcurrencyUnavailable`, which are returned before connecting.
 pub fn post(
     self: *HttpClient,
+    allocator: std.mem.Allocator,
+    url: []const u8,
+    body: []const u8,
+    options: PostOptions,
+) Error!Response {
+    return self.sendBody(.POST, allocator, url, body, options);
+}
+
+/// Performs an HTTP PUT with the contract of `post`, including no automatic retry.
+pub fn put(
+    self: *HttpClient,
+    allocator: std.mem.Allocator,
+    url: []const u8,
+    body: []const u8,
+    options: PostOptions,
+) Error!Response {
+    return self.sendBody(.PUT, allocator, url, body, options);
+}
+
+fn sendBody(
+    self: *HttpClient,
+    method: std.http.Method,
     allocator: std.mem.Allocator,
     url: []const u8,
     body: []const u8,
@@ -146,7 +174,7 @@ pub fn post(
     const uri = try parseAndValidateUri(url);
     const validated = try validateRequest(uri, options.headers, options.content_type, options.credential_policy, .none);
     return self.executeWithTimeout(allocator, .{
-        .method = .POST,
+        .method = method,
         .uri = uri,
         .body = body,
         .content_type = options.content_type,
@@ -207,8 +235,9 @@ fn executeWithTimeout(
         };
     }
 
-    try select.concurrent(.request, execute, .{ self, allocator, spec, deadline, &canceled });
+    // The request goes last, so `ConcurrencyUnavailable` proves that nothing was sent.
     try select.concurrent(.timer, waitDeadline, .{ deadline, io, &canceled });
+    try select.concurrent(.request, execute, .{ self, allocator, spec, deadline, &canceled });
 
     return switch (try select.await()) {
         .request => |result| result,
@@ -328,6 +357,55 @@ fn execute(
     }
 }
 
+/// `std.http.Client` loads root certificates on its first HTTPS request, but concurrent first requests
+/// each load them and then overwrite `now`, which TLS handshakes read without a lock. Once `now` is set,
+/// `std.http.Client` never writes it again. A failed or canceled load leaves it null for the next request.
+fn ensureTlsInitialized(self: *HttpClient) Error!void {
+    if (std.http.Client.disable_tls) return;
+    const client = &self.client;
+    const io = client.io;
+    try self.tls_init_mutex.lock(io);
+    defer self.tls_init_mutex.unlock(io);
+    if (client.now != null) return;
+
+    const now = std.Io.Clock.real.now(io);
+    // Windows certificate enumeration does not check cancellation.
+    try io.checkCancel();
+    // No handshake uses the bundle before `now` is set.
+    if (@import("builtin").os.tag == .windows) {
+        try self.loadWindowsRoots(now);
+    } else client.ca_bundle.rescan(client.allocator, io, now) catch |err| return switch (err) {
+        error.Canceled => error.Canceled,
+        error.OutOfMemory => error.OutOfMemory,
+        else => error.TlsFailed,
+    };
+    client.now = now;
+}
+
+// Zig 0.17 rescanWindows leaks the current context on allocation failure,
+// triggering CertCloseStore's outstanding-context assertion in safety builds.
+fn loadWindowsRoots(self: *HttpClient, now: std.Io.Timestamp) Error!void {
+    const crypt = std.os.windows.crypt32;
+    const store = crypt.CertOpenSystemStoreW(.NULL, std.unicode.utf8ToUtf16LeStringLiteral("ROOT")) orelse return error.TlsFailed;
+    defer std.debug.assert(crypt.CertCloseStore(store, .{ .CHECK = std.debug.runtime_safety }).toBool());
+
+    const bundle = &self.client.ca_bundle;
+    bundle.bytes.clearRetainingCapacity();
+    bundle.map.clearRetainingCapacity();
+    var current = crypt.CertEnumCertificatesInStore(store, null);
+    while (current) |cert| : (current = crypt.CertEnumCertificatesInStore(store, cert)) {
+        // Advancing the enumeration releases cert on the success path.
+        errdefer std.debug.assert(crypt.CertFreeCertificateContext(cert).toBool());
+        try self.client.io.checkCancel();
+        const start = std.math.cast(u32, bundle.bytes.items.len) orelse return error.TlsFailed;
+        try bundle.bytes.appendSlice(self.client.allocator, cert.pbCertEncoded[0..cert.cbCertEncoded]);
+        bundle.parseCert(self.client.allocator, start, now.toSeconds()) catch |err| return switch (err) {
+            error.OutOfMemory => error.OutOfMemory,
+            else => error.TlsFailed,
+        };
+    }
+}
+
 fn executeAttempt(
     self: *HttpClient,
     allocator: std.mem.Allocator,
@@ -342,6 +420,8 @@ fn executeAttempt(
     };
 
     while (true) {
+        // A redirect can also make the first HTTPS request.
+        if (std.mem.eql(u8, current_uri.scheme, "https")) try self.ensureTlsInitialized();
         var req = self.client.request(spec.method, current_uri, .{
             .redirect_behavior = .unhandled,
             .keep_alive = true,

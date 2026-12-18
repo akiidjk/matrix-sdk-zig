@@ -7,9 +7,15 @@ const sync = @import("sync.zig");
 const SyncStore = @import("SyncStore.zig");
 
 http: *HttpClient,
-/// Borrowed. Do not call `Session.refresh` while `next` runs.
+/// Borrowed. Do not call `Session.refresh` while `next` or `sendText` runs.
 session: *const Session,
+/// `next` changes it, so do not read it from other threads while `next` runs.
 store: SyncStore,
+/// Lets `sendText` read `store` while `next` runs.
+store_mutex: std.Io.Mutex = .init,
+
+/// See `matrix.send.sendText`.
+pub const sendText = @import("send.zig").sendText;
 
 /// Slices are borrowed for the duration of the call.
 pub const NextOptions = struct {
@@ -61,7 +67,7 @@ pub fn deinit(self: *SyncClient) void {
     self.* = undefined;
 }
 
-/// Requests and applies one batch. Call it again after handling the update.
+/// Requests and applies one batch. Call it again after handling the update, never concurrently.
 /// Handle `response.batch().to_device` first: the next call makes the server delete those messages.
 /// On error or cancellation the store is unchanged. Free the outcome with the allocator passed to `init`.
 pub fn next(self: *SyncClient, options: NextOptions) sync.Error!Outcome {
@@ -81,6 +87,9 @@ pub fn next(self: *SyncClient, options: NextOptions) sync.Error!Outcome {
         .failed => |reason| return .{ .failed = reason },
         .synced => |*response| {
             errdefer response.deinit(allocator);
+            const io = self.http.client.io;
+            try self.store_mutex.lock(io);
+            defer self.store_mutex.unlock(io);
             const changes = self.store.apply(since, response.batch()) catch |err| switch (err) {
                 error.OutOfMemory => return error.OutOfMemory,
                 error.StaleBatch => unreachable, // `since` is the checkpoint.
