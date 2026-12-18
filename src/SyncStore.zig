@@ -34,6 +34,9 @@ pub const EventMap = std.array_hash_map.Custom(EventKey, RawEvent, struct {
 
 pub const Membership = enum { join, invite, knock, leave };
 
+/// Whether a room accepts plaintext. `unknown` must be treated as encrypted.
+pub const Encryption = enum { unknown, unencrypted, encrypted };
+
 pub const Room = struct {
     membership: Membership,
     /// Stripped state, which the inviting server does not prove, while `membership` is `invite` or `knock`.
@@ -211,6 +214,16 @@ fn restoreEvent(self: *SyncStore, map: *EventMap, write: Write) error{OutOfMemor
 /// Valid until the next `apply`.
 pub fn room(self: *const SyncStore, room_id: []const u8) ?*const Room {
     return self.rooms.getPtr(room_id);
+}
+
+/// Encryption cannot be turned off, so any `m.room.encryption` event counts, whatever its content.
+/// `unencrypted` requires a joined room whose `m.room.create` event is known. A sync filter that keeps
+/// `m.room.create` but drops `m.room.encryption` makes this answer wrong, so never use one.
+pub fn encryption(self: *const SyncStore, room_id: []const u8) Encryption {
+    const target = self.room(room_id) orelse return .unknown;
+    if (target.stateEvent("m.room.encryption", "") != null) return .encrypted;
+    if (target.membership != .join or target.stateEvent("m.room.create", "") == null) return .unknown;
+    return .unencrypted;
 }
 
 /// Applies the batch returned for a request sent with `since`, then advances `next_batch`.

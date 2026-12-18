@@ -111,6 +111,14 @@ pub fn build(b: *std.Build) void {
         const integration = b.addSystemCommand(&.{"sh"});
         integration.addFileArg(b.path("infra/synapse/check.sh"));
         integration.addArtifactArg(probe);
+        const messaging = b.addExecutable(.{ .name = "synapse-messaging", .root_module = b.createModule(.{
+            .root_source_file = b.path("tests/synapse_messaging.zig"),
+            .target = target,
+            .optimize = optimize,
+            .imports = &.{.{ .name = "matrix", .module = matrix }},
+        }) });
+        check.dependOn(&messaging.step);
+        integration.addArtifactArg(messaging);
         b.step("test-integration", "Check disposable Synapse and PostgreSQL").dependOn(&integration.step);
     };
 
