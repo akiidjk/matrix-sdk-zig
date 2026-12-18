@@ -68,7 +68,18 @@ pub fn build(b: *std.Build) void {
         check.dependOn(&sqlite_tests.step);
         const run_sqlite_tests = b.addRunArtifact(sqlite_tests);
         test_step.dependOn(&run_sqlite_tests.step);
-        b.step("test-sqlite", "Run SQLite storage tests").dependOn(&run_sqlite_tests.step);
+        const test_sqlite = b.step("test-sqlite", "Run SQLite storage tests");
+        test_sqlite.dependOn(&run_sqlite_tests.step);
+        const store_tests = b.addTest(.{ .root_module = b.createModule(.{
+            .root_source_file = b.path("tests/sqlite.zig"),
+            .target = target,
+            .optimize = optimize,
+            .imports = &.{ .{ .name = "matrix", .module = matrix }, .{ .name = "matrix_sqlite", .module = matrix_sqlite } },
+        }) });
+        check.dependOn(&store_tests.step);
+        const run_store_tests = b.addRunArtifact(store_tests);
+        test_step.dependOn(&run_store_tests.step);
+        test_sqlite.dependOn(&run_store_tests.step);
     };
 
     const examples = b.step("examples", "Compile SDK examples");
