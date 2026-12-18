@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Add experimental Matrix v1.19 sync: `matrix.sync`, `Session.sync`, the in-memory `SyncStore` and the caller-driven `SyncClient`.
+- Expose `state_key` on `Event` and accept redacted messages, which decode with `unknown` content.
 - Use the Zig SDK to check client versions and missing-token errors against local Synapse. The host no longer needs curl or Python.
 - Add experimental Matrix v1.19 homeserver discovery (`/.well-known/matrix/client` and `/_matrix/client/versions`) and explicit homeserver validation with opt-in loopback HTTP.
 - Add an experimental HTTP GET client with connection pooling, response limits, deadlines and opt-in redirects.
