@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- `SyncStore.Changes` lists every change of a batch, and `SyncStore` can be rebuilt from saved changes with its `restore` functions. Timeline entries now carry their event ID.
 - Add experimental Matrix v1.19 sync: `matrix.sync`, `Session.sync`, the in-memory `SyncStore` and the caller-driven `SyncClient`.
 - Expose `state_key` on `Event` and accept redacted messages, which decode with `unknown` content.
 - Use the Zig SDK to check client versions and missing-token errors against local Synapse. The host no longer needs curl or Python.
