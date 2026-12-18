@@ -2,7 +2,7 @@
 
 A general-purpose Zig SDK for the [Matrix Client-Server API](https://spec.matrix.org/latest/client-server-api/). Apache-2.0.
 
-**M6 · Messaging in progress.** Parse identifiers, inspect events, decode Matrix errors, make bounded HTTP GET/POST/PUT requests with `HttpClient` (including validated custom headers and opt-in `RetryPolicy` for GET), and discover or validate Matrix homeservers with `discovery`. Log in with `auth` or `oauth` and follow an account with `SyncClient`. Save and resume that account with the optional `matrix_sqlite` module. Send unencrypted text messages with `Session.sendText`. The outbox and encryption are planned. [Zatrix](https://github.com/akiidjk/zatrix) will be its first desktop consumer.
+**M6 · Messaging in progress.** Parse identifiers, inspect events, decode Matrix errors, make bounded HTTP GET/POST/PUT requests with `HttpClient` (including validated custom headers and opt-in `RetryPolicy` for GET), and discover or validate Matrix homeservers with `discovery`. Log in with `auth` or `oauth` and follow an account with `SyncClient`. Save and resume that account with the optional `matrix_sqlite` module. Send unencrypted text messages with `SyncClient.sendText`. The outbox and encryption are planned. [Zatrix](https://github.com/akiidjk/zatrix) will be its first desktop consumer.
 
 ## Build
 
@@ -83,9 +83,8 @@ The database contains message bodies and is **not encrypted**. New files are rea
 
 ```zig
 const transaction_id = matrix.send.newTransactionId(io);
-var outcome = try session.sendText(&http, allocator, .{
+var outcome = try client.sendText(allocator, .{ // A SyncClient.
     .room_id = room_id,
-    .encryption = client.store.encryption(room_id),
     .transaction_id = &transaction_id,
     .body = "Hello",
 }, .{});
@@ -96,7 +95,11 @@ switch (outcome) {
 }
 ```
 
-Encrypted rooms and rooms with unknown state are refused before any request. After a timeout or connection failure the message may have been sent. Repeat the call with the same transaction ID and content, and the server returns the original event ID. How long it remembers transaction IDs depends on the server. `SyncStore` is not thread-safe, so read `encryption` where you call `next`.
+Rooms that `client.store` lists as encrypted or not joined are refused before any request. For other rooms each call first asks the server whether the room is encrypted, and sends nothing if the answer is yes or unclear (`encryption_check`). A room that becomes encrypted between that answer and the send still receives plaintext. `timeout` covers both requests, 30 seconds by default.
+
+After a timeout or connection failure of the send itself (`transport`) the message may have been sent. Repeat the call with the same transaction ID and content, and the server returns the original event ID. How long it remembers transaction IDs depends on the server.
+
+You may call `sendText` from another thread while `next` runs, with a thread-safe allocator. Do not call `Session.refresh` during either, and read `client.store` only when `next` is not running.
 
 ## HTTP retries
 

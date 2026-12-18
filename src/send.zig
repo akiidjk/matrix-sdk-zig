@@ -1,12 +1,12 @@
-//! Matrix v1.19 `PUT /_matrix/client/v3/rooms/{roomId}/send/m.room.message/{txnId}`.
+//! Matrix v1.19 `PUT /_matrix/client/v3/rooms/{roomId}/send/m.room.message/{txnId}`,
+//! guarded by `GET /_matrix/client/v3/rooms/{roomId}/state/m.room.encryption/`.
 const std = @import("std");
-const discovery = @import("discovery.zig");
 const endpoint = @import("endpoint.zig");
 const HttpClient = @import("HttpClient.zig");
 const identifiers = @import("identifiers.zig");
 const json = @import("json.zig");
 const secret = @import("secret.zig");
-const Encryption = @import("SyncStore.zig").Encryption;
+const SyncClient = @import("SyncClient.zig");
 const transport_error = @import("transport_error.zig");
 const uri = @import("uri.zig");
 
@@ -17,9 +17,6 @@ pub const MessageType = enum { text, notice, emote };
 /// Slices are borrowed for the duration of the call.
 pub const TextMessage = struct {
     room_id: []const u8,
-    /// Take it from `SyncStore.encryption` for the same room, right before sending.
-    /// Anything but `.unencrypted` fails before any network I/O.
-    encryption: Encryption,
     /// Nonempty UTF-8 without NUL, and not `.` or `..`. See `newTransactionId`.
     /// Reuse it, with the same device, room and content, to repeat a send whose result is unknown:
     /// the server then returns the first event ID. Use a new one for every other message.
@@ -30,7 +27,9 @@ pub const TextMessage = struct {
 };
 
 pub const Options = struct {
+    /// Applies to each response.
     max_body_bytes: usize = default_max_body_bytes,
+    /// Covers the encryption check and the send together.
     timeout: std.Io.Timeout = HttpClient.default_timeout,
 };
 
@@ -39,12 +38,15 @@ pub const Sent = struct {
     event_id: []u8,
 };
 
-/// The message was not sent after `encrypted_room`, `unknown_room_state`, `invalid_request`,
-/// `invalid_base_url`, `insecure_base_url` and `invalid_access_token`. After `transport`,
-/// `response_too_large`, `invalid_send_response` and 5xx statuses it may have been.
+/// The message may have been sent after `transport`, `response_too_large`, `invalid_send_response`
+/// and 5xx statuses. No other failure sent it.
 pub const Failure = union(enum) {
+    /// The room has an `m.room.encryption` event, in the store or on the server.
     encrypted_room,
-    unknown_room_state,
+    /// `SyncClient.store` does not list the room as joined.
+    not_joined,
+    /// The server did not say whether the room is encrypted.
+    encryption_check: CheckFailure,
     /// The room ID, transaction ID or body failed local validation.
     invalid_request,
     invalid_base_url,
@@ -60,6 +62,23 @@ pub const Failure = union(enum) {
     transport: transport_error.TransportFailure,
 
     pub fn deinit(self: *Failure) void {
+        switch (self.*) {
+            .matrix_error => |*err| err.deinit(),
+            .encryption_check => |*reason| reason.deinit(),
+            else => {},
+        }
+        self.* = undefined;
+    }
+};
+
+pub const CheckFailure = union(enum) {
+    /// As in `Failure`. `M_NOT_FOUND` with status 404 is not a failure.
+    matrix_error: transport_error.MatrixHttpError,
+    http_status: u16,
+    response_too_large,
+    transport: transport_error.TransportFailure,
+
+    pub fn deinit(self: *CheckFailure) void {
         switch (self.*) {
             .matrix_error => |*err| err.deinit(),
             else => {},
@@ -91,50 +110,64 @@ pub fn newTransactionId(io: std.Io) [32]u8 {
     return std.fmt.bytesToHex(random, .lower);
 }
 
-/// Sends one unencrypted text message. Never retries or follows redirects.
+/// Sends one unencrypted text message as `client.session`. Never retries or follows redirects.
+///
+/// Refuses before any network I/O unless `client.store` lists the room as joined and without
+/// encryption. The store cannot prove that a room is unencrypted, because a filter, a malformed
+/// event or an incomplete restore can hide the event. So each call also asks the server, and sends
+/// only if it answers 404 `M_NOT_FOUND`. Matrix has no conditional send: a room encrypted between
+/// that answer and the send still receives plaintext.
+///
+/// May run on another thread while `SyncClient.next` runs, if `allocator` is thread-safe.
 /// Zeroes the temporary `Authorization` header buffer before freeing it.
 /// Caller owns the returned `Outcome` and must call `deinit`.
 pub fn sendText(
-    client: *HttpClient,
+    client: *SyncClient,
     allocator: std.mem.Allocator,
-    base_url: []const u8,
-    access_token: []const u8,
-    scheme_policy: discovery.SchemePolicy,
     message: TextMessage,
     options: Options,
 ) Error!Outcome {
-    switch (message.encryption) {
-        .unencrypted => {},
-        .encrypted => return .{ .failed = .encrypted_room },
-        .unknown => return .{ .failed = .unknown_room_state },
-    }
     if (!isValid(message)) return .{ .failed = .invalid_request };
+    if (try storeRefusal(client, message.room_id)) |reason| return .{ .failed = reason };
 
-    var path: std.Io.Writer.Allocating = .init(allocator);
-    defer path.deinit();
-    writePath(&path.writer, message) catch return error.OutOfMemory;
-    const target = endpoint.url(allocator, base_url, scheme_policy, path.written()) catch |err| switch (err) {
+    const session = client.session;
+    const rooms_url = endpoint.url(allocator, session.base_url, session.scheme_policy, "/_matrix/client/v3/rooms/") catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         error.InvalidBaseUrl => return .{ .failed = .invalid_base_url },
         error.InsecureBaseUrl => return .{ .failed = .insecure_base_url },
     };
-    defer allocator.free(target);
-    if (!secret.isValidToken(access_token)) return .{ .failed = .invalid_access_token };
+    defer allocator.free(rooms_url);
+    if (!secret.isValidToken(session.access_token)) return .{ .failed = .invalid_access_token };
+    const auth_header = try endpoint.formatBearerHeader(allocator, session.access_token);
+    defer secret.freeSecret(allocator, auth_header);
+    const headers: []const HttpClient.Header = &.{.{ .name = "authorization", .value = auth_header }};
+    const credential_policy = endpoint.credentialPolicy(session.scheme_policy);
+    const deadline = options.timeout.toDeadline(client.http.client.io);
 
+    const check_url = try roomUrl(allocator, rooms_url, message.room_id, "/state/m.room.encryption/", "");
+    defer allocator.free(check_url);
+    if (try serverRefusal(client.http, allocator, check_url, .{
+        .max_body_bytes = options.max_body_bytes,
+        .timeout = deadline,
+        .headers = headers,
+        .credential_policy = credential_policy,
+    })) |reason| return .{ .failed = reason };
+    // A concurrent sync may have learned more during the check.
+    if (try storeRefusal(client, message.room_id)) |reason| return .{ .failed = reason };
+
+    const target = try roomUrl(allocator, rooms_url, message.room_id, "/send/m.room.message/", message.transaction_id);
+    defer allocator.free(target);
     const msgtype = switch (message.msgtype) {
         inline else => |kind| "m." ++ @tagName(kind),
     };
     const content = try std.json.Stringify.valueAlloc(allocator, .{ .msgtype = msgtype, .body = message.body }, .{});
     defer allocator.free(content);
-    const auth_header = try endpoint.formatBearerHeader(allocator, access_token);
-    defer secret.freeSecret(allocator, auth_header);
-
-    var response = client.put(allocator, target, content, .{
+    var response = client.http.put(allocator, target, content, .{
         .content_type = HttpClient.json_content_type,
         .max_body_bytes = options.max_body_bytes,
-        .timeout = options.timeout,
-        .headers = &.{.{ .name = "authorization", .value = auth_header }},
-        .credential_policy = endpoint.credentialPolicy(scheme_policy),
+        .timeout = deadline,
+        .headers = headers,
+        .credential_policy = credential_policy,
     }) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         error.Canceled => return error.Canceled,
@@ -154,6 +187,36 @@ pub fn sendText(
     return .{ .sent = .{ .event_id = try allocator.dupe(u8, event_id.bytes) } };
 }
 
+/// Null when the store lists the room as joined and knows no encryption event.
+fn storeRefusal(client: *SyncClient, room_id: []const u8) std.Io.Cancelable!?Failure {
+    const io = client.http.client.io;
+    try client.store_mutex.lock(io);
+    defer client.store_mutex.unlock(io);
+    const room = client.store.room(room_id) orelse return .not_joined;
+    // Encryption cannot be turned off, so the event counts whatever its content.
+    if (room.stateEvent("m.room.encryption", "") != null) return .encrypted_room;
+    return if (room.membership == .join) null else .not_joined;
+}
+
+/// Null only when the server answers that the room has no encryption event.
+fn serverRefusal(http: *HttpClient, allocator: std.mem.Allocator, url: []const u8, options: HttpClient.GetOptions) Error!?Failure {
+    var response = http.get(allocator, url, options) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.Canceled => return error.Canceled,
+        error.ConcurrencyUnavailable => return error.ConcurrencyUnavailable,
+        error.ResponseTooLarge => return .{ .encryption_check = .response_too_large },
+        else => return .{ .encryption_check = .{ .transport = transport_error.map(err) } },
+    };
+    defer response.deinit(allocator);
+    if (response.status == 200) return .encrypted_room;
+    var reason = try transport_error.statusFailure(CheckFailure, allocator, response);
+    if (reason == .matrix_error and response.status == 404 and std.mem.eql(u8, reason.matrix_error.value.errcode, "M_NOT_FOUND")) {
+        reason.deinit();
+        return null;
+    }
+    return .{ .encryption_check = reason };
+}
+
 fn isValid(message: TextMessage) bool {
     _ = identifiers.RoomId.parse(message.room_id) catch return false;
     const id = message.transaction_id;
@@ -163,9 +226,16 @@ fn isValid(message: TextMessage) bool {
     return std.unicode.utf8ValidateSlice(message.body);
 }
 
-fn writePath(w: *std.Io.Writer, message: TextMessage) std.Io.Writer.Error!void {
-    try w.writeAll("/_matrix/client/v3/rooms/");
-    try uri.encode(w, message.room_id);
-    try w.writeAll("/send/m.room.message/");
-    try uri.encode(w, message.transaction_id);
+fn roomUrl(allocator: std.mem.Allocator, rooms_url: []const u8, room_id: []const u8, action: []const u8, last_segment: []const u8) error{OutOfMemory}![]u8 {
+    var out: std.Io.Writer.Allocating = .init(allocator);
+    defer out.deinit();
+    writeRoomUrl(&out.writer, rooms_url, room_id, action, last_segment) catch return error.OutOfMemory;
+    return out.toOwnedSlice();
+}
+
+fn writeRoomUrl(w: *std.Io.Writer, rooms_url: []const u8, room_id: []const u8, action: []const u8, last_segment: []const u8) std.Io.Writer.Error!void {
+    try w.writeAll(rooms_url);
+    try uri.encode(w, room_id);
+    try w.writeAll(action);
+    try uri.encode(w, last_segment);
 }

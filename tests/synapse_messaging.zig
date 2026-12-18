@@ -1,7 +1,6 @@
 //! Exchanges messages between alice and bob on the disposable Synapse started by `infra/synapse/check.sh`.
 const std = @import("std");
 const matrix = @import("matrix");
-const Encryption = matrix.SyncStore.Encryption;
 
 const timeout: std.Io.Timeout = .{ .duration = .{ .raw = .fromSeconds(10), .clock = .awake } };
 
@@ -37,14 +36,13 @@ fn exchange(io: std.Io, alice: *Account, bob: *Account) !void {
     };
     defer gpa.free(room_id);
 
-    // Bob has only a preview of the room, so its encryption is not known yet.
-    try bob.syncUntil(room_id, .unknown);
-    try bob.expectRefused(room_id, .unknown_room_state);
+    try bob.syncUntil(room_id, .invite, null);
+    try bob.expectRefused(room_id, .not_joined);
     const join_path = try roomPath(gpa, room_id, "join");
     defer gpa.free(join_path);
     (try bob.call(.POST, join_path, "{}")).deinit();
-    try bob.syncUntil(room_id, .unencrypted);
-    try alice.syncUntil(room_id, .unencrypted);
+    try bob.syncUntil(room_id, .join, null);
+    try alice.syncUntil(room_id, .join, null);
 
     const transaction_id = matrix.send.newTransactionId(io);
     const first = try alice.send(room_id, &transaction_id, .text, "hello \"bob\" \u{1F44B}");
@@ -59,7 +57,17 @@ fn exchange(io: std.Io, alice: *Account, bob: *Account) !void {
 
     for ([_]matrix.send.MessageType{ .notice, .emote }, [_][]const u8{ "m.notice", "m.emote" }) |kind, msgtype| {
         const id = matrix.send.newTransactionId(io);
-        const event_id = try bob.send(room_id, &id, kind, "waves");
+        // Bob sends while his own long poll waits for that message.
+        var poll = try io.concurrent(Account.next, .{bob});
+        const sent = bob.send(room_id, &id, kind, "waves");
+        if (poll.await(io)) |update| {
+            var owned = update;
+            owned.deinit(gpa);
+        } else |err| {
+            if (sent) |event_id| gpa.free(event_id) else |_| {}
+            return err;
+        }
+        const event_id = try sent;
         defer gpa.free(event_id);
         if (std.mem.eql(u8, event_id, first)) return error.TransactionIdShared;
         try alice.expectMessage(event_id, msgtype, "waves", null);
@@ -68,7 +76,21 @@ fn exchange(io: std.Io, alice: *Account, bob: *Account) !void {
     const encryption_path = try roomPath(gpa, room_id, "state/m.room.encryption/");
     defer gpa.free(encryption_path);
     (try alice.call(.PUT, encryption_path, "{\"algorithm\":\"m.megolm.v1.aes-sha2\"}")).deinit();
-    try bob.syncUntil(room_id, .encrypted);
+    // Bob has not synced the event, so only the server knows about it.
+    if (bob.syncer.store.room(room_id).?.stateEvent("m.room.encryption", "") != null) return error.StoreNotStale;
+    try bob.expectRefused(room_id, .encrypted_room);
+    // A filter hides the event from a new store.
+    var filtered: matrix.SyncClient = .init(gpa, bob.http, &bob.session);
+    defer filtered.deinit();
+    var update = try filtered.next(.{ .filter = "{\"room\":{\"state\":{\"not_types\":[\"m.room.encryption\"]},\"timeline\":{\"not_types\":[\"m.room.encryption\"]}}}", .timeout = timeout });
+    defer update.deinit(gpa);
+    const room = filtered.store.room(room_id) orelse return error.RoomNotSynced;
+    if (update != .updated or room.membership != .join or room.stateEvent("m.room.encryption", "") != null) return error.StoreNotFiltered;
+    var refused = try filtered.sendText(gpa, .{ .room_id = room_id, .transaction_id = "filtered", .body = "synthetic" }, .{ .timeout = timeout });
+    defer refused.deinit(gpa);
+    if (refused != .failed or refused.failed != .encrypted_room) return error.UnsafeSend;
+
+    try bob.syncUntil(room_id, .join, "m.room.encryption");
     try bob.expectRefused(room_id, .encrypted_room);
 }
 
@@ -115,9 +137,8 @@ const Account = struct {
     }
 
     fn message(self: *Account, room_id: []const u8, transaction_id: []const u8, kind: matrix.send.MessageType, body: []const u8) !matrix.send.Outcome {
-        return self.session.sendText(self.http, self.gpa, .{
+        return self.syncer.sendText(self.gpa, .{
             .room_id = room_id,
-            .encryption = self.syncer.store.encryption(room_id),
             .transaction_id = transaction_id,
             .msgtype = kind,
             .body = body,
@@ -152,11 +173,12 @@ const Account = struct {
         }
     }
 
-    fn syncUntil(self: *Account, room_id: []const u8, expected: Encryption) !void {
+    fn syncUntil(self: *Account, room_id: []const u8, membership: matrix.SyncStore.Membership, state_type: ?[]const u8) !void {
         for (0..10) |_| {
             var update = try self.next();
             update.deinit(self.gpa);
-            if (self.syncer.store.room(room_id) != null and self.syncer.store.encryption(room_id) == expected) return;
+            const room = self.syncer.store.room(room_id) orelse continue;
+            if (room.membership == membership and (state_type == null or room.stateEvent(state_type.?, "") != null)) return;
         }
         return error.RoomNotSynced;
     }
