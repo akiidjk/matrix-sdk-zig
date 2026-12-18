@@ -46,6 +46,7 @@ pub fn build(b: *std.Build) void {
     // Consumers opt in, so others neither download nor compile SQLite.
     const sqlite_enabled = b.option(bool, "sqlite", "Provide the matrix_sqlite module (default: only in this repository)") orelse
         b.isRoot();
+    var sqlite_module: ?*std.Build.Module = null;
     // A null dependency makes the build runner fetch it and start over.
     if (sqlite_enabled) if (b.lazyDependency("sqlite", .{})) |sqlite| {
         const matrix_sqlite = b.addModule("matrix_sqlite", .{
@@ -55,6 +56,7 @@ pub fn build(b: *std.Build) void {
             .link_libc = true,
             .imports = &.{.{ .name = "matrix", .module = matrix }},
         });
+        sqlite_module = matrix_sqlite;
         matrix_sqlite.addCSourceFile(.{
             .file = sqlite.path("sqlite3.c"),
             .flags = &.{
@@ -70,16 +72,46 @@ pub fn build(b: *std.Build) void {
         test_step.dependOn(&run_sqlite_tests.step);
         const test_sqlite = b.step("test-sqlite", "Run SQLite storage tests");
         test_sqlite.dependOn(&run_sqlite_tests.step);
+        const both: []const std.Build.Module.Import = &.{ .{ .name = "matrix", .module = matrix }, .{ .name = "matrix_sqlite", .module = matrix_sqlite } };
         const store_tests = b.addTest(.{ .root_module = b.createModule(.{
             .root_source_file = b.path("tests/sqlite.zig"),
             .target = target,
             .optimize = optimize,
-            .imports = &.{ .{ .name = "matrix", .module = matrix }, .{ .name = "matrix_sqlite", .module = matrix_sqlite } },
+            .imports = both,
         }) });
         check.dependOn(&store_tests.step);
         const run_store_tests = b.addRunArtifact(store_tests);
         test_step.dependOn(&run_store_tests.step);
         test_sqlite.dependOn(&run_store_tests.step);
+
+        const crash = b.addExecutable(.{ .name = "sqlite-crash", .root_module = b.createModule(.{
+            .root_source_file = b.path("tests/sqlite_crash.zig"),
+            .target = target,
+            .optimize = optimize,
+            .imports = both,
+        }) });
+        check.dependOn(&crash.step);
+        const run_crash = b.addRunArtifact(crash);
+        run_crash.addArtifactArg(crash);
+        run_crash.expectExitCode(0);
+        test_step.dependOn(&run_crash.step);
+        test_sqlite.dependOn(&run_crash.step);
+
+        const probe_module = b.createModule(.{
+            .root_source_file = b.path("tests/synapse.zig"),
+            .target = target,
+            .optimize = optimize,
+            .imports = both,
+        });
+        const probe_tests = b.addTest(.{ .root_module = probe_module });
+        check.dependOn(&probe_tests.step);
+        test_step.dependOn(&b.addRunArtifact(probe_tests).step);
+        const probe = b.addExecutable(.{ .name = "synapse-probe", .root_module = probe_module });
+        check.dependOn(&probe.step);
+        const integration = b.addSystemCommand(&.{"sh"});
+        integration.addFileArg(b.path("infra/synapse/check.sh"));
+        integration.addArtifactArg(probe);
+        b.step("test-integration", "Check disposable Synapse and PostgreSQL").dependOn(&integration.step);
     };
 
     const examples = b.step("examples", "Compile SDK examples");
@@ -99,10 +131,11 @@ pub fn build(b: *std.Build) void {
         .description = "Discover a Matrix homeserver (pass -- <server-name>)",
         .passthru_args = true,
     });
-    _ = example_wiring.add(.{
+    if (sqlite_module) |module| _ = example_wiring.add(.{
         .name = "example-sync",
         .source = "examples/sync.zig",
-        .description = "Print sync event counts (pass -- <homeserver-url> <user-id>, token on stdin)",
+        .description = "Save an account and print event counts (pass -- <homeserver-url> <user-id> <database>, token on stdin)",
+        .sqlite = module,
         .passthru_args = true,
     });
     const event_exe = example_wiring.add(.{
@@ -129,20 +162,6 @@ pub fn build(b: *std.Build) void {
         smoke_discover_invalid.expectStdErrEqual("error: invalid server name\n");
         test_step.dependOn(&smoke_discover_invalid.step);
     }
-    const integration = b.addSystemCommand(&.{"sh"});
-    integration.addFileArg(b.path("infra/synapse/check.sh"));
-    const probe = b.addExecutable(.{
-        .name = "synapse-probe",
-        .root_module = b.createModule(.{
-            .root_source_file = b.path("tests/synapse.zig"),
-            .target = target,
-            .optimize = optimize,
-            .imports = &.{.{ .name = "matrix", .module = matrix }},
-        }),
-    });
-    check.dependOn(&probe.step);
-    integration.addArtifactArg(probe);
-    b.step("test-integration", "Check disposable Synapse and PostgreSQL").dependOn(&integration.step);
     const ci = b.step("ci", "Run all offline checks");
     ci.dependOn(check);
     ci.dependOn(test_step);
@@ -162,6 +181,7 @@ const ExampleWiring = struct {
         source: []const u8,
         description: []const u8,
         passthru_args: bool = false,
+        sqlite: ?*std.Build.Module = null,
     }) *std.Build.Step.Compile {
         const mod = self.b.createModule(.{
             .root_source_file = self.b.path(spec.source),
@@ -169,6 +189,7 @@ const ExampleWiring = struct {
             .optimize = self.optimize,
             .imports = &.{.{ .name = "matrix", .module = self.matrix }},
         });
+        if (spec.sqlite) |module| mod.addImport("matrix_sqlite", module);
         const exe = self.b.addExecutable(.{
             .name = spec.name,
             .root_module = mod,
