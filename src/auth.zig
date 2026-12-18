@@ -12,10 +12,12 @@ pub const default_max_login_flows_bytes: usize = 64 * 1024;
 pub const default_max_login_response_bytes: usize = 64 * 1024;
 pub const default_max_whoami_bytes: usize = 64 * 1024;
 pub const default_max_logout_bytes: usize = 64 * 1024;
+pub const default_max_refresh_bytes: usize = 64 * 1024;
 const login_path = "/_matrix/client/v3/login";
 const whoami_path = "/_matrix/client/v3/account/whoami";
 const logout_path = "/_matrix/client/v3/logout";
 const logout_all_path = "/_matrix/client/v3/logout/all";
+const refresh_path = "/_matrix/client/v3/refresh";
 const bearer_prefix = "Bearer ";
 
 pub const SchemePolicy = discovery.SchemePolicy;
@@ -901,7 +903,8 @@ fn loginWith(
     const body = try request.serialize(allocator);
     defer freeSecret(allocator, body);
 
-    var response = transport.post(allocator, target_url, body, .{
+    var response_zeroing: ZeroingAllocator = .{ .child = allocator };
+    var response = transport.post(response_zeroing.allocator(), target_url, body, .{
         .content_type = HttpClient.json_content_type,
         .max_body_bytes = options.max_body_bytes,
         .timeout = options.timeout,
@@ -912,10 +915,7 @@ fn loginWith(
         error.ResponseTooLarge => return .{ .failed = .response_too_large },
         else => return .{ .failed = .{ .transport = transport_error.map(err) } },
     };
-    defer {
-        std.crypto.secureZero(u8, response.body);
-        response.deinit(allocator);
-    }
+    defer response.deinit(response_zeroing.allocator());
 
     if (response.status != 200) return .{ .failed = try statusFailure(LoginFailure, allocator, response) };
 
@@ -1226,6 +1226,206 @@ fn logoutWith(
     return .logged_out;
 }
 
+/// Caller-owned rotated tokens returned by `POST /_matrix/client/v3/refresh`.
+/// Release with `deinit`, which zeroes both tokens.
+pub const RefreshTokens = struct {
+    /// Nonempty visible ASCII (0x21..0x7e), safe to send in an `Authorization: Bearer` header.
+    access_token: []u8,
+    /// Rotated refresh token when returned by the server. When null, the previous refresh token remains usable.
+    refresh_token: ?[]u8 = null,
+    /// Access token lifetime in milliseconds. When null, the access token does not expire.
+    expires_in_ms: ?u64 = null,
+
+    pub fn deinit(self: *RefreshTokens, allocator: std.mem.Allocator) void {
+        freeSecret(allocator, self.access_token);
+        if (self.refresh_token) |token| freeSecret(allocator, token);
+        self.* = undefined;
+    }
+
+    /// Never prints tokens. `{any}` bypasses this and prints secrets.
+    pub fn format(self: RefreshTokens, w: *std.Io.Writer) std.Io.Writer.Error!void {
+        try w.print(
+            "RefreshTokens{{ access_token=[REDACTED], refresh_token={s}, expires_in_ms={?d} }}",
+            .{ if (self.refresh_token != null) "[REDACTED]" else "null", self.expires_in_ms },
+        );
+    }
+};
+
+pub const RefreshFailure = union(enum) {
+    invalid_base_url,
+    insecure_base_url,
+    /// The refresh token was absent on the session or failed local validation; nothing was sent.
+    invalid_refresh_token,
+    /// Non-200 HTTP error carrying a valid Matrix standard error JSON payload.
+    matrix_error: MatrixHttpError,
+    /// Non-200 HTTP response without a valid Matrix error payload (including unfollowed 3xx).
+    http_status: u16,
+    response_too_large,
+    /// HTTP 200 response that was empty, invalid JSON, or failed refresh response schema checks.
+    invalid_refresh_response,
+    transport: TransportFailure,
+
+    pub fn deinit(self: *RefreshFailure) void {
+        switch (self.*) {
+            .matrix_error => |*err| err.deinit(),
+            else => {},
+        }
+        self.* = undefined;
+    }
+};
+
+pub const RefreshOutcome = union(enum) {
+    refreshed: RefreshTokens,
+    failed: RefreshFailure,
+
+    pub fn deinit(self: *RefreshOutcome, allocator: std.mem.Allocator) void {
+        switch (self.*) {
+            .refreshed => |*tokens| tokens.deinit(allocator),
+            .failed => |*reason| reason.deinit(),
+        }
+        self.* = undefined;
+    }
+
+    /// Returns true for HTTP 404 with errcode `M_UNRECOGNIZED`, leaving `.failed.matrix_error` intact.
+    pub fn legacyAuthUnsupported(self: RefreshOutcome) bool {
+        return self == .failed and self.failed == .matrix_error and isUnrecognized(self.failed.matrix_error);
+    }
+};
+
+pub const RefreshOptions = struct {
+    scheme_policy: SchemePolicy = .https_only,
+    max_body_bytes: usize = default_max_refresh_bytes,
+    timeout: std.Io.Timeout = HttpClient.default_timeout,
+};
+
+pub const ParseRefreshResponseError = error{ InvalidRefreshResponse, ResponseTooLarge, OutOfMemory };
+pub const RefreshError = error{ Canceled, ConcurrencyUnavailable, OutOfMemory };
+
+const RawRefreshResponse = struct {
+    access_token: json.String,
+    refresh_token: JsonStringField = .absent,
+    expires_in_ms: JsonUnsignedField = .absent,
+};
+
+/// Parses a `POST /_matrix/client/v3/refresh` 200 response body into caller-owned `RefreshTokens`.
+/// Ignores unknown fields and rejects malformed shapes, duplicate keys, deep nesting and oversized input.
+/// Zeroes intermediate parser buffers that hold tokens; the caller still owns and must zero `body`.
+pub fn parseRefreshResponse(
+    allocator: std.mem.Allocator,
+    body: []const u8,
+    max_bytes: usize,
+) ParseRefreshResponseError!RefreshTokens {
+    if (body.len > max_bytes) return error.ResponseTooLarge;
+    if (body.len == 0) return error.InvalidRefreshResponse;
+
+    var zeroing: ZeroingAllocator = .{ .child = allocator };
+    const doc = json.parse(RawRefreshResponse, zeroing.allocator(), body) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return error.InvalidRefreshResponse,
+    };
+    defer doc.deinit();
+    const raw = doc.value;
+
+    if (!isValidToken(raw.access_token.bytes)) return error.InvalidRefreshResponse;
+    const raw_refresh: ?[]const u8 = switch (raw.refresh_token) {
+        .absent => null,
+        .valid => |token| if (isValidToken(token)) token else return error.InvalidRefreshResponse,
+        .invalid => return error.InvalidRefreshResponse,
+    };
+    const expires_in_ms: ?u64 = switch (raw.expires_in_ms) {
+        .absent => null,
+        .valid => |ms| ms,
+        .invalid => return error.InvalidRefreshResponse,
+    };
+
+    const access_token = try allocator.dupe(u8, raw.access_token.bytes);
+    errdefer freeSecret(allocator, access_token);
+    const refresh_token = if (raw_refresh) |token| try allocator.dupe(u8, token) else null;
+
+    return .{
+        .access_token = access_token,
+        .refresh_token = refresh_token,
+        .expires_in_ms = expires_in_ms,
+    };
+}
+
+/// Refreshes an access token via unauthenticated `POST <base_url>/_matrix/client/v3/refresh`.
+/// Validates the URL and refresh token before network I/O. Defaults to HTTPS-only; pass
+/// `.scheme_policy = .allow_loopback_http` for local loopback servers. Never retries and never follows redirects.
+/// Zeroes the serialized request and the response body before freeing them.
+/// Caller owns the returned `RefreshOutcome` and must call `deinit`.
+pub fn refresh(
+    client: *HttpClient,
+    allocator: std.mem.Allocator,
+    base_url: []const u8,
+    refresh_token: []const u8,
+    options: RefreshOptions,
+) RefreshError!RefreshOutcome {
+    return refreshWith(client, allocator, base_url, refresh_token, options);
+}
+
+fn writeRefreshRequestJson(refresh_token: []const u8, writer: *std.Io.Writer) std.json.Stringify.Error!void {
+    var w: std.json.Stringify = .{ .writer = writer };
+    try w.beginObject();
+    try w.objectField("refresh_token");
+    try w.write(refresh_token);
+    try w.endObject();
+}
+
+/// Sizes the buffer first so no reallocation leaves unzeroed secret copies behind.
+/// Free with `freeSecret`.
+fn serializeRefreshRequest(allocator: std.mem.Allocator, refresh_token: []const u8) std.mem.Allocator.Error![]u8 {
+    var counter: std.Io.Writer.Discarding = .init(&.{});
+    writeRefreshRequestJson(refresh_token, &counter.writer) catch unreachable;
+    const out = try allocator.alloc(u8, @intCast(counter.fullCount()));
+    var fixed: std.Io.Writer = .fixed(out);
+    writeRefreshRequestJson(refresh_token, &fixed) catch unreachable;
+    std.debug.assert(fixed.end == out.len);
+    return out;
+}
+
+fn refreshWith(
+    transport: anytype,
+    allocator: std.mem.Allocator,
+    base_url: []const u8,
+    refresh_token: []const u8,
+    options: RefreshOptions,
+) RefreshError!RefreshOutcome {
+    const target_url = endpointUrl(allocator, base_url, options.scheme_policy, refresh_path) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.InvalidBaseUrl => return .{ .failed = .invalid_base_url },
+        error.InsecureBaseUrl => return .{ .failed = .insecure_base_url },
+    };
+    defer allocator.free(target_url);
+    if (!isValidToken(refresh_token)) return .{ .failed = .invalid_refresh_token };
+
+    const body = try serializeRefreshRequest(allocator, refresh_token);
+    defer freeSecret(allocator, body);
+
+    var response_zeroing: ZeroingAllocator = .{ .child = allocator };
+    var response = transport.post(response_zeroing.allocator(), target_url, body, .{
+        .content_type = HttpClient.json_content_type,
+        .max_body_bytes = options.max_body_bytes,
+        .timeout = options.timeout,
+    }) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.Canceled => return error.Canceled,
+        error.ConcurrencyUnavailable => return error.ConcurrencyUnavailable,
+        error.ResponseTooLarge => return .{ .failed = .response_too_large },
+        else => return .{ .failed = .{ .transport = transport_error.map(err) } },
+    };
+    defer response.deinit(response_zeroing.allocator());
+
+    if (response.status != 200) return .{ .failed = try statusFailure(RefreshFailure, allocator, response) };
+
+    const tokens = parseRefreshResponse(allocator, response.body, options.max_body_bytes) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.ResponseTooLarge => return .{ .failed = .response_too_large },
+        error.InvalidRefreshResponse => return .{ .failed = .invalid_refresh_response },
+    };
+    return .{ .refreshed = tokens };
+}
+
 pub const SessionInit = struct {
     base_url: []const u8,
     scheme_policy: SchemePolicy = .https_only,
@@ -1259,6 +1459,29 @@ pub const SessionRequestOptions = struct {
 pub const SessionLogoutOptions = struct {
     max_body_bytes: usize = default_max_logout_bytes,
     timeout: std.Io.Timeout = HttpClient.default_timeout,
+};
+
+pub const SessionRefreshOptions = struct {
+    max_body_bytes: usize = default_max_refresh_bytes,
+    timeout: std.Io.Timeout = HttpClient.default_timeout,
+};
+
+pub const SessionRefreshOutcome = union(enum) {
+    refreshed,
+    failed: RefreshFailure,
+
+    pub fn deinit(self: *SessionRefreshOutcome) void {
+        switch (self.*) {
+            .refreshed => {},
+            .failed => |*reason| reason.deinit(),
+        }
+        self.* = undefined;
+    }
+
+    /// Returns true for HTTP 404 with errcode `M_UNRECOGNIZED`, leaving `.failed.matrix_error` intact.
+    pub fn legacyAuthUnsupported(self: SessionRefreshOutcome) bool {
+        return self == .failed and self.failed == .matrix_error and isUnrecognized(self.failed.matrix_error);
+    }
 };
 
 /// Caller-owned authenticated Matrix session bound to a normalized homeserver `base_url`.
@@ -1423,6 +1646,50 @@ pub const Session = struct {
             .max_body_bytes = options.max_body_bytes,
             .timeout = options.timeout,
         });
+    }
+
+    /// Refreshes this session in place via `POST /_matrix/client/v3/refresh`.
+    /// Must be called with the same `allocator` used to create `self`, and requires exclusive
+    /// access to `self` (do not run concurrently with `whoami`, `logout`, `logoutAll` or other readers).
+    /// On `.refreshed`, swaps the new tokens atomically, zeroes and frees the replaced token buffers
+    /// (invalidating previously borrowed token slices and by-value copies of `Session`), preserves the
+    /// previous `refresh_token` if omitted by the server, and updates `expires_in_ms` (clearing it if omitted).
+    /// On `.failed` or error, leaves `self` unchanged.
+    pub fn refresh(
+        self: *Session,
+        client: *HttpClient,
+        allocator: std.mem.Allocator,
+        options: SessionRefreshOptions,
+    ) RefreshError!SessionRefreshOutcome {
+        return self.refreshWith(client, allocator, options);
+    }
+
+    fn refreshWith(
+        self: *Session,
+        transport: anytype,
+        allocator: std.mem.Allocator,
+        options: SessionRefreshOptions,
+    ) RefreshError!SessionRefreshOutcome {
+        const current_refresh = self.refresh_token orelse return .{ .failed = .invalid_refresh_token };
+        const outcome = try auth.refreshWith(transport, allocator, self.base_url, current_refresh, .{
+            .scheme_policy = self.scheme_policy,
+            .max_body_bytes = options.max_body_bytes,
+            .timeout = options.timeout,
+        });
+        switch (outcome) {
+            .refreshed => |tokens| {
+                // Swap without allocating so rotation cannot fail after the server issued new tokens.
+                freeSecret(allocator, self.access_token);
+                self.access_token = tokens.access_token;
+                if (tokens.refresh_token) |new_refresh| {
+                    freeSecret(allocator, current_refresh);
+                    self.refresh_token = new_refresh;
+                }
+                self.expires_in_ms = tokens.expires_in_ms;
+                return .refreshed;
+            },
+            .failed => |reason| return .{ .failed = reason },
+        }
     }
 };
 
@@ -2559,7 +2826,7 @@ test "Session validates inputs, normalizes base_url, promotes LoginSession and d
 
 test "Session redacts tokens in format, zeroes secrets on deinit and cleans up on OOM" {
     const access = "synthetic_session_access_secret";
-    const refresh = "synthetic_session_refresh_secret";
+    const refresh_tok = "synthetic_session_refresh_secret";
 
     var backing: [1024]u8 = undefined;
     @memset(&backing, 0xaa);
@@ -2570,19 +2837,19 @@ test "Session redacts tokens in format, zeroes secrets on deinit and cleans up o
         .user_id = "@alice:example.org",
         .device_id = "SYNTHDEV",
         .access_token = access,
-        .refresh_token = refresh,
+        .refresh_token = refresh_tok,
         .expires_in_ms = 60000,
     });
     var fmt_buf: [256]u8 = undefined;
     const formatted = try std.fmt.bufPrint(&fmt_buf, "{f}", .{session});
     try std.testing.expect(std.mem.find(u8, formatted, access) == null);
-    try std.testing.expect(std.mem.find(u8, formatted, refresh) == null);
+    try std.testing.expect(std.mem.find(u8, formatted, refresh_tok) == null);
     try std.testing.expect(std.mem.find(u8, formatted, "access_token=[REDACTED]") != null);
     try std.testing.expect(std.mem.find(u8, formatted, "refresh_token=[REDACTED]") != null);
 
     session.deinit(fba.allocator());
     try std.testing.expect(std.mem.find(u8, &backing, access) == null);
-    try std.testing.expect(std.mem.find(u8, &backing, refresh) == null);
+    try std.testing.expect(std.mem.find(u8, &backing, refresh_tok) == null);
 
     var fail_index: usize = 0;
     while (true) : (fail_index += 1) {
@@ -2595,7 +2862,7 @@ test "Session redacts tokens in format, zeroes secrets on deinit and cleans up o
             .user_id = "@alice:example.org",
             .device_id = "SYNTHDEV",
             .access_token = access,
-            .refresh_token = refresh,
+            .refresh_token = refresh_tok,
             .expires_in_ms = 60000,
         })) |created| {
             var owned = created;
@@ -2608,6 +2875,367 @@ test "Session redacts tokens in format, zeroes secrets on deinit and cleans up o
         } else |err| {
             try std.testing.expectEqual(error.OutOfMemory, err);
             try std.testing.expect(failing.has_induced_failure);
+            try std.testing.expectEqual(failing.allocated_bytes, failing.freed_bytes);
+            try std.testing.expectEqual(failing.allocations, failing.deallocations);
+        }
+    }
+}
+
+const minimal_refresh_response = "{\"access_token\":\"synthetic_tok_access_v2\"}";
+const full_refresh_response =
+    \\{"access_token":"synthetic_tok_access_v2","refresh_token":"synthetic_tok_refresh_v2","expires_in_ms":120000,"org.example.extra":{"k":[1]}}
+;
+
+test "parseRefreshResponse decodes minimal and full responses and zeroes/redacts tokens" {
+    const allocator = std.testing.allocator;
+    {
+        var tokens = try parseRefreshResponse(allocator, minimal_refresh_response, default_max_refresh_bytes);
+        defer tokens.deinit(allocator);
+        try std.testing.expectEqualStrings("synthetic_tok_access_v2", tokens.access_token);
+        try std.testing.expect(tokens.refresh_token == null);
+        try std.testing.expect(tokens.expires_in_ms == null);
+    }
+    {
+        var tokens = try parseRefreshResponse(allocator, full_refresh_response, default_max_refresh_bytes);
+        defer tokens.deinit(allocator);
+        try std.testing.expectEqualStrings("synthetic_tok_access_v2", tokens.access_token);
+        try std.testing.expectEqualStrings("synthetic_tok_refresh_v2", tokens.refresh_token.?);
+        try std.testing.expectEqual(@as(?u64, 120000), tokens.expires_in_ms);
+
+        var fmt_buf: [256]u8 = undefined;
+        const formatted = try std.fmt.bufPrint(&fmt_buf, "{f}", .{tokens});
+        try std.testing.expect(std.mem.find(u8, formatted, "synthetic_tok_access_v2") == null);
+        try std.testing.expect(std.mem.find(u8, formatted, "synthetic_tok_refresh_v2") == null);
+        try std.testing.expect(std.mem.find(u8, formatted, "access_token=[REDACTED]") != null);
+        try std.testing.expect(std.mem.find(u8, formatted, "refresh_token=[REDACTED]") != null);
+    }
+    {
+        const access = "synthetic_refresh_wipe_access_01";
+        const refresh_tok = "synthetic_refresh_wipe_refresh_02";
+        var backing: [2048]u8 = undefined;
+        @memset(&backing, 0xaa);
+        var fba = std.heap.FixedBufferAllocator.init(&backing);
+        var tokens = try parseRefreshResponse(
+            fba.allocator(),
+            "{\"access_token\":\"" ++ access ++ "\",\"refresh_token\":\"" ++ refresh_tok ++ "\"}",
+            default_max_refresh_bytes,
+        );
+        tokens.deinit(fba.allocator());
+        try std.testing.expect(std.mem.find(u8, &backing, access) == null);
+        try std.testing.expect(std.mem.find(u8, &backing, refresh_tok) == null);
+    }
+}
+
+test "parseRefreshResponse rejects malformed, oversized and unsafe responses" {
+    const allocator = std.testing.allocator;
+    try std.testing.expectError(error.ResponseTooLarge, parseRefreshResponse(allocator, minimal_refresh_response, 10));
+
+    const deep = @as([140]u8, @splat('[')) ++ @as([140]u8, @splat(']'));
+    const prefix = "{\"access_token\":\"t\"";
+    for ([_][]const u8{
+        "",
+        "  ",
+        "{",
+        "[]",
+        "null",
+        "{}",
+        minimal_refresh_response ++ " trailing",
+        "{\"refresh_token\":\"r\"}",
+        "{\"access_token\":null}",
+        "{\"access_token\":\"\"}",
+        "{\"access_token\":1}",
+        "{\"access_token\":\"t\\r\\nX: 1\"}",
+        "{\"access_token\":\"t ok\"}",
+        "{\"access_token\":\"t\\u007f\"}",
+        "{\"access_token\":\"tok é\"}",
+        prefix ++ ",\"access_token\":\"t2\"}",
+        prefix ++ ",\"refresh_token\":null}",
+        prefix ++ ",\"refresh_token\":\"\"}",
+        prefix ++ ",\"refresh_token\":1}",
+        prefix ++ ",\"refresh_token\":\"r \"}",
+        prefix ++ ",\"refresh_token\":\"r\\n\"}",
+        prefix ++ ",\"expires_in_ms\":-1}",
+        prefix ++ ",\"expires_in_ms\":-0}",
+        prefix ++ ",\"expires_in_ms\":1.5}",
+        prefix ++ ",\"expires_in_ms\":1e3}",
+        prefix ++ ",\"expires_in_ms\":18446744073709551616}",
+        prefix ++ ",\"expires_in_ms\":\"1000\"}",
+        prefix ++ ",\"expires_in_ms\":true}",
+        prefix ++ ",\"expires_in_ms\":null}",
+        prefix ++ ",\"extra\":{\"a\":1,\"a\":2}}",
+        prefix ++ ",\"extra\":" ++ deep ++ "}",
+    }) |bad| {
+        try std.testing.expectError(error.InvalidRefreshResponse, parseRefreshResponse(allocator, bad, default_max_refresh_bytes));
+    }
+}
+
+test "refresh validates URL and token before I/O, sends JSON POST without headers or retries, and wipes buffers" {
+    {
+        var stub: StubTransport = .{ .result = .{ .err = error.ConnectionFailed } };
+        const cases = [_]struct { url: []const u8, token: []const u8, policy: SchemePolicy, expected: std.meta.Tag(RefreshFailure) }{
+            .{ .url = "not-a-url", .token = "synthetic_ref", .policy = .https_only, .expected = .invalid_base_url },
+            .{ .url = "http://127.0.0.1:8008", .token = "synthetic_ref", .policy = .https_only, .expected = .insecure_base_url },
+            .{ .url = "http://hs.example.org", .token = "synthetic_ref", .policy = .allow_loopback_http, .expected = .insecure_base_url },
+            .{ .url = "https://hs.example.org", .token = "", .policy = .https_only, .expected = .invalid_refresh_token },
+            .{ .url = "https://hs.example.org", .token = "bad\ntok", .policy = .https_only, .expected = .invalid_refresh_token },
+            .{ .url = "https://hs.example.org", .token = "bad tok", .policy = .https_only, .expected = .invalid_refresh_token },
+        };
+        for (cases) |c| {
+            var outcome = try refreshWith(&stub, std.testing.allocator, c.url, c.token, .{ .scheme_policy = c.policy });
+            defer outcome.deinit(std.testing.allocator);
+            try std.testing.expect(outcome == .failed);
+            try std.testing.expectEqual(c.expected, std.meta.activeTag(outcome.failed));
+        }
+        try std.testing.expectEqual(@as(usize, 0), stub.post_calls);
+    }
+
+    const deadline = std.Io.Timeout.toDeadline(.{ .duration = .{ .raw = .fromSeconds(5), .clock = .awake } }, std.testing.io);
+    {
+        var stub: StubTransport = .{
+            .expected_url = "https://matrix.example.org:8448/Sub/Path/_matrix/client/v3/refresh",
+            .result = .{ .ok = .{ .status = 200, .body = full_refresh_response } },
+        };
+        var outcome = try refreshWith(&stub, std.testing.allocator, "HTTPS://Matrix.Example.Org:8448/Sub/Path/", "synthetic_tok_refresh", .{
+            .max_body_bytes = 4096,
+            .timeout = deadline,
+        });
+        defer outcome.deinit(std.testing.allocator);
+        try std.testing.expect(outcome == .refreshed);
+        try std.testing.expectEqualStrings("synthetic_tok_access_v2", outcome.refreshed.access_token);
+        try std.testing.expectEqualStrings("synthetic_tok_refresh_v2", outcome.refreshed.refresh_token.?);
+        try std.testing.expectEqual(@as(usize, 1), stub.post_calls);
+        try std.testing.expectEqualStrings(HttpClient.json_content_type, stub.observed_content_type.?);
+        try std.testing.expectEqualStrings("{\"refresh_token\":\"synthetic_tok_refresh\"}", stub.sentBody());
+        try std.testing.expectEqual(@as(usize, 0), stub.observed_headers_len.?);
+        try std.testing.expectEqual(@as(usize, 4096), stub.observed_max_bytes.?);
+        try std.testing.expect(std.meta.eql(deadline, stub.observed_timeout.?));
+        try std.testing.expect(stub.observed_redirects == null and stub.observed_retry == null);
+    }
+
+    // Request and response secret buffers are zeroed even on failure.
+    {
+        const req_secret = "synthetic_refresh_req_secret_wipe";
+        const resp_secret = "synthetic_refresh_resp_secret_wipe";
+        var backing: [2048]u8 = undefined;
+        @memset(&backing, 0xaa);
+        var fba = std.heap.FixedBufferAllocator.init(&backing);
+        var stub: StubTransport = .{
+            .expected_url = "https://hs.example.org/_matrix/client/v3/refresh",
+            .result = .{ .ok = .{ .status = 200, .body = "{\"access_token\":\"" ++ resp_secret ++ "\",\"expires_in_ms\":-1}" } },
+        };
+        var outcome = try refreshWith(&stub, fba.allocator(), "https://hs.example.org", req_secret, .{});
+        defer outcome.deinit(fba.allocator());
+        try std.testing.expect(outcome == .failed and outcome.failed == .invalid_refresh_response);
+        try std.testing.expect(std.mem.find(u8, &backing, req_secret) == null);
+        try std.testing.expect(std.mem.find(u8, &backing, resp_secret) == null);
+    }
+}
+
+test "refresh classifies Matrix errors, legacy unsupported, transport failures and OOM" {
+    const Expect = union(enum) { matrix: struct { status: u16, errcode: []const u8 }, status: u16, tag: std.meta.Tag(RefreshFailure) };
+    const cases = [_]struct { status: u16, body: []const u8, expect: Expect }{
+        .{ .status = 401, .body = "{\"errcode\":\"M_UNKNOWN_TOKEN\",\"error\":\"Invalid refresh token\"}", .expect = .{ .matrix = .{ .status = 401, .errcode = "M_UNKNOWN_TOKEN" } } },
+        .{ .status = 404, .body = "{\"errcode\":\"M_UNRECOGNIZED\",\"error\":\"OAuth only\"}", .expect = .{ .matrix = .{ .status = 404, .errcode = "M_UNRECOGNIZED" } } },
+        .{ .status = 429, .body = "{\"errcode\":\"M_LIMIT_EXCEEDED\",\"error\":\"Slow\",\"retry_after_ms\":10}", .expect = .{ .matrix = .{ .status = 429, .errcode = "M_LIMIT_EXCEEDED" } } },
+        .{ .status = 302, .body = "{\"errcode\":\"M_UNKNOWN\",\"error\":\"moved\"}", .expect = .{ .status = 302 } },
+        .{ .status = 502, .body = "Bad Gateway", .expect = .{ .status = 502 } },
+        .{ .status = 200, .body = "", .expect = .{ .tag = .invalid_refresh_response } },
+    };
+    for (cases) |c| {
+        var stub: StubTransport = .{
+            .expected_url = "https://hs.example.org/_matrix/client/v3/refresh",
+            .result = .{ .ok = .{ .status = c.status, .body = c.body } },
+        };
+        var outcome = try refreshWith(&stub, std.testing.allocator, "https://hs.example.org", "synthetic_ref", .{});
+        defer outcome.deinit(std.testing.allocator);
+        try std.testing.expect(outcome == .failed);
+        switch (c.expect) {
+            .matrix => |m| {
+                try std.testing.expect(outcome.failed == .matrix_error);
+                try std.testing.expectEqual(m.status, outcome.failed.matrix_error.value.status);
+                try std.testing.expectEqualStrings(m.errcode, outcome.failed.matrix_error.value.errcode);
+                try std.testing.expectEqual(m.status == 404, outcome.legacyAuthUnsupported());
+            },
+            .status => |status| {
+                try std.testing.expect(outcome.failed == .http_status);
+                try std.testing.expectEqual(status, outcome.failed.http_status);
+            },
+            .tag => |tag| try std.testing.expectEqual(tag, std.meta.activeTag(outcome.failed)),
+        }
+    }
+
+    for ([_]HttpClient.Error{ error.Canceled, error.ConcurrencyUnavailable }) |err| {
+        var stub: StubTransport = .{
+            .expected_url = "https://hs.example.org/_matrix/client/v3/refresh",
+            .result = .{ .err = err },
+        };
+        try std.testing.expectError(err, refreshWith(&stub, std.testing.allocator, "https://hs.example.org", "synthetic_ref", .{}));
+    }
+
+    var fail_index: usize = 0;
+    while (true) : (fail_index += 1) {
+        var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{
+            .fail_index = fail_index,
+            .resize_fail_index = 0,
+        });
+        var stub: StubTransport = .{
+            .expected_url = "https://hs.example.org/_matrix/client/v3/refresh",
+            .result = .{ .ok = .{ .status = 200, .body = full_refresh_response } },
+        };
+        if (refreshWith(&stub, failing.allocator(), "https://hs.example.org", "synthetic_ref", .{})) |outcome| {
+            var owned = outcome;
+            owned.deinit(failing.allocator());
+            try std.testing.expect(!failing.has_induced_failure);
+            try std.testing.expectEqual(failing.allocated_bytes, failing.freed_bytes);
+            try std.testing.expectEqual(failing.allocations, failing.deallocations);
+            try std.testing.expect(fail_index > 0);
+            break;
+        } else |err| {
+            try std.testing.expectEqual(error.OutOfMemory, err);
+            try std.testing.expect(failing.has_induced_failure);
+            try std.testing.expectEqual(failing.allocated_bytes, failing.freed_bytes);
+            try std.testing.expectEqual(failing.allocations, failing.deallocations);
+        }
+    }
+}
+
+test "Session.refresh rotates tokens atomically, zeroes replaced secrets and preserves session on failure" {
+    const allocator = std.testing.allocator;
+
+    // Session without refresh_token fails locally before I/O.
+    {
+        var session = try Session.init(allocator, .{
+            .base_url = "https://hs.example.org",
+            .user_id = "@alice:example.org",
+            .access_token = "synthetic_access_v1",
+        });
+        defer session.deinit(allocator);
+        var stub: StubTransport = .{ .result = .{ .err = error.ConnectionFailed } };
+        var outcome = try session.refreshWith(&stub, allocator, .{});
+        defer outcome.deinit();
+        try std.testing.expect(outcome == .failed and outcome.failed == .invalid_refresh_token);
+        try std.testing.expectEqual(@as(usize, 0), stub.post_calls);
+    }
+
+    // Rotation replaces access_token + refresh_token + expires_in_ms and zeroes replaced secrets.
+    {
+        const old_access = "synthetic_old_access_wipe_01";
+        const old_refresh = "synthetic_old_refresh_wipe_02";
+        var backing: [4096]u8 = undefined;
+        @memset(&backing, 0xaa);
+        var fba = std.heap.FixedBufferAllocator.init(&backing);
+
+        var session = try Session.init(fba.allocator(), .{
+            .base_url = "https://hs.example.org/Sub/",
+            .user_id = "@alice:example.org",
+            .device_id = "SYNTHDEV",
+            .access_token = old_access,
+            .refresh_token = old_refresh,
+            .expires_in_ms = 60000,
+        });
+        var stub: StubTransport = .{
+            .expected_url = "https://hs.example.org/Sub/_matrix/client/v3/refresh",
+            .result = .{ .ok = .{ .status = 200, .body = full_refresh_response } },
+        };
+        var outcome = try session.refreshWith(&stub, fba.allocator(), .{});
+        defer outcome.deinit();
+        try std.testing.expect(outcome == .refreshed);
+        try std.testing.expectEqualStrings("synthetic_tok_access_v2", session.access_token);
+        try std.testing.expectEqualStrings("synthetic_tok_refresh_v2", session.refresh_token.?);
+        try std.testing.expectEqual(@as(?u64, 120000), session.expires_in_ms);
+        try std.testing.expect(std.mem.find(u8, &backing, old_access) == null);
+        try std.testing.expect(std.mem.find(u8, &backing, old_refresh) == null);
+        session.deinit(fba.allocator());
+    }
+
+    // Omitted refresh_token preserves previous refresh_token; omitted expires_in_ms clears expiry.
+    {
+        var session = try Session.init(allocator, .{
+            .base_url = "https://hs.example.org",
+            .user_id = "@alice:example.org",
+            .device_id = "SYNTHDEV",
+            .access_token = "synthetic_access_v1",
+            .refresh_token = "synthetic_refresh_reusable",
+            .expires_in_ms = 60000,
+        });
+        defer session.deinit(allocator);
+        var stub: StubTransport = .{
+            .expected_url = "https://hs.example.org/_matrix/client/v3/refresh",
+            .result = .{ .ok = .{ .status = 200, .body = minimal_refresh_response } },
+        };
+        var outcome = try session.refreshWith(&stub, allocator, .{});
+        defer outcome.deinit();
+        try std.testing.expect(outcome == .refreshed);
+        try std.testing.expectEqualStrings("synthetic_tok_access_v2", session.access_token);
+        try std.testing.expectEqualStrings("synthetic_refresh_reusable", session.refresh_token.?);
+        try std.testing.expect(session.expires_in_ms == null);
+    }
+
+    // Failure leaves session intact and reports legacyAuthUnsupported when 404 M_UNRECOGNIZED.
+    {
+        var session = try Session.init(allocator, .{
+            .base_url = "https://hs.example.org",
+            .user_id = "@alice:example.org",
+            .device_id = "SYNTHDEV",
+            .access_token = "synthetic_access_v1",
+            .refresh_token = "synthetic_refresh_v1",
+            .expires_in_ms = 60000,
+        });
+        defer session.deinit(allocator);
+        var stub: StubTransport = .{
+            .expected_url = "https://hs.example.org/_matrix/client/v3/refresh",
+            .result = .{ .ok = .{ .status = 404, .body = "{\"errcode\":\"M_UNRECOGNIZED\",\"error\":\"OAuth only\"}" } },
+        };
+        var outcome = try session.refreshWith(&stub, allocator, .{});
+        defer outcome.deinit();
+        try std.testing.expect(outcome == .failed);
+        try std.testing.expect(outcome.legacyAuthUnsupported());
+        try std.testing.expectEqualStrings("synthetic_access_v1", session.access_token);
+        try std.testing.expectEqualStrings("synthetic_refresh_v1", session.refresh_token.?);
+        try std.testing.expectEqual(@as(?u64, 60000), session.expires_in_ms);
+    }
+
+    // OOM sweep keeps session intact on every allocation failure and matches init/refresh/deinit allocator.
+    var offset: usize = 0;
+    while (true) : (offset += 1) {
+        var failing = std.testing.FailingAllocator.init(allocator, .{
+            .fail_index = std.math.maxInt(usize),
+            .resize_fail_index = std.math.maxInt(usize),
+        });
+        var session = try Session.init(failing.allocator(), .{
+            .base_url = "https://hs.example.org",
+            .user_id = "@alice:example.org",
+            .device_id = "SYNTHDEV",
+            .access_token = "synthetic_access_v1",
+            .refresh_token = "synthetic_refresh_v1",
+            .expires_in_ms = 60000,
+        });
+        failing.fail_index = failing.allocations + offset;
+        failing.resize_fail_index = 0;
+
+        var stub: StubTransport = .{
+            .expected_url = "https://hs.example.org/_matrix/client/v3/refresh",
+            .result = .{ .ok = .{ .status = 200, .body = full_refresh_response } },
+        };
+        if (session.refreshWith(&stub, failing.allocator(), .{})) |outcome| {
+            var owned = outcome;
+            try std.testing.expect(owned == .refreshed);
+            owned.deinit();
+            try std.testing.expect(!failing.has_induced_failure);
+            try std.testing.expectEqualStrings("synthetic_tok_access_v2", session.access_token);
+            try std.testing.expectEqualStrings("synthetic_tok_refresh_v2", session.refresh_token.?);
+            session.deinit(failing.allocator());
+            try std.testing.expectEqual(failing.allocated_bytes, failing.freed_bytes);
+            try std.testing.expectEqual(failing.allocations, failing.deallocations);
+            try std.testing.expect(offset > 0);
+            break;
+        } else |err| {
+            try std.testing.expectEqual(error.OutOfMemory, err);
+            try std.testing.expect(failing.has_induced_failure);
+            try std.testing.expectEqualStrings("synthetic_access_v1", session.access_token);
+            try std.testing.expectEqualStrings("synthetic_refresh_v1", session.refresh_token.?);
+            try std.testing.expectEqual(@as(?u64, 60000), session.expires_in_ms);
+            session.deinit(failing.allocator());
             try std.testing.expectEqual(failing.allocated_bytes, failing.freed_bytes);
             try std.testing.expectEqual(failing.allocations, failing.deallocations);
         }

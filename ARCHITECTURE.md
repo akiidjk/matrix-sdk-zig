@@ -1,6 +1,6 @@
 # SDK architecture
 
-M1 provides offline protocol types. M2 adds the reusable HTTP GET transport (`HttpClient`), opt-in bounded retry policy (`RetryPolicy`) and homeserver discovery (`discovery`). M3 adds HTTP POST, validated custom headers, legacy login flow discovery, password/token login submission, authenticated `whoami`, `logout`/`logout/all` and validated `Session` handles (`auth`). Refresh, OAuth, SSO and stateful account clients remain planned. See [principles](docs/philosophy.md) and [ADR 1](docs/adr/001-boundaries.md).
+M1 provides offline protocol types. M2 adds the reusable HTTP GET transport (`HttpClient`), opt-in bounded retry policy (`RetryPolicy`) and homeserver discovery (`discovery`). M3 adds HTTP POST, validated custom headers, legacy login flow discovery, password/token login submission, token refresh, authenticated `whoami`, `logout`/`logout/all` and validated `Session` handles (`auth`). OAuth, SSO and stateful account clients remain planned. See [principles](docs/philosophy.md) and [ADR 1](docs/adr/001-boundaries.md).
 
 ## Public layers
 

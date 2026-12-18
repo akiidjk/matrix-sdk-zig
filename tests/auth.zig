@@ -1425,3 +1425,244 @@ test "whoami and logout clean up after every allocation failure" {
         }
     }
 }
+
+const refresh_fixture = @embedFile("fixtures/refresh_response.json");
+
+fn refreshHandler(_: std.Io, target: []const u8, w: *std.Io.Writer, state: *TestServer) !bool {
+    if (std.mem.endsWith(u8, target, "/_matrix/client/v3/account/whoami")) {
+        if (!std.mem.eql(u8, state.lastMethod(), "GET")) return error.UnexpectedMethod;
+        if (std.mem.eql(u8, state.lastHeader("authorization") orelse "", "Bearer synthetic_tok_access_v2")) {
+            return TestServer.replyJson(w, "200 OK", whoami_fixture);
+        }
+        return TestServer.replyJson(w, "401 Unauthorized", "{\"errcode\":\"M_UNKNOWN_TOKEN\",\"error\":\"Expired token\"}");
+    }
+    if (!std.mem.eql(u8, state.lastMethod(), "POST")) return error.UnexpectedMethod;
+    const path = std.mem.cutSuffix(u8, target, "/_matrix/client/v3/refresh") orelse return error.UnexpectedTarget;
+    if (std.mem.eql(u8, path, "") or std.mem.eql(u8, path, "/Synapse/Local")) {
+        if (!std.mem.eql(u8, state.lastBody(), "{\"refresh_token\":\"synthetic_tok_refresh\"}")) {
+            return TestServer.replyJson(w, "401 Unauthorized", "{\"errcode\":\"M_UNKNOWN_TOKEN\",\"error\":\"Invalid refresh token\"}");
+        }
+        return TestServer.replyJson(w, "200 OK", refresh_fixture);
+    }
+    if (std.mem.eql(u8, path, "/keep-refresh")) {
+        return TestServer.replyJson(w, "200 OK", "{\"access_token\":\"synthetic_tok_access_v3\"}");
+    }
+    if (std.mem.eql(u8, path, "/redirect")) {
+        try w.writeAll("HTTP/1.1 302 Found\r\nLocation: /_matrix/client/v3/refresh\r\nContent-Length: 0\r\n\r\n");
+        return true;
+    }
+    if (std.mem.eql(u8, path, "/limited")) {
+        return TestServer.replyJson(w, "429 Too Many Requests", "{\"errcode\":\"M_LIMIT_EXCEEDED\",\"error\":\"Slow\",\"retry_after_ms\":0}");
+    }
+    if (std.mem.eql(u8, path, "/unrecognized")) {
+        return TestServer.replyJson(w, "404 Not Found", "{\"errcode\":\"M_UNRECOGNIZED\",\"error\":\"OAuth only\"}");
+    }
+    if (std.mem.eql(u8, path, "/malformed")) {
+        return TestServer.replyJson(w, "200 OK", "{\"refresh_token\":\"only\"}");
+    }
+    return error.UnexpectedTarget;
+}
+
+test "refresh and Session.refresh rotate tokens over loopback HTTP, enforce HTTPS default and use rotated token" {
+    const io = std.testing.io;
+    const allocator = std.testing.allocator;
+    var server: TestServer = undefined;
+    try server.start(io, refreshHandler);
+    defer server.deinit();
+    var client = matrix.HttpClient.init(allocator, io);
+    defer client.deinit();
+    var url_buf: [128]u8 = undefined;
+
+    // Default HTTPS-only policy rejects loopback HTTP before connecting.
+    {
+        var outcome = try auth.refresh(&client, allocator, try server.url(&url_buf, ""), "synthetic_tok_refresh", .{});
+        defer outcome.deinit(allocator);
+        try std.testing.expect(outcome == .failed and outcome.failed == .insecure_base_url);
+        try std.testing.expectEqual(@as(usize, 0), server.accepted.load(.acquire));
+    }
+
+    var login_session = try auth.parseLoginResponse(allocator, login_fixture, auth.default_max_login_response_bytes);
+    defer login_session.deinit(allocator);
+
+    var session = try auth.Session.fromLogin(allocator, try server.url(&url_buf, "/Synapse/Local/"), .allow_loopback_http, login_session);
+    defer session.deinit(allocator);
+
+    {
+        server.requests.store(0, .release);
+        var outcome = try session.refresh(&client, allocator, .{});
+        defer outcome.deinit();
+        try std.testing.expect(outcome == .refreshed);
+        try std.testing.expectEqual(@as(usize, 1), server.requests.load(.acquire));
+        try std.testing.expectEqualStrings("POST", server.lastMethod());
+        try std.testing.expectEqualStrings("/Synapse/Local/_matrix/client/v3/refresh", server.lastTarget());
+        try std.testing.expectEqualStrings("application/json", server.lastHeader("content-type").?);
+        try std.testing.expect(server.lastHeader("authorization") == null);
+        try std.testing.expectEqualStrings("{\"refresh_token\":\"synthetic_tok_refresh\"}", server.lastBody());
+        try std.testing.expectEqualStrings("synthetic_tok_access_v2", session.access_token);
+        try std.testing.expectEqualStrings("synthetic_tok_refresh_v2", session.refresh_token.?);
+        try std.testing.expectEqual(@as(?u64, 120000), session.expires_in_ms);
+    }
+
+    // Subsequent whoami uses the newly rotated access_token.
+    {
+        var who = try session.whoami(&client, allocator, .{});
+        defer who.deinit(allocator);
+        try std.testing.expect(who == .authenticated);
+        try std.testing.expectEqualStrings("Bearer synthetic_tok_access_v2", server.lastHeader("authorization").?);
+    }
+
+    // Omitted refresh_token preserves previous refresh token and clears expires_in_ms.
+    {
+        var keep = try auth.Session.init(allocator, .{
+            .base_url = try server.url(&url_buf, "/keep-refresh"),
+            .scheme_policy = .allow_loopback_http,
+            .user_id = "@alice:example.org",
+            .device_id = "SYNTHDEV",
+            .access_token = "synthetic_tok_access",
+            .refresh_token = "synthetic_tok_keep",
+            .expires_in_ms = 60000,
+        });
+        defer keep.deinit(allocator);
+        var outcome = try keep.refresh(&client, allocator, .{});
+        defer outcome.deinit();
+        try std.testing.expect(outcome == .refreshed);
+        try std.testing.expectEqualStrings("synthetic_tok_access_v3", keep.access_token);
+        try std.testing.expectEqualStrings("synthetic_tok_keep", keep.refresh_token.?);
+        try std.testing.expect(keep.expires_in_ms == null);
+    }
+
+    // Failed Session.refresh over loopback HTTP leaves session tokens and expiry untouched.
+    {
+        var intact = try auth.Session.init(allocator, .{
+            .base_url = try server.url(&url_buf, "/unrecognized"),
+            .scheme_policy = .allow_loopback_http,
+            .user_id = "@alice:example.org",
+            .device_id = "SYNTHDEV",
+            .access_token = "synthetic_tok_access",
+            .refresh_token = "synthetic_tok_refresh",
+            .expires_in_ms = 60000,
+        });
+        defer intact.deinit(allocator);
+        var outcome = try intact.refresh(&client, allocator, .{});
+        defer outcome.deinit();
+        try std.testing.expect(outcome.legacyAuthUnsupported());
+        try std.testing.expectEqualStrings("synthetic_tok_access", intact.access_token);
+        try std.testing.expectEqualStrings("synthetic_tok_refresh", intact.refresh_token.?);
+        try std.testing.expectEqual(@as(?u64, 60000), intact.expires_in_ms);
+    }
+}
+
+test "refresh classifies errors, rejects redirects and retries, enforces timeout/cancellation and cleans up on OOM" {
+    const io = std.testing.io;
+    const allocator = std.testing.allocator;
+    var server: TestServer = undefined;
+    try server.start(io, refreshHandler);
+    defer server.deinit();
+    var client = matrix.HttpClient.init(allocator, io);
+    defer client.deinit();
+    var url_buf: [128]u8 = undefined;
+
+    {
+        var outcome = try auth.refresh(&client, allocator, try server.url(&url_buf, ""), "synthetic_wrong_refresh", .{
+            .scheme_policy = .allow_loopback_http,
+        });
+        defer outcome.deinit(allocator);
+        try std.testing.expect(outcome == .failed and outcome.failed == .matrix_error);
+        try std.testing.expectEqual(@as(u16, 401), outcome.failed.matrix_error.value.status);
+        try std.testing.expectEqualStrings("M_UNKNOWN_TOKEN", outcome.failed.matrix_error.value.errcode);
+    }
+    {
+        server.requests.store(0, .release);
+        var outcome = try auth.refresh(&client, allocator, try server.url(&url_buf, "/redirect"), "synthetic_tok_refresh", .{
+            .scheme_policy = .allow_loopback_http,
+        });
+        defer outcome.deinit(allocator);
+        try std.testing.expect(outcome == .failed and outcome.failed == .http_status and outcome.failed.http_status == 302);
+        try std.testing.expectEqual(@as(usize, 1), server.requests.load(.acquire));
+    }
+    {
+        server.requests.store(0, .release);
+        var outcome = try auth.refresh(&client, allocator, try server.url(&url_buf, "/limited"), "synthetic_tok_refresh", .{
+            .scheme_policy = .allow_loopback_http,
+        });
+        defer outcome.deinit(allocator);
+        try std.testing.expect(outcome == .failed and outcome.failed == .matrix_error);
+        try std.testing.expectEqual(@as(u16, 429), outcome.failed.matrix_error.value.status);
+        try std.testing.expectEqual(@as(usize, 1), server.requests.load(.acquire));
+    }
+    {
+        var outcome = try auth.refresh(&client, allocator, try server.url(&url_buf, "/unrecognized"), "synthetic_tok_refresh", .{
+            .scheme_policy = .allow_loopback_http,
+        });
+        defer outcome.deinit(allocator);
+        try std.testing.expect(outcome.legacyAuthUnsupported());
+    }
+    {
+        var outcome = try auth.refresh(&client, allocator, try server.url(&url_buf, "/malformed"), "synthetic_tok_refresh", .{
+            .scheme_policy = .allow_loopback_http,
+        });
+        defer outcome.deinit(allocator);
+        try std.testing.expect(outcome == .failed and outcome.failed == .invalid_refresh_response);
+    }
+    {
+        var outcome = try auth.refresh(&client, allocator, try server.url(&url_buf, ""), "synthetic_tok_refresh", .{
+            .scheme_policy = .allow_loopback_http,
+            .max_body_bytes = 12,
+        });
+        defer outcome.deinit(allocator);
+        try std.testing.expect(outcome == .failed and outcome.failed == .response_too_large);
+    }
+
+    // OOM sweep on live loopback refresh.
+    const ok_url = try server.url(&url_buf, "");
+    var fail_index: usize = 0;
+    while (true) : (fail_index += 1) {
+        var failing = std.testing.FailingAllocator.init(allocator, .{ .fail_index = fail_index, .resize_fail_index = 0 });
+        if (auth.refresh(&client, failing.allocator(), ok_url, "synthetic_tok_refresh", .{ .scheme_policy = .allow_loopback_http })) |outcome| {
+            var owned = outcome;
+            owned.deinit(failing.allocator());
+            try std.testing.expect(!failing.has_induced_failure);
+            try std.testing.expectEqual(failing.allocated_bytes, failing.freed_bytes);
+            try std.testing.expectEqual(failing.allocations, failing.deallocations);
+            try std.testing.expect(fail_index > 0);
+            break;
+        } else |err| {
+            try std.testing.expectEqual(error.OutOfMemory, err);
+            try std.testing.expect(failing.has_induced_failure);
+            try std.testing.expectEqual(failing.allocated_bytes, failing.freed_bytes);
+            try std.testing.expectEqual(failing.allocations, failing.deallocations);
+        }
+    }
+
+    // Timeout and external cancellation.
+    const stallHandler = struct {
+        fn handle(_: std.Io, _: []const u8, _: *std.Io.Writer, state: *TestServer) !bool {
+            state.stall();
+            return false;
+        }
+    }.handle;
+    var stall_server: TestServer = undefined;
+    try stall_server.start(io, stallHandler);
+    defer stall_server.deinit();
+    const stall_url = try stall_server.url(&url_buf, "");
+
+    {
+        var outcome = try auth.refresh(&client, allocator, stall_url, "synthetic_tok_refresh", .{
+            .scheme_policy = .allow_loopback_http,
+            .timeout = .{ .duration = .{ .raw = .fromMilliseconds(150), .clock = .awake } },
+        });
+        defer outcome.deinit(allocator);
+        try std.testing.expect(outcome == .failed and outcome.failed == .transport);
+        try std.testing.expectEqual(auth.TransportFailure.timeout, outcome.failed.transport);
+    }
+    try stall_server.releaseStall();
+
+    const Runner = struct {
+        fn run(c: *matrix.HttpClient, alloc: std.mem.Allocator, base: []const u8) auth.RefreshError!auth.RefreshOutcome {
+            return auth.refresh(c, alloc, base, "synthetic_tok_refresh", .{ .scheme_policy = .allow_loopback_http, .timeout = .none });
+        }
+    };
+    var future = try io.concurrent(Runner.run, .{ &client, allocator, stall_url });
+    try stall_server.expectCanceledAfterStall(&future, allocator);
+    try stall_server.releaseStall();
+}
