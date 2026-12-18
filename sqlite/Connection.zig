@@ -127,9 +127,10 @@ pub const Statement = struct {
         while (try self.step()) {}
     }
 
-    /// Releases the read lock held by unfinished rows.
+    /// Releases borrowed parameters and the read lock held by unfinished rows.
     pub fn reset(self: Statement) void {
         _ = c.sqlite3_reset(self.stmt); // Repeats the error of the last step.
+        _ = c.sqlite3_clear_bindings(self.stmt);
     }
 
     /// Returns `error.Corrupt` when the column has another type.
@@ -193,6 +194,17 @@ test "values round trip, including NUL bytes and empty blobs" {
     try std.testing.expect(try select.step());
     try std.testing.expectEqualStrings("", try select.blob(1));
     try std.testing.expect(!try select.step());
+}
+
+test "reset releases borrowed blobs" {
+    var connection = try open(":memory:", .{});
+    defer connection.close();
+    var select = try connection.prepare("SELECT ?");
+    defer select.deinit();
+    try select.bind(&.{.{ .blob = "borrowed" }});
+    select.reset();
+    try std.testing.expect(try select.step());
+    try std.testing.expect(try select.optionalBlob(0) == null);
 }
 
 test "errors are classified and rollback is always safe" {

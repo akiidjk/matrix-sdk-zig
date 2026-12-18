@@ -33,6 +33,7 @@ pub extern fn sqlite3_prepare_v2(db: *Db, sql: [*]const u8, len: c_int, stmt: *?
 pub extern fn sqlite3_finalize(stmt: *Stmt) c_int;
 pub extern fn sqlite3_step(stmt: *Stmt) c_int;
 pub extern fn sqlite3_reset(stmt: *Stmt) c_int;
+pub extern fn sqlite3_clear_bindings(stmt: *Stmt) c_int;
 pub extern fn sqlite3_bind_null(stmt: *Stmt, index: c_int) c_int;
 pub extern fn sqlite3_bind_int64(stmt: *Stmt, index: c_int, value: i64) c_int;
 /// A null destructor means SQLite borrows the bytes.
