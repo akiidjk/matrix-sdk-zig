@@ -20,6 +20,7 @@ pub const discovery = @import("discovery.zig");
 pub const auth = @import("auth.zig");
 pub const oauth = @import("oauth.zig");
 pub const uia = @import("uia.zig");
+pub const send = @import("send.zig");
 pub const sync = @import("sync.zig");
 pub const SyncStore = @import("SyncStore.zig");
 pub const SyncClient = @import("SyncClient.zig");
