@@ -41,16 +41,16 @@ fn checkpoint(store: matrix.SyncStore) !u64 {
     return if (store.next_batch) |token| std.fmt.parseInt(u64, token, 10) else 0;
 }
 
-/// Batch `n` touches every table, so a partial write is visible as a wrong count or value.
+/// Batch `n` touches every table, so a partial write is visible as a wrong or missing row.
 fn writeBatch(allocator: std.mem.Allocator, n: u64) ![]u8 {
     var out: std.Io.Writer.Allocating = .init(allocator);
     defer out.deinit();
     const w = &out.writer;
     try w.print(
         \\{{"next_batch":"{d}","account_data":{{"events":[{{"type":"n","content":{{"n":{d}}}}}]}},"to_device":{{"events":[{{"n":{d}}}]}},
-        \\"rooms":{{"join":{{"!r":{{"unread_notifications":{{"notification_count":{d}}},"state":{{"events":[{{"type":"n","state_key":"","content":{{"n":{d}}}}}]}},
+        \\"rooms":{{"join":{{"!r":{{"summary":{{"m.heroes":["{d}"]}},"account_data":{{"events":[{{"type":"n","content":{{"n":{d}}}}}]}},"unread_notifications":{{"notification_count":{d}}},"state":{{"events":[{{"type":"n","state_key":"","content":{{"n":{d}}}}}]}},
         \\"timeline":{{"limited":true,"prev_batch":"p","events":[
-    , .{ n, n, n, n, n });
+    , .{ n, n, n, n, n, n, n });
     for (0..events_per_batch) |i| try w.print("{s}{{\"type\":\"x\",\"event_id\":\"${d}_{d}\",\"content\":{{}}}}", .{ if (i == 0) "" else ",", n, i });
     try w.writeAll("]}}}}}");
     return out.toOwnedSlice();
@@ -102,19 +102,32 @@ fn verify(io: std.Io, allocator: std.mem.Allocator, path: []const u8) !u64 {
     if (room.notification_count != n) return error.PartialBatch;
     var buf: [64]u8 = undefined;
     const global = try std.fmt.bufPrint(&buf, "{{\"type\":\"n\",\"content\":{{\"n\":{d}}}}}", .{n});
-    if (!std.mem.eql(u8, store.account_data.get(.{ .event_type = "n" }).?.bytes, global)) return error.PartialBatch;
+    try expect(global, store.account_data.get(.{ .event_type = "n" }).?.bytes);
+    try expect(global, room.account_data.get(.{ .event_type = "n" }).?.bytes);
     const state = try std.fmt.bufPrint(&buf, "{{\"type\":\"n\",\"state_key\":\"\",\"content\":{{\"n\":{d}}}}}", .{n});
-    if (!std.mem.eql(u8, room.stateEvent("n", "").?.bytes, state)) return error.PartialBatch;
+    try expect(state, room.stateEvent("n", "").?.bytes);
+    if (room.heroes.len != 1) return error.PartialBatch;
+    try expect(try std.fmt.bufPrint(&buf, "{d}", .{n}), room.heroes[0]);
 
     var messages = try db.toDevice(allocator);
     defer messages.deinit();
     if (messages.items.len != n) return error.PartialBatch;
+    for (messages.items, 1..) |message, batch| try expect(try std.fmt.bufPrint(&buf, "{{\"n\":{d}}}", .{batch}), message.event.bytes);
     var events = try db.timeline(allocator, "!r", null, std.math.maxInt(u32));
     defer events.deinit();
     if (events.items.len != n * events_per_batch) return error.PartialBatch;
+    for (events.items, 1..) |event, age| {
+        const index = events.items.len - age;
+        try expect(try std.fmt.bufPrint(&buf, "${d}_{d}", .{ index / events_per_batch + 1, index % events_per_batch }), event.event_id);
+    }
     var gaps = try db.gaps(allocator, "!r");
     defer gaps.deinit();
     // The first batch creates the room, so it has no gap.
     if (gaps.items.len != n - 1) return error.PartialBatch;
+    for (gaps.items, 1..) |gap, batch| try expect(try std.fmt.bufPrint(&buf, "{d}", .{batch}), gap.from);
     return n;
+}
+
+fn expect(expected: []const u8, actual: []const u8) error{PartialBatch}!void {
+    if (!std.mem.eql(u8, expected, actual)) return error.PartialBatch;
 }
