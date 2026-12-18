@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Add the optional `matrix_sqlite` module, enabled with the `sqlite` build option.
 - `SyncStore.Changes` lists every change of a batch, and `SyncStore` can be rebuilt from saved changes with its `restore` functions. Timeline entries now carry their event ID.
 - Add experimental Matrix v1.19 sync: `matrix.sync`, `Session.sync`, the in-memory `SyncStore` and the caller-driven `SyncClient`.
 - Expose `state_key` on `Event` and accept redacted messages, which decode with `unknown` content.

@@ -4,6 +4,8 @@ Run `zig build check` for formatting and compilation, `zig build test` for offli
 
 Run `zig build fuzz --fuzz=10000` for a bounded LLVM fuzz campaign on UserId. Add `-Dfuzz-filter="fuzz batch"` to target the sync batch parser; one bounded run mutates a single test. Plain `zig build test` exercises the seed corpus without mutation. The dedicated fuzz target selects LLVM because the native Debug backend produced an empty coverage table on Linux x86_64 with Zig 0.17.1.
 
+Run `zig build test-sqlite` for the optional `matrix_sqlite` module. Builds of this repository include it by default, so the first one downloads the pinned SQLite source. Pass `-Dsqlite=false` to work without it. When updating the pin, compare the archive with the SHA3-256 published on sqlite.org, then take the package hash from the mismatch error of `zig build`. Avoid `zig fetch`: in Zig 0.17.1 it caches zip archives with an extra directory, which breaks later builds.
+
 ## Disposable homeserver
 
 Run `zig build test-integration` on Linux with Docker Compose v2 or newer, sh and OpenSSL. The script starts digest-pinned PostgreSQL 18.6 and Synapse 1.167.0, provisions two disposable non-admin accounts, passes the random `alice` password to the probe on stdin (never argv, environment or logs) and removes its own project and volumes on exit. The Synapse healthcheck uses curl inside the container.
