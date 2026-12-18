@@ -35,7 +35,7 @@ zig build example-sync -- https://matrix.example.org @alice:example.org < access
 
 - [examples/event.zig](examples/event.zig) runs completely offline on synthetic JSON to show `parseJson` ownership, typed `Event` handling and malformed item isolation without printing message bodies.
 - [examples/discover.zig](examples/discover.zig) accepts a Matrix server name (for example `matrix.org`), runs HTTPS homeserver discovery with a finite deadline, and prints the normalized homeserver URL and sanitized versions. Pass only the server name. Avoid entering a full Matrix user ID because `zig build` can repeat the command and its arguments on failure.
-- [examples/sync.zig](examples/sync.zig) follows an account and prints event counts. It reads the access token from stdin.
+- [examples/sync.zig](examples/sync.zig) follows an account and prints event counts. It reads the access token from stdin and stops when a to-device message arrives, because it cannot process it and continuing would delete it from the server.
 
 ## Sync
 

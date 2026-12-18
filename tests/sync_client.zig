@@ -82,6 +82,7 @@ test "next cleans up after every allocation failure" {
             if (client.next(.{})) |outcome| {
                 var owned = outcome;
                 owned.deinit(failing.allocator());
+                try std.testing.expect(!failing.has_induced_failure);
             } else |err| {
                 try std.testing.expectEqual(error.OutOfMemory, err);
                 try std.testing.expect(client.store.next_batch == null);

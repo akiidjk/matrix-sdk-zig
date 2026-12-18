@@ -1,7 +1,7 @@
 const std = @import("std");
 const matrix = @import("matrix");
 
-/// Prints event counts per room until interrupted. Never prints room IDs, senders or content.
+/// Prints event counts per room until interrupted or until a to-device message arrives. Never prints room IDs, senders or content.
 pub fn main(init: std.process.Init) !u8 {
     const gpa = init.gpa;
     const args = try init.minimal.args.toSlice(init.arena.allocator());
@@ -44,6 +44,11 @@ pub fn main(init: std.process.Init) !u8 {
             .updated => |update| {
                 try writeSummary(&stdout.interface, update.changes);
                 try stdout.interface.flush();
+                if (update.response.batch().to_device.events.len != 0) {
+                    // The next request would make the server delete these, and this example cannot process them.
+                    std.debug.print("stopped: this device has unprocessed to-device messages\n", .{});
+                    return 1;
+                }
             },
             .failed => |reason| {
                 // `next` already retried transient failures. A long-running client would wait and continue.
