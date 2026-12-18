@@ -31,7 +31,12 @@ pub fn build(b: *std.Build) void {
     check.dependOn(&unit.step);
     test_step.dependOn(&run_unit.step);
     b.step("test-unit", "Run SDK unit tests").dependOn(&run_unit.step);
-    const fuzz = b.addTest(.{ .root_module = matrix, .use_llvm = true });
+    const fuzz_filter = b.option([]const u8, "fuzz-filter", "Mutate only the fuzz test matching this name");
+    const fuzz = b.addTest(.{
+        .root_module = matrix,
+        .use_llvm = true,
+        .filters = if (fuzz_filter) |name| b.dupeStrings(&.{name}) else &.{},
+    });
     b.step("fuzz", "Exercise parser corpus (use --fuzz=10000 to mutate)").dependOn(&b.addRunArtifact(fuzz).step);
     const tests = b.addTest(.{ .root_module = consumer });
     check.dependOn(&tests.step);

@@ -1,0 +1,48 @@
+{
+  "next_batch": "s72595_4483_1934",
+  "presence": {"events": [{"type": "m.presence", "sender": "@example:localhost", "content": {"presence": "online", "currently_active": true}}]},
+  "account_data": {"events": [{"type": "org.example.custom.config", "content": {"custom_config_key": "custom_config_value"}}]},
+  "to_device": {"events": [{"type": "m.new_device", "sender": "@alice:example.com", "content": {"device_id": "XYZABCDE", "rooms": ["!726s6s6q:example.com"]}}]},
+  "device_lists": {"changed": ["@alice:example.com"], "left": ["@bob:example.com"]},
+  "device_one_time_keys_count": {"signed_curve25519": 20},
+  "device_unused_fallback_key_types": ["signed_curve25519"],
+  "org.example.unknown": {"kept": false},
+  "rooms": {
+    "join": {
+      "!726s6s6q:example.com": {
+        "summary": {"m.heroes": ["@alice:example.com", "@bob:example.com"], "m.joined_member_count": 2, "m.invited_member_count": 0},
+        "state": {"events": [
+          {"type": "m.room.member", "state_key": "@example:example.org", "sender": "@example:example.org", "event_id": "$143273976499sgjks:example.org", "origin_server_ts": 1432735824653, "content": {"membership": "join", "displayname": "Example user"}, "unsigned": {"age": 45603, "membership": "join"}}
+        ]},
+        "timeline": {
+          "events": [
+            {"type": "m.room.member", "state_key": "@alice:example.org", "sender": "@alice:example.org", "event_id": "$143273582443PhrSn:example.org", "origin_server_ts": 1432735824653, "content": {"membership": "join", "displayname": "Alice Margatroid", "reason": "Looking for support"}, "unsigned": {"age": 1234, "membership": "join"}},
+            {"type": "m.room.message", "sender": "@example:example.org", "event_id": "$143273582443QsuJk:example.org", "origin_server_ts": 1432735824653, "content": {"msgtype": "m.text", "body": "This is an example text message"}, "unsigned": {"age": 1234, "membership": "join"}}
+          ],
+          "limited": true,
+          "prev_batch": "t34-23535_0_0"
+        },
+        "ephemeral": {"events": [{"type": "m.typing", "content": {"user_ids": ["@alice:example.com"]}}]},
+        "account_data": {"events": [{"type": "m.tag", "content": {"tags": {"u.work": {"order": 0.9}}}}]},
+        "unread_notifications": {"highlight_count": 1, "notification_count": 5},
+        "unread_thread_notifications": {"$threadroot": {"highlight_count": 3, "notification_count": 6}}
+      }
+    },
+    "invite": {
+      "!696r7674:example.com": {"invite_state": {"events": [
+        {"type": "m.room.name", "state_key": "", "sender": "@alice:example.com", "content": {"name": "My Room Name"}},
+        {"type": "m.room.member", "state_key": "@bob:example.com", "sender": "@alice:example.com", "content": {"membership": "invite"}}
+      ]}}
+    },
+    "knock": {
+      "!223asd456:example.com": {"knock_state": {"events": [
+        {"type": "m.room.member", "state_key": "@bob:example.com", "sender": "@bob:example.com", "content": {"membership": "knock"}}
+      ]}}
+    },
+    "leave": {
+      "!left:example.com": {"state_after": {"events": []}, "timeline": {"events": [
+        {"type": "m.room.member", "state_key": "@bob:example.com", "sender": "@bob:example.com", "event_id": "$left", "content": {"membership": "leave"}}
+      ]}}
+    }
+  }
+}

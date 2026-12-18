@@ -66,6 +66,20 @@ pub const String = struct {
     }
 };
 
+/// A nonnegative integer token. Zig also decodes strings, fractions and exponents into integers.
+pub const Unsigned = struct {
+    value: u64 = 0,
+
+    pub fn jsonParse(allocator: std.mem.Allocator, source: anytype, options: std.json.ParseOptions) std.json.ParseError(@TypeOf(source.*))!Unsigned {
+        if (try source.peekNextTokenType() != .number) return error.UnexpectedToken;
+        const text = switch (try source.nextAllocMax(allocator, .alloc_if_needed, options.max_value_len.?)) {
+            inline .number, .allocated_number => |bytes| bytes,
+            else => unreachable,
+        };
+        return .{ .value = std.fmt.parseUnsigned(u64, text, 10) catch return error.UnexpectedToken };
+    }
+};
+
 /// Only use field types that borrow from the original tree without allocating.
 pub fn borrow(comptime T: type, value: std.json.Value) std.json.ParseFromValueError!T {
     return std.json.parseFromValueLeaky(T, .failing, value, .{ .ignore_unknown_fields = true });

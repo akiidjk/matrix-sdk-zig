@@ -20,6 +20,7 @@ pub const discovery = @import("discovery.zig");
 pub const auth = @import("auth.zig");
 pub const oauth = @import("oauth.zig");
 pub const uia = @import("uia.zig");
+pub const sync = @import("sync.zig");
 const json = @import("json.zig");
 pub const JsonError = json.Error;
 
