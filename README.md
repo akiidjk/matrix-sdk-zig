@@ -75,9 +75,31 @@ client.store = try db.load(allocator); // Right after SyncClient.init.
 try db.save(allocator, update.changes);
 ```
 
-`save` is one transaction, so an interrupted process resumes from the last saved batch. If it fails, retry it or stop, but do not call `next`. Saved to-device messages stay in `db.toDevice` until `db.deleteToDevice`. Read history with `db.timeline` and missing ranges with `db.gaps`.
+`save` is one transaction, so an interrupted process resumes from the last saved batch. If it fails, retry it or stop, but do not call `next`. Saved to-device messages stay in `db.toDevice` until `db.deleteToDevice`. Read history with `db.timeline`.
+
+`db.gaps` lists ranges that sync skipped. Fetch each one backward and save it, until `fillGap` reports `closed`:
+
+```zig
+var outcome = try matrix.messages.get(&http, allocator, session, .{
+    .room_id = room_id,
+    .from = gap.to orelse return, // The server gave no token, so this gap cannot be fetched.
+    .to = gap.from,
+    .dir = .backward,
+}, .{});
+defer outcome.deinit(allocator);
+if (outcome == .received) _ = try db.fillGap(allocator, room_id, gap, outcome.received.page().*);
+```
 
 The database contains message bodies and is **not encrypted**. New files are readable only by their owner on Linux and macOS. It never contains access tokens. See [ADR 2](docs/adr/002-storage.md).
+
+## Rooms
+
+`matrix.rooms` creates, joins and leaves rooms, invites users, and sends typing notifications, receipts and read markers. Each call makes one attempt.
+
+```zig
+var created = try matrix.rooms.create(&http, allocator, session, .{ .name = "Plans", .invite = &.{"@bob:example.org"} }, .{});
+defer created.deinit(allocator);
+```
 
 ## Send text
 

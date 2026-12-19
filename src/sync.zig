@@ -39,6 +39,20 @@ pub const RawEvent = struct {
         return .{ .doc = doc, .value = try Event.fromValue(doc.value) };
     }
 
+    /// Returns an owned event ID. Null when the event has no nonempty `type` and `event_id` strings.
+    /// The content can still fail to decode.
+    pub fn eventIdAlloc(self: RawEvent, allocator: std.mem.Allocator) std.mem.Allocator.Error!?[]u8 {
+        const Envelope = struct { type: json.String, event_id: json.String };
+        const doc = std.json.parseFromSlice(Envelope, allocator, self.bytes, .{ .ignore_unknown_fields = true }) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return null,
+        };
+        defer doc.deinit();
+        const event_id = doc.value.event_id.bytes;
+        if (doc.value.type.bytes.len == 0 or event_id.len == 0) return null;
+        return try allocator.dupe(u8, event_id);
+    }
+
     /// Returns an owned `unsigned.transaction_id` string. Missing or malformed metadata is ignored.
     pub fn transactionIdAlloc(self: RawEvent, allocator: std.mem.Allocator) std.mem.Allocator.Error!?[]u8 {
         const Envelope = struct {

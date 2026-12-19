@@ -4,6 +4,14 @@ suppress_key_server_warning: true
 trusted_key_servers: []
 federation_domain_whitelist: []
 enable_registration: false
+# The probes exceed the default bursts of five logins and ten events.
+rc_login:
+  address:
+    per_second: 1
+    burst_count: 20
+rc_message:
+  per_second: 10
+  burst_count: 100
 signing_key_path: /data/matrix.test.signing.key
 media_store_path: /data/media_store
 listeners:
