@@ -8,6 +8,12 @@ M1 provides offline protocol types. M2 adds the reusable HTTP GET transport (`Ht
 - Raw client adds discovery, authentication and HTTP. Use caller-supplied std.Io and a reusable std.http.Client with a thread-safe allocator. Preserve HTTP status, Matrix errcode and relevant metadata separately from local errors. Discover supported login flows, including OAuth, SSO, legacy login and existing tokens.
 - Client owns one account and device session. Serialize state mutations and run independent work concurrently. Expose bounded, cancellable updates and coherent snapshots for lagging consumers. Never call subscribers under internal locks. Distinguish SDK support, build options, server capabilities, permissions and experiments.
 
+## Optional crypto
+
+`-Dcrypto=true` exposes the experimental `matrix_crypto` module and builds the Matrix Rust SDK crypto backend behind [a C ABI](crypto/include/matrix_crypto.h). The module owns a current-thread Tokio runtime per machine and supports memory and SQLite crypto stores. The SDK and crypto SQLite databases are separate. A caller passes sync changes to the crypto machine and drives its key uploads, queries, claims and to-device sends. It must serialize calls on each machine and open each crypto store directory once. The default build has no Rust dependency.
+
+The ABI passes UTF-8 slices and returns owned buffers with explicit release functions. Zig copies results into the caller's allocator. Room decryptions return sender verification metadata for the caller's trust decision. Enabling this module leaves client session integration scheduled separately. See [ADR 1](docs/adr/001-boundaries.md) for the adoption gates.
+
 ## Recovery
 
 `SyncClient.next` requests and applies one batch. The application owns the loop, so there are no SDK threads, callbacks or queues. Events stay undecoded JSON until read, so one hostile event cannot block the account. `SyncStore.apply` stages every allocation before changing visible state and refuses a batch that does not follow its checkpoint. It requests `state_after` and falls back to `state` plus timeline state. The store keeps no timeline and only reports gaps. `matrix_sqlite.Store.save` writes events, gaps, state, account data, to-device messages and the checkpoint in one transaction. The application calls it before the next `next`.

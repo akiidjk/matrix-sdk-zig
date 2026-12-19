@@ -9,6 +9,6 @@
         },
     },
     .minimum_zig_version = "0.17.0",
-    .paths = .{ "build.zig", "build.zig.zon", "src", "sqlite", "tests", "examples", "infra", "LICENSE", "README.md" },
+    .paths = .{ "build.zig", "build.zig.zon", "src", "sqlite", "crypto", "tests", "examples", "infra", "LICENSE", "README.md" },
     .fingerprint = 0x2717062b73285143,
 }
