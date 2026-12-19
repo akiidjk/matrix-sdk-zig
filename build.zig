@@ -21,7 +21,7 @@ pub fn build(b: *std.Build) void {
     consumer.addImport("expected", metadata);
     const check = b.step("check", "Check formatting and compile tests and examples");
     const fmt = b.addFmt(.{
-        .paths = &.{ b.path("src"), b.path("sqlite"), b.path("tests"), b.path("examples"), b.path("build.zig"), b.path("build.zig.zon") },
+        .paths = &.{ b.path("src"), b.path("sqlite"), b.path("crypto"), b.path("tests"), b.path("examples"), b.path("build.zig"), b.path("build.zig.zon") },
         .check = true,
     });
     check.dependOn(&fmt.step);
@@ -122,6 +122,10 @@ pub fn build(b: *std.Build) void {
         b.step("test-integration", "Check disposable Synapse and PostgreSQL").dependOn(&integration.step);
     };
 
+    if (b.option(bool, "crypto", "Provide the optional matrix_crypto module") orelse false) {
+        addCrypto(b, target, optimize, check, test_step);
+    }
+
     const examples = b.step("examples", "Compile SDK examples");
     check.dependOn(examples);
     const example_wiring: ExampleWiring = .{
@@ -173,6 +177,69 @@ pub fn build(b: *std.Build) void {
     const ci = b.step("ci", "Run all offline checks");
     ci.dependOn(check);
     ci.dependOn(test_step);
+}
+
+fn addCrypto(
+    b: *std.Build,
+    target: std.Build.ResolvedTarget,
+    optimize: std.builtin.OptimizeMode,
+    check: *std.Build.Step,
+    test_step: *std.Build.Step,
+) void {
+    const test_crypto = b.step("test-crypto", "Run the offline crypto ABI tests");
+    const host = b.graph.host.result;
+    if (target.result.os.tag != .linux or target.result.abi != .gnu or
+        host.os.tag != .linux or host.abi != .gnu or target.result.cpu.arch != host.cpu.arch)
+    {
+        const fail = b.addFail("matrix_crypto currently requires a native GNU/Linux target");
+        check.dependOn(&fail.step);
+        test_step.dependOn(&fail.step);
+        test_crypto.dependOn(&fail.step);
+        b.getInstallStep().dependOn(&fail.step);
+        return;
+    }
+
+    const cargo = b.addSystemCommand(&.{"sh"});
+    cargo.setName("build matrix_crypto with Cargo");
+    cargo.addFileArg(b.path("crypto/build.sh"));
+    cargo.setCwd(b.path("crypto/ffi"));
+    cargo.addArg(if (optimize == .debug) "dev" else "release");
+    cargo.addDirectoryArg2(.cache_root, .{ .suffix = "/matrix-crypto-cargo", .make_absolute = true });
+    const library = cargo.addOutputFileArg2("libmatrix_crypto.so", .{ .make_absolute = true });
+    for ([_][]const u8{
+        "crypto/ffi/Cargo.toml",
+        "crypto/ffi/Cargo.lock",
+        "crypto/ffi/rust-toolchain.toml",
+        "crypto/ffi/src/lib.rs",
+        "crypto/ffi/src/requests.rs",
+    }) |path| cargo.addFileInput(b.path(path));
+
+    const matrix_crypto = b.addModule("matrix_crypto", .{
+        .root_source_file = b.path("crypto/root.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+    });
+    matrix_crypto.addObjectFile(library);
+    matrix_crypto.addRPathSpecial("$ORIGIN");
+    matrix_crypto.addRPathSpecial("$ORIGIN/../lib");
+    b.addNamedLazyPath("matrix_crypto_library", library);
+    b.getInstallStep().dependOn(&b.addInstallLibFile(library, "libmatrix_crypto.so").step);
+    b.getInstallStep().dependOn(&b.addInstallHeaderFile(b.path("crypto/include/matrix_crypto.h"), "matrix_crypto.h").step);
+
+    const tests = b.addTest(.{ .root_module = b.createModule(.{
+        .root_source_file = b.path("tests/crypto.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{.{ .name = "matrix_crypto", .module = matrix_crypto }},
+    }) });
+    check.dependOn(&tests.step);
+    const test_files = b.addWriteFiles();
+    _ = test_files.addCopyFile(library, "libmatrix_crypto.so");
+    const run = b.addRunFile(test_files.addCopyFile(tests.getEmittedBin(), "test-crypto"));
+    run.enableTestRunnerMode();
+    test_crypto.dependOn(&run.step);
+    test_step.dependOn(&run.step);
 }
 
 const ExampleWiring = struct {

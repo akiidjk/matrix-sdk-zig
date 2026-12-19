@@ -6,6 +6,12 @@ Run `zig build fuzz --fuzz=10000` for a bounded LLVM fuzz campaign on UserId. Ad
 
 Run `zig build test-sqlite` for the optional `matrix_sqlite` module. Builds of this repository include it by default, so the first one downloads the pinned SQLite source. Pass `-Dsqlite=false` to work without it, which also drops the Synapse probe and the sync example. One test repeatedly kills a process while it saves sync batches and outbox writes and checks that the database reopens at a complete checkpoint with intact outbox entries. It does not simulate power loss. When updating the pin, compare the archive with the SHA3-256 published on sqlite.org, then take the package hash from the mismatch error of `zig build`. Avoid `zig fetch`: in Zig 0.17.1 it caches zip archives with an extra directory, which breaks later builds.
 
+## Crypto backend
+
+Run `zig build test-crypto -Dcrypto=true` and repeat with `-Doptimize=ReleaseSafe` on native GNU/Linux. Passing `-Dcrypto=true` also includes the suite in `zig build ci`. The first opt-in build fetches Cargo's locked dependencies and uses the toolchain pinned in `crypto/ffi/rust-toolchain.toml`. Base CI does not invoke Cargo. A Zig dependency consumer can install `dependency.namedLazyPath("matrix_crypto_library")` as `libmatrix_crypto.so` in its `lib` directory alongside `bin`, or next to its executable. Run `cargo test --locked` from `crypto/ffi` for direct ABI boundary tests.
+
+The Zig suite covers invalid identifiers, invalid UTF-8 and JSON, allocation failures, store shutdown, identity persistence and wrong-passphrase handling. The offline exchange simulates Matrix v1.19 key uploads, queries, claims and to-device delivery between two SQLite-backed devices. The receiver opens its database again, receives the same key event and decrypts the original room event and a subsequent event in the same session. Use synthetic data for every case.
+
 ## Disposable homeserver
 
 Run `zig build test-integration` on Linux with Docker Compose v2 or newer, sh and OpenSSL. The script starts digest-pinned PostgreSQL 18.6 and Synapse 1.167.0, provisions two disposable non-admin accounts, passes their random passwords to the probes on stdin (never argv, environment or logs) and removes its own project and volumes on exit. The Synapse healthcheck uses curl inside the container.
@@ -48,4 +54,4 @@ As capabilities land, add live checks on trusted main, nightly and release runs.
 
 ## Planned build steps
 
-Expose suites through Zig only when their first cases exist. Keep `test` offline. Add `test-regression`, `test-live`, `test-crypto`, `test-interop` and `bench` at the corresponding milestones. Require explicit configuration for live runs and fail clearly if it is missing.
+Expose suites through Zig only when their first cases exist. Keep `test` offline. Add `test-regression`, `test-live`, `test-interop` and `bench` at the corresponding milestones. Require explicit configuration for live runs and fail clearly if it is missing.
