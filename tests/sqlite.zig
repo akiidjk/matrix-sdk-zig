@@ -681,8 +681,6 @@ test "fillGap closes the gap when no older page can follow" {
     for ([_]struct { body: []const u8, closed: bool }{
         .{ .body = "{\"start\":\"p1\",\"chunk\":[]}", .closed = true },
         .{ .body = "{\"start\":\"p1\",\"end\":\"s1\",\"chunk\":[]}", .closed = true },
-        // The next request would repeat this one forever.
-        .{ .body = "{\"start\":\"p1\",\"end\":\"p1\",\"chunk\":[]}", .closed = true },
         .{ .body = "{\"start\":\"p1\",\"end\":\"p2\",\"chunk\":[]}", .closed = false },
     }) |case| {
         var database = try Database.init();
@@ -694,6 +692,84 @@ test "fillGap closes the gap when no older page can follow" {
         try expectGaps(&db, "!r", if (case.closed) &.{} else &.{.{ "s1", "p2" }});
         try expectTimeline(&db, "!r", &.{ "$m1", "$m6" });
     }
+}
+
+test "fillGap refuses a page that ends where it started" {
+    var database = try Database.init();
+    defer database.deinit();
+    try database.fill(&one_gap);
+    var db = try database.open();
+    defer db.close();
+    for ([_][]const u8{
+        "{\"start\":\"p1\",\"end\":\"p1\",\"chunk\":[]}",
+        comptime "{\"start\":\"p1\",\"end\":\"p1\",\"chunk\":[" ++ batches.message("$m6") ++ "]}",
+        comptime "{\"start\":\"p1\",\"end\":\"p1\",\"chunk\":[" ++ batches.message("$m5") ++ "]}",
+    }) |body| try std.testing.expectError(error.NoProgress, fill(&db, allocator, "!r", 0, body));
+    try expectGaps(&db, "!r", &.{.{ "s1", "p1" }});
+    try expectTimeline(&db, "!r", &.{ "$m1", "$m6" });
+    // Without `end` nothing is left, even if the page is nonempty.
+    try std.testing.expect((try fill(&db, allocator, "!r", 0, comptime "{\"start\":\"p1\",\"chunk\":[" ++ batches.message("$m5") ++ "]}")).closed);
+}
+
+test "fillGap never passes an older event or gap" {
+    const older = [_]struct { bodies: []const []const u8, index: usize, position: []const u8 }{
+        .{ .bodies = &one_gap, .index = 0, .position = "(SELECT min(id) FROM timeline)" },
+        .{
+            .bodies = &.{ batches.initial, comptime limited("s2", "!r", "p0", ""), comptime limited("s3", "!r", "p1", batches.message("$m6")) },
+            .index = 1,
+            .position = "(SELECT min(position) FROM gap)",
+        },
+    };
+    inline for (older) |case| {
+        var database = try Database.init();
+        defer database.deinit();
+        try database.fill(case.bodies);
+        var db = try database.open();
+        defer db.close();
+        // Leaves three positions, as if the gap had already recovered a billion events.
+        try db.connection.exec("UPDATE gap SET position = " ++ case.position ++ " + 4 WHERE to_token = CAST('p1' AS BLOB)");
+
+        _ = try fill(&db, allocator, "!r", case.index, comptime "{\"start\":\"p1\",\"end\":\"p2\",\"chunk\":[" ++ batches.message("$m5") ++ "," ++ batches.message("$m4") ++ "]}");
+        const page = comptime "{\"start\":\"p2\",\"end\":\"p3\",\"chunk\":[" ++ batches.message("$m3") ++ "," ++ batches.message("$m2") ++ "]}";
+        try std.testing.expectError(error.GapExhausted, fill(&db, allocator, "!r", case.index, page));
+        try expectTimeline(&db, "!r", &.{ "$m1", "$m4", "$m5", "$m6" });
+        {
+            var gaps = try db.gaps(allocator, "!r");
+            defer gaps.deinit();
+            try std.testing.expectEqualStrings("p2", gaps.items[case.index].to.?);
+        }
+        // The last free position works, and events already saved need none.
+        _ = try fill(&db, allocator, "!r", case.index, comptime "{\"start\":\"p2\",\"end\":\"p3\",\"chunk\":[" ++ batches.message("$m3") ++ "]}");
+        try std.testing.expectError(error.GapExhausted, fill(&db, allocator, "!r", case.index, comptime "{\"start\":\"p3\",\"chunk\":[" ++ batches.message("$m2") ++ "]}"));
+        try std.testing.expect((try fill(&db, allocator, "!r", case.index, comptime "{\"start\":\"p3\",\"chunk\":[" ++ batches.message("$m1") ++ "]}")).closed);
+        try expectTimeline(&db, "!r", &.{ "$m1", "$m3", "$m4", "$m5", "$m6" });
+    }
+}
+
+test "save reports exhausted positions and changes nothing" {
+    var database = try Database.init();
+    defer database.deinit();
+    try database.fill(&.{batches.initial});
+    var db = try database.open();
+    defer db.close();
+    inline for (.{ comptime limited("s2", "!r", "p1", ""), comptime batches.joined("s2", "{\"timeline\":{\"events\":[" ++ batches.message("$m2") ++ "]}}") }) |body| {
+        var store = try db.load(allocator);
+        defer store.deinit();
+        var applied = try batches.apply(&store, "s1", body);
+        defer applied.deinit();
+        try db.connection.exec("UPDATE sqlite_sequence SET seq = 9223372036854775807 WHERE name = 'timeline'");
+        try std.testing.expectError(error.PositionOverflow, db.save(allocator, applied.changes));
+        try expectTimeline(&db, "!r", &.{"$m1"});
+        try expectGaps(&db, "!r", &.{});
+    }
+    // The last multiple of the stride is still usable.
+    try db.connection.exec("UPDATE sqlite_sequence SET seq = 9223372036854775807 - (1 << 30) WHERE name = 'timeline'");
+    var store = try db.load(allocator);
+    defer store.deinit();
+    var applied = try batches.apply(&store, "s1", comptime batches.joined("s2", "{\"timeline\":{\"events\":[" ++ batches.message("$m2") ++ "]}}"));
+    defer applied.deinit();
+    try db.save(allocator, applied.changes);
+    try expectTimeline(&db, "!r", &.{ "$m1", "$m2" });
 }
 
 test "fillGap skips known and malformed events" {
@@ -796,6 +872,22 @@ test "fillGap removes outbox entries whose message was in the gap" {
     try db.markOutboxSent("t1", "$event");
     _ = try fill(&db, allocator, "!a:example.org", 0, own_messages);
     try expectEntries(&.{ messageEntry(1, .pending, null), messageEntry(3, .pending, null) }, try db.outbox(allocator));
+}
+
+test "a discarded duplicate does not remove outbox entries" {
+    var database = try Database.init();
+    defer database.deinit();
+    try database.fill(&.{ limited("s1", "!a:example.org", "p0", batches.message("$old")), limited("s2", "!a:example.org", "p1", "") });
+    var db = try database.open();
+    defer db.close();
+    for (messages) |message| _ = try db.enqueueOutbox(message);
+    try db.markOutboxSent("t1", "$event");
+    // Duplicates of a saved event and of one in the same page claim the pending entries t3 and t4.
+    const filled = try fill(&db, allocator, "!a:example.org", 0, comptime "{\"start\":\"p1\",\"chunk\":[" ++ batches.message("$event") ++
+        ",{\"type\":\"x\",\"event_id\":\"$event\",\"unsigned\":{\"transaction_id\":\"t4\"}}" ++
+        ",{\"type\":\"x\",\"event_id\":\"$old\",\"unsigned\":{\"transaction_id\":\"t3\"}}]}");
+    try std.testing.expectEqualDeep(Store.Filled{ .saved = 1, .closed = true }, filled);
+    try expectEntries(&.{ messageEntry(1, .pending, null), messageEntry(2, .pending, null), messageEntry(3, .pending, null) }, try db.outbox(allocator));
 }
 
 test "a failed fillGap changes nothing and can be repeated" {

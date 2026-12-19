@@ -185,10 +185,10 @@ test "typing, receipts and read markers match the specification" {
 
     const typing_path = room_path ++ "/typing/%40alice%2Fb%3Aexample.org";
     for ([_]rooms.Typing{
-        .{ .room_id = room_id, .typing = true, .timeout_ms = 30_000 },
+        .{ .room_id = room_id, .typing = true, .timeout_ms = 5_000 },
         .{ .room_id = room_id, .typing = true },
         .{ .room_id = room_id, .typing = false, .timeout_ms = 30_000 },
-    }, [_][]const u8{ "{\"typing\":true,\"timeout\":30000}", "{\"typing\":true}", "{\"typing\":false}" }) |typing, body| {
+    }, [_][]const u8{ "{\"typing\":true,\"timeout\":5000}", "{\"typing\":true,\"timeout\":30000}", "{\"typing\":false}" }) |typing, body| {
         var outcome = try rooms.setTyping(http, allocator, fixture.session, typing, .{});
         defer outcome.deinit(allocator);
         try std.testing.expect(outcome == .done);
