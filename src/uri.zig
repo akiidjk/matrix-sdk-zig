@@ -6,6 +6,11 @@ pub fn encode(w: *std.Io.Writer, raw: []const u8) std.Io.Writer.Error!void {
     return std.Uri.Component.percentEncode(w, raw, isUnreserved);
 }
 
+/// `encode` for the `{f}` placeholder.
+pub fn escaped(raw: []const u8) std.fmt.Alt(std.Uri.Component, std.Uri.Component.formatEscaped) {
+    return std.fmt.alt(std.Uri.Component{ .raw = raw }, .formatEscaped);
+}
+
 pub fn isUnreserved(byte: u8) bool {
     return std.ascii.isAlphanumeric(byte) or std.mem.findScalar(u8, "-._~", byte) != null;
 }

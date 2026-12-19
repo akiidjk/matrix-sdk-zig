@@ -24,10 +24,16 @@ pub const SaveError = Connection.Error || error{
     /// The changes do not start at the saved checkpoint. They are already saved, or another store
     /// wrote to the file. Discard the in-memory store and `load` again.
     StaleChanges,
+    /// The database has no timeline positions left. It can hold about eight billion events.
+    PositionOverflow,
 };
 
 const application_id = 0x4d545258; // "MTRX"
 const busy_timeout_ms = 5000;
+
+// Each event or gap from a sync takes the next multiple of this as its position, so a gap has room
+// for one event less than that before the previous position.
+const position_stride = 1 << 30;
 
 /// Each entry upgrades the database by one version. Never edit a released entry.
 const migrations = [_][]const u8{
@@ -102,6 +108,38 @@ const migrations = [_][]const u8{
     \\) STRICT;
     \\CREATE INDEX outbox_room ON outbox (room_id, id);
     \\CREATE INDEX outbox_status ON outbox (status, id);
+    ,
+    // Spaces out `timeline.id` and `gap.position`, so `fillGap` can insert events before a gap. The
+    // positions of a gap and the events recovered from it lie between two multiples of 2^30. Rows
+    // with `seen` 0 come from `fillGap`. Copies the table, because a new id can equal the old id of
+    // another row. The check keeps the shift within 63 bits.
+    \\CREATE TABLE ranked (
+    \\  slot INTEGER PRIMARY KEY CHECK (slot BETWEEN 1 AND 8589934591),
+    \\  timeline INTEGER UNIQUE,
+    \\  gap INTEGER UNIQUE
+    \\) STRICT;
+    \\INSERT INTO ranked
+    \\  SELECT row_number() OVER (ORDER BY position, timeline IS NOT NULL, gap), timeline, gap FROM (
+    \\    SELECT id AS timeline, NULL AS gap, id AS position FROM timeline
+    \\    UNION ALL SELECT NULL, id, position FROM gap
+    \\  );
+    \\CREATE TABLE spaced_timeline (
+    \\  id INTEGER PRIMARY KEY AUTOINCREMENT,
+    \\  room INTEGER NOT NULL REFERENCES room (id),
+    \\  event_id BLOB NOT NULL,
+    \\  json BLOB NOT NULL,
+    \\  seen INTEGER NOT NULL,
+    \\  UNIQUE (room, event_id)
+    \\) STRICT;
+    \\INSERT INTO spaced_timeline
+    \\  SELECT slot << 30, room, event_id, json, seen FROM ranked JOIN timeline ON timeline.id = ranked.timeline ORDER BY slot;
+    \\UPDATE gap SET position = (SELECT slot << 30 FROM ranked WHERE ranked.gap = gap.id);
+    \\DROP TABLE timeline;
+    \\ALTER TABLE spaced_timeline RENAME TO timeline;
+    \\CREATE INDEX timeline_order ON timeline (room, id);
+    \\CREATE INDEX timeline_seen ON timeline (room, seen);
+    \\DROP TABLE ranked;
+    \\CREATE INDEX gap_position ON gap (position);
     ,
 };
 
@@ -245,7 +283,22 @@ fn checkCheckpoint(connection: Connection, since: ?[]const u8) SaveError!void {
     if (!matches) return error.StaleChanges;
 }
 
-fn saveRoom(connection: Connection, allocator: std.mem.Allocator, change: SyncStore.RoomChange) Connection.Error!void {
+/// The highest position used so far, which is never negative.
+fn lastPosition(connection: Connection) Connection.Error!i64 {
+    return queryInt(connection,
+        \\SELECT max(
+        \\  coalesce((SELECT seq FROM sqlite_sequence WHERE name = 'timeline'), 0),
+        \\  coalesce((SELECT max(position) FROM gap), 0)
+        \\)
+    );
+}
+
+/// The first multiple of the stride after `last`.
+fn nextPosition(last: i64) error{PositionOverflow}!i64 {
+    return std.math.mul(i64, @divFloor(last, position_stride) + 1, position_stride) catch error.PositionOverflow;
+}
+
+fn saveRoom(connection: Connection, allocator: std.mem.Allocator, change: SyncStore.RoomChange) SaveError!void {
     const room = blk: {
         var upsert = try connection.prepare(
             \\INSERT INTO room (room_id, membership) VALUES (?, ?)
@@ -286,22 +339,30 @@ fn saveRoom(connection: Connection, allocator: std.mem.Allocator, change: SyncSt
         for (heroes, 0..) |hero, position| try insert.run(&.{ key, .{ .int = @intCast(position) }, .{ .blob = hero.bytes } });
     }
 
-    if (change.gap) |gap| try runOnce(connection,
-        \\INSERT INTO gap (room, position, from_token, to_token)
-        \\VALUES (?, coalesce((SELECT seq FROM sqlite_sequence WHERE name = 'timeline'), 0) + 1, ?, ?)
-    , &.{ key, .{ .blob = gap.from }, .optional(gap.to) });
+    var position = try lastPosition(connection);
+    if (change.gap) |gap| {
+        position = try nextPosition(position);
+        try runOnce(
+            connection,
+            "INSERT INTO gap (room, position, from_token, to_token) VALUES (?, ?, ?, ?)",
+            &.{ key, .{ .int = position }, .{ .blob = gap.from }, .optional(gap.to) },
+        );
+    }
     var insert = try connection.prepare(
-        \\INSERT INTO timeline (room, event_id, json, seen)
-        \\VALUES (?1, ?2, ?3, (SELECT coalesce(max(seen), 0) + 1 FROM timeline WHERE room = ?1))
-        \\ON CONFLICT DO UPDATE SET seen = excluded.seen
+        \\INSERT INTO timeline (id, room, event_id, json, seen)
+        \\VALUES (?4, ?1, ?2, ?3, (SELECT coalesce(max(seen), 0) + 1 FROM timeline WHERE room = ?1))
+        \\ON CONFLICT (room, event_id) DO UPDATE SET seen = excluded.seen
     );
     defer insert.deinit();
-    for (change.timeline) |event| try insert.run(&.{ key, .{ .blob = event.event_id }, .{ .blob = event.event.bytes } });
-    if (change.timeline.len != 0) try reconcileRoom(connection, allocator, change);
+    for (change.timeline) |event| {
+        position = try nextPosition(position);
+        try insert.run(&.{ key, .{ .blob = event.event_id }, .{ .blob = event.event.bytes }, .{ .int = position } });
+    }
+    if (change.timeline.len != 0) try reconcileRoom(connection, allocator, change.room_id, change.timeline);
 }
 
-fn reconcileRoom(connection: Connection, allocator: std.mem.Allocator, change: SyncStore.RoomChange) Connection.Error!void {
-    const room: Connection.Value = .{ .blob = change.room_id };
+fn reconcileRoom(connection: Connection, allocator: std.mem.Allocator, room_id: []const u8, events: []const SyncStore.TimelineEvent) Connection.Error!void {
+    const room: Connection.Value = .{ .blob = room_id };
     {
         var select = try connection.prepare("SELECT 1 FROM outbox WHERE room_id = ? LIMIT 1");
         defer select.deinit();
@@ -313,7 +374,7 @@ fn reconcileRoom(connection: Connection, allocator: std.mem.Allocator, change: S
         \\WHERE (room_id = ?1 AND event_id = ?2) OR (transaction_id = ?3 AND room_id = ?1)
     );
     defer delete.deinit();
-    for (change.timeline) |event| {
+    for (events) |event| {
         const transaction_id = try event.event.transactionIdAlloc(allocator);
         defer if (transaction_id) |id| allocator.free(id);
         try delete.run(&.{ room, .{ .blob = event.event_id }, .optional(transaction_id) });
@@ -386,7 +447,7 @@ fn loadRooms(connection: Connection, allocator: std.mem.Allocator, store: *SyncS
     var heroes = try connection.prepare("SELECT user_id FROM hero WHERE room = ? ORDER BY position");
     defer heroes.deinit();
     var events = try connection.prepare(std.fmt.comptimePrint(
-        "SELECT event_id FROM (SELECT seen, event_id FROM timeline WHERE room = ? ORDER BY seen DESC LIMIT {d}) ORDER BY seen",
+        "SELECT event_id FROM (SELECT seen, event_id FROM timeline WHERE room = ? AND seen > 0 ORDER BY seen DESC LIMIT {d}) ORDER BY seen",
         .{SyncStore.recent_event_count},
     ));
     defer events.deinit();
@@ -491,6 +552,8 @@ pub fn timeline(self: *Store, allocator: std.mem.Allocator, room_id: []const u8,
 }
 
 /// Missing events before the first timeline event whose position is at least `position`.
+/// Fetch them with `matrix.messages.get`, backward from `to` to `from`, and save them with `fillGap`.
+/// Without `to`, the server did not say where the gap ends, so it cannot be fetched.
 pub const Gap = struct { position: i64, from: []const u8, to: ?[]const u8 };
 
 /// Gaps of a room, oldest first.
@@ -510,6 +573,109 @@ pub fn gaps(self: *Store, allocator: std.mem.Allocator, room_id: []const u8) Con
             };
         }
     }.read);
+}
+
+pub const FillError = Connection.Error || error{
+    /// The room has no such gap, or a page was saved since `gaps` returned it. Call `gaps` again.
+    StaleGap,
+    /// The page ends where it started, so the next request would repeat it. The gap is unchanged.
+    NoProgress,
+    /// The gap has no positions left for the new events of this page. A gap can hold about one billion.
+    GapExhausted,
+};
+
+pub const Filled = struct {
+    /// New events. The others were already saved.
+    saved: usize = 0,
+    /// Events skipped because they lack a readable type or event ID.
+    malformed_events: usize = 0,
+    /// The gap has no more events and was deleted. Otherwise it now ends at the oldest saved event.
+    closed: bool = false,
+};
+
+/// Saves one page of a gap in one transaction, as older than everything after the gap.
+/// `page` is the response to a backward request from `gap.to`, stopping at `gap.from`. The caller
+/// must ensure this: a page of another range would be saved in the wrong place.
+/// Repeat with a new `gaps` call until `closed`. Events already saved keep their place and content.
+/// Ignores `page.state`, because it is not the current state.
+/// Removes the outbox entries of newly saved events, like `save`. Afterwards discard an in-memory
+/// `Outbox` and `loadOutbox` again.
+/// On error nothing is saved and the same page can be saved again.
+pub fn fillGap(self: *Store, allocator: std.mem.Allocator, room_id: []const u8, gap: Gap, page: matrix.messages.Page) FillError!Filled {
+    var arena_state = std.heap.ArenaAllocator.init(allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var filled: Filled = .{};
+    var events: std.ArrayList(SyncStore.TimelineEvent) = .empty;
+    for (page.chunk) |event| {
+        const event_id = try event.eventIdAlloc(arena) orelse {
+            filled.malformed_events += 1;
+            continue;
+        };
+        try events.append(arena, .{ .event_id = event_id, .event = event });
+    }
+
+    const connection = self.connection;
+    try connection.exec("BEGIN IMMEDIATE");
+    errdefer connection.rollback();
+    const id: Connection.Value, const room: Connection.Value = blk: {
+        var select = try connection.prepare(
+            \\SELECT gap.id, room.id FROM gap JOIN room ON room.id = gap.room
+            \\WHERE room.room_id = ? AND position = ? AND from_token = ? AND to_token IS ?
+        );
+        defer select.deinit();
+        try select.bind(&.{ .{ .blob = room_id }, .{ .int = gap.position }, .{ .blob = gap.from }, .optional(gap.to) });
+        if (!try select.step()) return error.StaleGap;
+        break :blk .{ .{ .int = try select.int(0) }, .{ .int = try select.int(1) } };
+    };
+
+    const end = if (page.end) |token| token.bytes else null;
+    filled.closed = end == null or std.mem.eql(u8, end.?, gap.from);
+    if (!filled.closed and gap.to != null and std.mem.eql(u8, end.?, gap.to.?)) return error.NoProgress;
+
+    const floor = try positionBefore(connection, gap.position);
+    var position = gap.position;
+    // Only these count for the outbox. A discarded duplicate could claim an unrelated entry.
+    var saved: std.ArrayList(SyncStore.TimelineEvent) = .empty;
+    {
+        var known = try connection.prepare("SELECT 1 FROM timeline WHERE room = ? AND event_id = ?");
+        defer known.deinit();
+        var insert = try connection.prepare("INSERT INTO timeline (id, room, event_id, json, seen) VALUES (?, ?, ?, ?, 0)");
+        defer insert.deinit();
+        for (events.items) |event| {
+            const event_id: Connection.Value = .{ .blob = event.event_id };
+            try known.bind(&.{ room, event_id });
+            if (try known.step()) continue;
+            if (position - 1 <= floor) return error.GapExhausted;
+            position -= 1;
+            try insert.run(&.{ .{ .int = position }, room, event_id, .{ .blob = event.event.bytes } });
+            try saved.append(arena, event);
+        }
+    }
+    filled.saved = saved.items.len;
+    if (saved.items.len != 0) try reconcileRoom(connection, allocator, room_id, saved.items);
+
+    if (filled.closed) {
+        try runOnce(connection, "DELETE FROM gap WHERE id = ?", &.{id});
+    } else {
+        try runOnce(connection, "UPDATE gap SET position = ?, to_token = ? WHERE id = ?", &.{ .{ .int = position }, .optional(end), id });
+    }
+    try connection.exec("COMMIT");
+    return filled;
+}
+
+/// The highest position below `position` in any room, because rooms share one sequence. 0 if there is none.
+fn positionBefore(connection: Connection, position: i64) Connection.Error!i64 {
+    var select = try connection.prepare(
+        \\SELECT max(
+        \\  coalesce((SELECT max(id) FROM timeline WHERE id < ?1), 0),
+        \\  coalesce((SELECT max(position) FROM gap WHERE position < ?1), 0)
+        \\)
+    );
+    defer select.deinit();
+    try select.bind(&.{.{ .int = position }});
+    if (!try select.step()) return error.Corrupt;
+    return select.int(0);
 }
 
 pub const OutboxEnqueueError = Connection.Error || error{ InvalidMessage, DuplicateTransactionId };
@@ -751,4 +917,94 @@ test "version 2 adds the outbox and keeps the sync state" {
 
     // An SDK that knows only version 1 refuses the file.
     try std.testing.expectError(error.NewerVersion, migrate(store.connection, version_1));
+}
+
+test "version 3 makes room in every gap and keeps the order" {
+    const allocator = std.testing.allocator;
+    var store: Store = .{ .connection = try Connection.open(":memory:", .{}) };
+    defer store.close();
+    try migrate(store.connection, migrations[0..2]);
+    try bindAccount(store.connection, .{ .user_id = "@a:x", .device_id = "D" });
+    // Room 1 has two gaps at the position of its event $3, and one after its last event.
+    try store.connection.exec(
+        \\INSERT INTO room (id, room_id, membership) VALUES (1, CAST('!r' AS BLOB), 0), (2, CAST('!s' AS BLOB), 0);
+        \\INSERT INTO timeline (id, room, event_id, json, seen) VALUES
+        \\  (1, 1, CAST('$1' AS BLOB), X'31', 1), (2, 2, CAST('$2' AS BLOB), X'32', 1), (3, 1, CAST('$3' AS BLOB), X'33', 2);
+        \\INSERT INTO gap (room, position, from_token, to_token) VALUES
+        \\  (1, 3, CAST('a' AS BLOB), CAST('b' AS BLOB)), (1, 3, CAST('c' AS BLOB), NULL), (1, 4, CAST('d' AS BLOB), CAST('e' AS BLOB));
+    );
+    try migrate(store.connection, &migrations);
+    try std.testing.expectEqual(3, try queryInt(store.connection, "PRAGMA user_version"));
+
+    var gap_list = try store.gaps(allocator, "!r");
+    defer gap_list.deinit();
+    try std.testing.expectEqual(3, gap_list.items.len);
+    for (gap_list.items, [_][]const u8{ "a", "c", "d" }) |gap, from| try std.testing.expectEqualStrings(from, gap.from);
+    try std.testing.expect(gap_list.items[1].to == null);
+
+    var fill_ids = [_][]const u8{ "$A", "$C", "$D" };
+    for (gap_list.items, &fill_ids) |gap, id| {
+        var buf: [64]u8 = undefined;
+        const body = try std.fmt.bufPrint(&buf, "{{\"type\":\"x\",\"event_id\":\"{s}\"}}", .{id});
+        const filled = try store.fillGap(allocator, "!r", gap, .{ .start = .{ .bytes = "" }, .chunk = &.{.{ .bytes = body }} });
+        try std.testing.expect(filled.closed);
+    }
+    // A new event continues after the migrated ones.
+    var sync_store = try store.load(allocator);
+    defer sync_store.deinit();
+    const doc = try matrix.sync.parseBatch(allocator,
+        \\{"next_batch":"s1","rooms":{"join":{"!r":{"timeline":{"events":[{"type":"x","event_id":"$9"}]}}}}}
+    );
+    defer doc.deinit();
+    var changes = try sync_store.apply(null, &doc.value);
+    defer changes.deinit();
+    try store.save(allocator, changes);
+
+    var events = try store.timeline(allocator, "!r", null, 10);
+    defer events.deinit();
+    const expected = [_][]const u8{ "$9", "$D", "$3", "$C", "$A", "$1" };
+    try std.testing.expectEqual(expected.len, events.items.len);
+    for (events.items, expected) |event, id| try std.testing.expectEqualStrings(id, event.event_id);
+    try std.testing.expectError(error.NewerVersion, migrate(store.connection, migrations[0..2]));
+}
+
+test "version 3 accepts sparse positions and keeps every row" {
+    const allocator = std.testing.allocator;
+    var store: Store = .{ .connection = try Connection.open(":memory:", .{}) };
+    defer store.close();
+    try migrate(store.connection, migrations[0..2]);
+    try bindAccount(store.connection, .{ .user_id = "@a:x", .device_id = "D" });
+    try store.connection.exec("PRAGMA foreign_keys = ON; PRAGMA trusted_schema = OFF"); // As in `open`.
+    // New positions are multiples of 2^30, so an old one can equal the new one of another row.
+    try store.connection.exec(
+        \\INSERT INTO room (id, room_id, membership) VALUES (1, CAST('!r' AS BLOB), 0);
+        \\INSERT INTO timeline (id, room, event_id, json, seen) VALUES
+        \\  (1, 1, CAST('$1' AS BLOB), X'31', 5), (1 << 31, 1, CAST('$2' AS BLOB), X'32', 7), (9223372036854775807, 1, CAST('$3' AS BLOB), X'33', 6);
+        \\INSERT INTO gap (room, position, from_token, to_token) VALUES (1, 1, CAST('a' AS BLOB), CAST('b' AS BLOB));
+    );
+    _ = try store.enqueueOutbox(.{ .room_id = "!r", .transaction_id = "t", .body = "b" });
+    try migrate(store.connection, &migrations);
+
+    var events = try store.timeline(allocator, "!r", null, 10);
+    defer events.deinit();
+    const expected = [_]TimelineEvent{
+        .{ .position = 4 << 30, .event_id = "$3", .event = .{ .bytes = "3" } },
+        .{ .position = 3 << 30, .event_id = "$2", .event = .{ .bytes = "2" } },
+        .{ .position = 2 << 30, .event_id = "$1", .event = .{ .bytes = "1" } },
+    };
+    try std.testing.expectEqualDeep(@as([]const TimelineEvent, &expected), events.items);
+    var gap_list = try store.gaps(allocator, "!r");
+    defer gap_list.deinit();
+    try std.testing.expectEqualDeep(@as([]const Gap, &.{.{ .position = 1 << 30, .from = "a", .to = "b" }}), gap_list.items);
+    var loaded = try store.load(allocator);
+    defer loaded.deinit();
+    try std.testing.expectEqualDeep(@as([]const []const u8, &.{ "$1", "$3", "$2" }), loaded.room("!r").?.recent_event_ids.items);
+    var entries = try store.outbox(allocator);
+    defer entries.deinit();
+    try std.testing.expectEqual(1, entries.items.len);
+    // The rewritten table keeps its constraints, indexes and position counter.
+    try std.testing.expectError(error.ConstraintFailed, store.connection.exec("INSERT INTO timeline (room, event_id, json, seen) VALUES (1, CAST('$1' AS BLOB), X'', 1)"));
+    try std.testing.expectEqual(2, try queryInt(store.connection, "SELECT count(*) FROM sqlite_schema WHERE type = 'index' AND sql IS NOT NULL AND tbl_name = 'timeline'"));
+    try std.testing.expectEqual(4 << 30, try queryInt(store.connection, "SELECT seq FROM sqlite_sequence WHERE name = 'timeline'"));
+    try std.testing.expectEqual(0, try queryInt(store.connection, "SELECT count(*) FROM sqlite_schema WHERE name LIKE 'ranked%' OR name LIKE '%spaced%'"));
 }

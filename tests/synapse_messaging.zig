@@ -31,17 +31,18 @@ pub fn main(init: std.process.Init) !void {
 fn exchange(io: std.Io, alice: *Account, bob: *Account, parent_dir: []const u8) !void {
     const gpa = alice.gpa;
     const room_id = room: {
-        const created = try alice.call(.POST, "createRoom", "{\"invite\":[\"@bob:matrix.test\"]}");
-        defer created.deinit();
-        break :room try gpa.dupe(u8, created.value.object.get("room_id").?.string);
+        var created = try matrix.rooms.create(alice.http, gpa, alice.session, .{ .invite = &.{"@bob:matrix.test"} }, .{ .timeout = timeout });
+        errdefer created.deinit(gpa);
+        if (created != .room_id) return error.RoomActionFailed;
+        break :room created.room_id;
     };
     defer gpa.free(room_id);
 
     try bob.syncUntil(room_id, .invite, null);
     try bob.expectRefused(room_id, .not_joined);
-    const join_path = try roomPath(gpa, room_id, "join");
-    defer gpa.free(join_path);
-    (try bob.call(.POST, join_path, "{}")).deinit();
+    var joined = try matrix.rooms.join(bob.http, gpa, bob.session, .{ .room = room_id }, .{ .timeout = timeout });
+    defer joined.deinit(gpa);
+    if (joined != .room_id) return error.RoomActionFailed;
     try bob.syncUntil(room_id, .join, null);
     try alice.syncUntil(room_id, .join, null);
 
@@ -73,9 +74,7 @@ fn exchange(io: std.Io, alice: *Account, bob: *Account, parent_dir: []const u8) 
         try alice.expectMessage(event_id, msgtype, "waves", null);
     }
 
-    const encryption_path = try roomPath(gpa, room_id, "state/m.room.encryption/");
-    defer gpa.free(encryption_path);
-    (try alice.call(.PUT, encryption_path, "{\"algorithm\":\"m.megolm.v1.aes-sha2\"}")).deinit();
+    try alice.enableEncryption(room_id);
     // Bob has not synced the event, so only the server knows about it.
     if (bob.syncer.store.room(room_id).?.stateEvent("m.room.encryption", "") != null) return error.StoreNotStale;
     try bob.expectRefused(room_id, .encrypted_room);
@@ -167,17 +166,13 @@ fn offlineReplay(io: std.Io, alice: *Account, parent_dir: []const u8, message: m
     return first;
 }
 
-fn roomPath(gpa: std.mem.Allocator, room_id: []const u8, action: []const u8) ![]u8 {
-    return std.fmt.allocPrint(gpa, "rooms/{f}/{s}", .{ std.fmt.alt(std.Uri.Component{ .raw = room_id }, .formatPath), action });
-}
-
-const Account = struct {
+pub const Account = struct {
     gpa: std.mem.Allocator,
     http: *matrix.HttpClient,
     session: matrix.auth.Session,
     syncer: matrix.SyncClient,
 
-    fn init(self: *Account, gpa: std.mem.Allocator, http: *matrix.HttpClient, base_url: []const u8, user: []const u8, password: []const u8) !void {
+    pub fn init(self: *Account, gpa: std.mem.Allocator, http: *matrix.HttpClient, base_url: []const u8, user: []const u8, password: []const u8) !void {
         var outcome = try matrix.auth.login(http, gpa, base_url, .{
             .credentials = .{ .password = .{ .identifier = .{ .user = user }, .password = password } },
             .refresh_token = true,
@@ -192,12 +187,12 @@ const Account = struct {
         };
     }
 
-    fn deinit(self: *Account) void {
+    pub fn deinit(self: *Account) void {
         self.syncer.deinit();
         self.session.deinit(self.gpa);
     }
 
-    fn logout(self: *Account) !void {
+    pub fn logout(self: *Account) !void {
         var outcome = try self.session.logout(self.http, self.gpa, .{ .timeout = timeout });
         defer outcome.deinit();
         if (outcome != .logged_out) return error.LogoutFailed;
@@ -218,7 +213,7 @@ const Account = struct {
         }, .{ .timeout = timeout });
     }
 
-    fn send(self: *Account, room_id: []const u8, transaction_id: []const u8, kind: matrix.send.MessageType, body: []const u8) ![]u8 {
+    pub fn send(self: *Account, room_id: []const u8, transaction_id: []const u8, kind: matrix.send.MessageType, body: []const u8) ![]u8 {
         var outcome = try self.message(room_id, transaction_id, kind, body);
         switch (outcome) {
             .sent => |sent| return sent.event_id,
@@ -246,7 +241,7 @@ const Account = struct {
         }
     }
 
-    fn syncUntil(self: *Account, room_id: []const u8, membership: matrix.SyncStore.Membership, state_type: ?[]const u8) !void {
+    pub fn syncUntil(self: *Account, room_id: []const u8, membership: matrix.SyncStore.Membership, state_type: ?[]const u8) !void {
         for (0..10) |_| {
             var update = try self.next();
             update.deinit(self.gpa);
@@ -276,27 +271,25 @@ const Account = struct {
         return error.MessageNotReceived;
     }
 
-    /// For room endpoints the SDK does not provide yet.
-    fn call(self: *Account, method: enum { POST, PUT }, path: []const u8, body: []const u8) !std.json.Parsed(std.json.Value) {
-        const url = try std.fmt.allocPrint(self.gpa, "{s}/_matrix/client/v3/{s}", .{ self.session.base_url, path });
+    /// The SDK has no endpoint for state events yet.
+    fn enableEncryption(self: *Account, room_id: []const u8) !void {
+        const url = try std.fmt.allocPrint(self.gpa, "{s}/_matrix/client/v3/rooms/{f}/state/m.room.encryption/", .{
+            self.session.base_url,
+            std.fmt.alt(std.Uri.Component{ .raw = room_id }, .formatPath),
+        });
         defer self.gpa.free(url);
         const bearer = try std.fmt.allocPrint(self.gpa, "Bearer {s}", .{self.session.access_token});
         defer {
             std.crypto.secureZero(u8, bearer);
             self.gpa.free(bearer);
         }
-        const options: matrix.HttpClient.PostOptions = .{
+        var response = try self.http.put(self.gpa, url, "{\"algorithm\":\"m.megolm.v1.aes-sha2\"}", .{
             .content_type = matrix.HttpClient.json_content_type,
             .timeout = timeout,
             .headers = &.{.{ .name = "authorization", .value = bearer }},
             .credential_policy = .allow_loopback_http,
-        };
-        var response = try switch (method) {
-            .POST => self.http.post(self.gpa, url, body, options),
-            .PUT => self.http.put(self.gpa, url, body, options),
-        };
+        });
         defer response.deinit(self.gpa);
         if (response.status != 200) return error.RoomActionFailed;
-        return matrix.parseJson(self.gpa, response.body);
     }
 };
