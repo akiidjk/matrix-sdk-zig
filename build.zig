@@ -115,7 +115,7 @@ pub fn build(b: *std.Build) void {
             .root_source_file = b.path("tests/synapse_messaging.zig"),
             .target = target,
             .optimize = optimize,
-            .imports = &.{.{ .name = "matrix", .module = matrix }},
+            .imports = both,
         }) });
         check.dependOn(&messaging.step);
         integration.addArtifactArg(messaging);

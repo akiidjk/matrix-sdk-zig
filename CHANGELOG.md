@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- Reconcile local echoes by room and transaction ID or recorded event ID. SQLite commits outbox removal with the timeline and sync checkpoint.
+- Add opt-in `Outbox.sendWithRetry` and `Outbox.retryDelayMs` with Retry-After precedence, jitter, deadlines and cancellation. Expired tokens return immediately for caller refresh. The `send.Failure.http_status` and `send.CheckFailure.http_status` payloads now expose `.status` and optional `.retry_after`.
+
 - Add `SyncClient.sendText` for unencrypted `m.text`, `m.notice` and `m.emote` messages with reusable transaction IDs. It refuses rooms known to be encrypted or not joined before any network request, and asks the server whether the room is encrypted before every send.
 - Add `HttpClient.put`.
 - The sync example saves the account to SQLite and resumes it. It now takes a database path.

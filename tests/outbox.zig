@@ -296,18 +296,18 @@ test "classifyFailure separates retryable and terminal send failures" {
     try std.testing.expectEqual(Outbox.FailureDisposition.terminal, Outbox.classifyFailure(.invalid_base_url));
     try std.testing.expectEqual(Outbox.FailureDisposition.terminal, Outbox.classifyFailure(.insecure_base_url));
     try std.testing.expectEqual(Outbox.FailureDisposition.terminal, Outbox.classifyFailure(.invalid_access_token));
-    try std.testing.expectEqual(Outbox.FailureDisposition.terminal, Outbox.classifyFailure(.{ .http_status = 403 }));
-    try std.testing.expectEqual(Outbox.FailureDisposition.terminal, Outbox.classifyFailure(.{ .http_status = 307 }));
+    try std.testing.expectEqual(Outbox.FailureDisposition.terminal, Outbox.classifyFailure(.{ .http_status = .{ .status = 403 } }));
+    try std.testing.expectEqual(Outbox.FailureDisposition.terminal, Outbox.classifyFailure(.{ .http_status = .{ .status = 307 } }));
 
     try std.testing.expectEqual(Outbox.FailureDisposition.retryable, Outbox.classifyFailure(.{ .transport = .connection_failed }));
     try std.testing.expectEqual(Outbox.FailureDisposition.retryable, Outbox.classifyFailure(.response_too_large));
     try std.testing.expectEqual(Outbox.FailureDisposition.retryable, Outbox.classifyFailure(.invalid_send_response));
-    try std.testing.expectEqual(Outbox.FailureDisposition.retryable, Outbox.classifyFailure(.{ .http_status = 429 }));
-    try std.testing.expectEqual(Outbox.FailureDisposition.retryable, Outbox.classifyFailure(.{ .http_status = 502 }));
+    try std.testing.expectEqual(Outbox.FailureDisposition.retryable, Outbox.classifyFailure(.{ .http_status = .{ .status = 429 } }));
+    try std.testing.expectEqual(Outbox.FailureDisposition.retryable, Outbox.classifyFailure(.{ .http_status = .{ .status = 502 } }));
     try std.testing.expectEqual(Outbox.FailureDisposition.retryable, Outbox.classifyFailure(.{ .encryption_check = .{ .transport = .timeout } }));
     try std.testing.expectEqual(Outbox.FailureDisposition.retryable, Outbox.classifyFailure(.{ .encryption_check = .response_too_large }));
-    try std.testing.expectEqual(Outbox.FailureDisposition.retryable, Outbox.classifyFailure(.{ .encryption_check = .{ .http_status = 503 } }));
-    try std.testing.expectEqual(Outbox.FailureDisposition.terminal, Outbox.classifyFailure(.{ .encryption_check = .{ .http_status = 403 } }));
+    try std.testing.expectEqual(Outbox.FailureDisposition.retryable, Outbox.classifyFailure(.{ .encryption_check = .{ .http_status = .{ .status = 503 } } }));
+    try std.testing.expectEqual(Outbox.FailureDisposition.terminal, Outbox.classifyFailure(.{ .encryption_check = .{ .http_status = .{ .status = 403 } } }));
 
     // Matrix error payload cases.
     const cases = [_]struct {
@@ -440,4 +440,59 @@ test "outbox cleans up cleanly on every allocation failure" {
             defer alloc.free(room);
         }
     }.run, .{});
+}
+
+test "remote echoes reconcile pending, sent and failed entries in their own room" {
+    try std.testing.checkAllAllocationFailures(allocator, reconcileBatch, .{});
+}
+
+fn reconcileBatch(gpa: std.mem.Allocator) !void {
+    var outbox = Outbox.init(allocator);
+    defer outbox.deinit();
+    for ([_][]const u8{ "pending", "sent", "failed", "keep-txn", "keep-event", "keep-number", "keep-unsigned" }) |txn| {
+        _ = try outbox.enqueue(.{ .room_id = "!r", .transaction_id = txn, .body = "synthetic" });
+    }
+    try outbox.markSent("sent", "$sent");
+    try outbox.markFailed("failed");
+    try outbox.markSent("keep-event", "$other");
+    var store = matrix.SyncStore.init(allocator);
+    defer store.deinit();
+    var applied = try @import("support/sync_batches.zig").apply(&store, null,
+        \\{"next_batch":"s","rooms":{"join":{
+        \\  "!r":{"timeline":{"events":[
+        \\    {"type":"m.room.message","event_id":"$pending","unsigned":{"transaction_id":"pend\u0069ng"}},
+        \\    {"type":"m.room.message","event_id":"$sent"},
+        \\    {"type":"m.room.message","event_id":"$failed","unsigned":{"transaction_id":"failed"}},
+        \\    {"type":"m.room.message","event_id":"$number","unsigned":{"transaction_id":[107,101,101,112,45,110,117,109,98,101,114]}},
+        \\    {"type":"m.room.message","event_id":"$unsigned","unsigned":"keep-unsigned"}
+        \\  ]}},
+        \\  "!other":{"timeline":{"events":[{"type":"m.room.message","event_id":"$other","unsigned":{"transaction_id":"keep-txn"}}]}}
+        \\}}}
+    );
+    defer applied.deinit();
+
+    const count = outbox.reconcileChanges(gpa, applied.changes) catch |err| {
+        try std.testing.expectEqual(7, outbox.count());
+        try std.testing.expectEqual(.pending, outbox.get("pending").?.status);
+        try std.testing.expectEqual(.sent, outbox.get("sent").?.status);
+        try std.testing.expectEqual(.failed, outbox.get("failed").?.status);
+        return err;
+    };
+    try std.testing.expectEqual(3, count);
+    try std.testing.expectEqual(0, try outbox.reconcileChanges(allocator, applied.changes));
+    const remaining = try outbox.list(allocator);
+    defer allocator.free(remaining);
+    try std.testing.expectEqual(4, remaining.len);
+    for (remaining, [_][]const u8{ "keep-txn", "keep-event", "keep-number", "keep-unsigned" }, 4..) |item, txn, position| {
+        try std.testing.expectEqualStrings(txn, item.transaction_id);
+        try std.testing.expectEqual(@as(i64, @intCast(position)), outbox.get(txn).?.position);
+    }
+    try std.testing.expectEqual(8, try outbox.enqueue(.{ .room_id = "!r", .transaction_id = "next", .body = "synthetic" }));
+}
+
+test "malformed raw events have no transaction ID" {
+    for ([_][]const u8{ "{", "[]", "{\"unsigned\":{\"transaction_id\":\"t\"}}x", "{\"unsigned\":{\"transaction_id\":\"a\",\"transaction_id\":\"b\"}}" }) |bytes| {
+        const raw: matrix.sync.RawEvent = .{ .bytes = bytes };
+        try std.testing.expectEqual(null, try raw.transactionIdAlloc(allocator));
+    }
 }

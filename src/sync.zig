@@ -38,6 +38,21 @@ pub const RawEvent = struct {
         errdefer doc.deinit();
         return .{ .doc = doc, .value = try Event.fromValue(doc.value) };
     }
+
+    /// Returns an owned `unsigned.transaction_id` string. Missing or malformed metadata is ignored.
+    pub fn transactionIdAlloc(self: RawEvent, allocator: std.mem.Allocator) std.mem.Allocator.Error!?[]u8 {
+        const Envelope = struct {
+            unsigned: ?struct { transaction_id: ?json.String = null } = null,
+        };
+        const doc = std.json.parseFromSlice(Envelope, allocator, self.bytes, .{ .ignore_unknown_fields = true }) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return null,
+        };
+        defer doc.deinit();
+        const metadata = doc.value.unsigned orelse return null;
+        const transaction_id = metadata.transaction_id orelse return null;
+        return try allocator.dupe(u8, transaction_id.bytes);
+    }
 };
 
 pub const DecodeError = error{ InvalidEvent, OutOfMemory };

@@ -24,9 +24,17 @@ fn handle(io: std.Io, target: []const u8, w: *std.Io.Writer, state: *TestServer)
         return handleCheck(io, target, w, state);
     }
     if (!std.mem.eql(u8, state.lastMethod(), "PUT")) return error.UnexpectedMethod;
-    _ = state.target_hits.fetchAdd(1, .acq_rel);
+    const previous_sends = state.target_hits.fetchAdd(1, .acq_rel);
+    if (std.mem.startsWith(u8, target, "/retry-once")) {
+        if (!std.mem.eql(u8, target, "/retry-once" ++ send_path ++ "txn%201%2F%3F%23")) return error.ChangedTransactionId;
+        if (previous_sends == 0) return retryResponse(w, "429 Too Many Requests", "0", "{\"errcode\":\"M_LIMIT_EXCEEDED\",\"error\":\"Slow\",\"retry_after_ms\":10000}");
+    }
+    if (std.mem.startsWith(u8, target, "/retry-header")) return retryResponse(w, "503 Service Unavailable", "1", "oops");
+    if (std.mem.startsWith(u8, target, "/retry-matrix")) return retryResponse(w, "503 Service Unavailable", "invalid", "{\"errcode\":\"M_UNKNOWN\",\"error\":\"Slow\",\"retry_after_ms\":125}");
+    if (std.mem.startsWith(u8, target, "/forbidden")) return TestServer.replyJson(w, "403 Forbidden", "{\"errcode\":\"M_FORBIDDEN\",\"error\":\"No\"}");
+    if (std.mem.startsWith(u8, target, "/expired")) return TestServer.replyJson(w, "401 Unauthorized", "{\"errcode\":\"M_UNKNOWN_TOKEN\",\"error\":\"Expired\"}");
     if (std.mem.startsWith(u8, target, "/limited"))
-        return TestServer.replyJson(w, "429 Too Many Requests", "{\"errcode\":\"M_LIMIT_EXCEEDED\",\"error\":\"Slow\",\"retry_after_ms\":0}");
+        return retryResponse(w, "429 Too Many Requests", "0", "{\"errcode\":\"M_LIMIT_EXCEEDED\",\"error\":\"Slow\",\"retry_after_ms\":0}");
     if (std.mem.startsWith(u8, target, "/gateway")) return TestServer.replyJson(w, "502 Bad Gateway", "oops");
     if (std.mem.startsWith(u8, target, "/missing-id")) return TestServer.replyJson(w, "200 OK", "{}");
     if (std.mem.startsWith(u8, target, "/bad-id")) return TestServer.replyJson(w, "200 OK", "{\"event_id\":\"!room\"}");
@@ -43,6 +51,7 @@ fn handle(io: std.Io, target: []const u8, w: *std.Io.Writer, state: *TestServer)
 }
 
 fn handleCheck(io: std.Io, target: []const u8, w: *std.Io.Writer, state: *TestServer) !bool {
+    if (std.mem.startsWith(u8, target, "/check-expired")) return retryResponse(w, "401 Unauthorized", "1", "{\"errcode\":\"M_UNKNOWN_TOKEN\",\"error\":\"Expired\"}");
     const not_found = "{\"errcode\":\"M_NOT_FOUND\",\"error\":\"Event not found.\"}";
     if (std.mem.startsWith(u8, target, "/check-encrypted")) return TestServer.replyJson(w, "200 OK", "{\"algorithm\":\"m.megolm.v1.aes-sha2\"}");
     if (std.mem.startsWith(u8, target, "/check-redacted")) return TestServer.replyJson(w, "200 OK", "{}");
@@ -58,6 +67,11 @@ fn handleCheck(io: std.Io, target: []const u8, w: *std.Io.Writer, state: *TestSe
     if (std.mem.startsWith(u8, target, "/slow")) try io.sleep(.fromMilliseconds(100), .awake);
     if (std.mem.startsWith(u8, target, "/check-stall")) state.stall();
     return TestServer.replyJson(w, "404 Not Found", not_found);
+}
+
+fn retryResponse(w: *std.Io.Writer, status: []const u8, header: []const u8, body: []const u8) !bool {
+    try w.print("HTTP/1.1 {s}\r\nRetry-After: {s}\r\nContent-Length: {d}\r\n\r\n{s}", .{ status, header, body.len, body });
+    return true;
 }
 
 fn redirect(w: *std.Io.Writer) !bool {
@@ -362,7 +376,7 @@ test "sendText cleans up after every allocation failure" {
     var fixture: Fixture = undefined;
     try fixture.init();
     defer fixture.deinit();
-    for ([_][]const u8{ "", "/limited", "/check-forbidden", "/check-encrypted" }) |path| {
+    for ([_][]const u8{ "", "/limited", "/retry-header", "/check-forbidden", "/check-encrypted" }) |path| {
         try fixture.usePath(path);
         // Zig 0.17.0-safe sweep; see "login flow parsing and requests clean up after every allocation failure".
         var fail_index: usize = 0;
@@ -385,4 +399,142 @@ test "new transaction IDs differ and are accepted" {
     const second = send.newTransactionId(std.testing.io);
     try std.testing.expect(!std.mem.eql(u8, &first, &second));
     for (first) |byte| try std.testing.expect(std.ascii.isHex(byte));
+}
+
+test "retry uses the same transaction ID and honors the HTTP delay before the Matrix delay" {
+    const gpa = std.testing.allocator;
+    var fixture: Fixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    try fixture.usePath("/retry-once");
+    var outcome = try matrix.Outbox.sendWithRetry(&fixture.client, gpa, message, .{
+        .policy = .{ .max_retries = 1, .max_server_delay_ms = 25 },
+    });
+    defer outcome.deinit(gpa);
+    try std.testing.expect(outcome == .sent);
+    try std.testing.expectEqualStrings("$sent", outcome.sent.event_id);
+    try fixture.expectCounts(4, 2);
+}
+
+test "retry stops for terminal failures, expired tokens, server delay caps and deadlines" {
+    const gpa = std.testing.allocator;
+    const cases = [_]struct {
+        path: []const u8,
+        options: matrix.Outbox.RetryOptions = .{ .policy = .{ .max_retries = 2, .initial_delay_ms = 0 } },
+        failure: std.meta.Tag(send.Failure),
+        status: ?u16 = null,
+        sends: usize = 1,
+    }{
+        .{ .path = "/forbidden", .failure = .matrix_error, .status = 403 },
+        .{ .path = "/check-encrypted", .failure = .encrypted_room, .sends = 0 },
+        .{ .path = "/expired", .failure = .matrix_error, .status = 401 },
+        .{ .path = "/check-expired", .failure = .encryption_check, .status = 401, .sends = 0 },
+        .{
+            .path = "/retry-header",
+            .options = .{ .policy = .{ .max_retries = 2, .max_server_delay_ms = 999 } },
+            .failure = .http_status,
+            .status = 503,
+        },
+        .{
+            .path = "/retry-header",
+            .options = .{
+                .policy = .{ .max_retries = 2 },
+                .send_options = .{ .timeout = .{ .duration = .{ .raw = .fromMilliseconds(500), .clock = .awake } } },
+            },
+            .failure = .http_status,
+            .status = 503,
+        },
+    };
+    for (cases) |case| {
+        var fixture: Fixture = undefined;
+        try fixture.init();
+        defer fixture.deinit();
+        try fixture.usePath(case.path);
+        const io = std.testing.io;
+        const start = std.Io.Clock.awake.now(io);
+        var outcome = try matrix.Outbox.sendWithRetry(&fixture.client, gpa, message, case.options);
+        defer outcome.deinit(gpa);
+        try std.testing.expectEqual(case.failure, std.meta.activeTag(outcome.failed));
+        if (case.status) |status| switch (outcome.failed) {
+            .matrix_error => |reason| try std.testing.expectEqual(status, reason.value.status),
+            .http_status => |reason| {
+                try std.testing.expectEqual(status, reason.status);
+                try std.testing.expectEqualStrings("1", reason.retry_after.?);
+                try std.testing.expect(start.durationTo(std.Io.Clock.awake.now(io)).toMilliseconds() < 500);
+            },
+            .encryption_check => |check| try std.testing.expectEqual(status, check.matrix_error.value.status),
+            else => unreachable,
+        };
+        try fixture.expectCounts(1 + case.sends, case.sends);
+    }
+}
+
+test "retry delay preserves both hints and falls back to equal jitter" {
+    const gpa = std.testing.allocator;
+    var fixture: Fixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    try fixture.usePath("/retry-once");
+    var outcome = try fixture.client.sendText(gpa, message, .{});
+    defer outcome.deinit(gpa);
+    try std.testing.expectEqualStrings("0", outcome.failed.matrix_error.retry_after.?);
+    try std.testing.expectEqual(10_000, outcome.failed.matrix_error.value.retry_after_ms.?);
+    const policy: matrix.RetryPolicy = .{ .max_retries = 4, .initial_delay_ms = 100, .max_delay_ms = 300 };
+    try std.testing.expectEqual(0, matrix.Outbox.retryDelayMs(outcome.failed, policy, 0, 0, 0).?);
+    try std.testing.expectEqual(100, matrix.Outbox.retryDelayMs(.{ .transport = .connection_failed }, policy, 1, 0, 0).?);
+    try std.testing.expectEqual(300, matrix.Outbox.retryDelayMs(.{ .transport = .connection_failed }, policy, 3, 0, std.math.maxInt(u64)).?);
+    try fixture.usePath("/retry-matrix");
+    var matrix_only = try fixture.client.sendText(gpa, message, .{});
+    defer matrix_only.deinit(gpa);
+    try std.testing.expectEqual(125, matrix.Outbox.retryDelayMs(matrix_only.failed, policy, 0, 0, 0).?);
+}
+
+test "retry backoff is interrupted by cancellation" {
+    const gpa = std.testing.allocator;
+    var fixture: Fixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    try fixture.usePath("/retry-header");
+    const io = std.testing.io;
+    var future = try io.concurrent(matrix.Outbox.sendWithRetry, .{ &fixture.client, gpa, message, matrix.Outbox.RetryOptions{
+        .policy = .{ .max_retries = 2 },
+        .send_options = .{ .timeout = .none },
+    } });
+    var joined = false;
+    defer if (!joined) {
+        if (future.cancel(io)) |value| {
+            var outcome = value;
+            outcome.deinit(gpa);
+        } else |_| {}
+    };
+    const wait = std.Io.Clock.Timestamp.fromNow(io, .{ .raw = .fromSeconds(2), .clock = .awake });
+    while (fixture.server.target_hits.load(.acquire) == 0) {
+        if (wait.durationFromNow(io).raw.nanoseconds <= 0) return error.NoSend;
+        try io.sleep(.fromMilliseconds(1), .awake);
+    }
+    try io.sleep(.fromMilliseconds(75), .awake);
+    const start = std.Io.Clock.awake.now(io);
+    const result = future.cancel(io);
+    joined = true;
+    if (result) |value| {
+        var outcome = value;
+        outcome.deinit(gpa);
+        return error.RetryWasNotCanceled;
+    } else |err| try std.testing.expectEqual(error.Canceled, err);
+    try std.testing.expect(start.durationTo(std.Io.Clock.awake.now(io)).toMilliseconds() < 500);
+    try fixture.expectCounts(2, 1);
+}
+
+test "retry cleans up intermediate failures on allocation failure and exhaustion" {
+    var fixture: Fixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    try fixture.usePath("/limited");
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, struct {
+        fn run(gpa: std.mem.Allocator, client: *SyncClient) !void {
+            var outcome = try matrix.Outbox.sendWithRetry(client, gpa, message, .{ .policy = .{ .max_retries = 1 } });
+            defer outcome.deinit(gpa);
+            try std.testing.expectEqual(429, outcome.failed.matrix_error.value.status);
+        }
+    }.run, .{&fixture.client});
 }
