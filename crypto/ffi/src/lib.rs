@@ -670,6 +670,23 @@ pub unsafe extern "C" fn matrix_crypto_machine_update_tracked_users(
 }
 
 #[unsafe(no_mangle)]
+pub unsafe extern "C" fn matrix_crypto_machine_invalidate_group_session(
+    machine: *mut Machine,
+    room: Input,
+    out_error: *mut Error,
+) -> Code {
+    boundary(out_error, || {
+        with_machine(machine, |machine| {
+            let room = RoomId::parse(room.nonempty()?).map_err(|_| Code::InvalidArgument)?;
+            machine
+                .runtime
+                .block_on(machine.olm.discard_room_key(&room))?;
+            Ok(())
+        })
+    })
+}
+
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn matrix_crypto_machine_share_room_key(
     machine: *mut Machine,
     room: Input,
@@ -718,11 +735,32 @@ pub unsafe extern "C" fn matrix_crypto_machine_share_room_key_with_settings(
                 encryption_settings.rotation_period_msgs = s.rotation_period_msgs;
             }
         }
-        let requests = machine.runtime.block_on(machine.olm.share_room_key(
-            &room,
-            users.iter().map(AsRef::as_ref),
-            encryption_settings,
-        ))?;
+        let requests = machine.runtime.block_on(async {
+            if !settings.is_null()
+                && let Some(existing) = machine
+                    .olm
+                    .store()
+                    .get_outbound_group_session(&room)
+                    .await?
+            {
+                let prev = existing.settings();
+                if !existing.expired()
+                    && !existing.invalidated()
+                    && (encryption_settings.rotation_period_msgs < prev.rotation_period_msgs
+                        || encryption_settings.rotation_period < prev.rotation_period)
+                {
+                    machine.olm.discard_room_key(&room).await?;
+                }
+            }
+            machine
+                .olm
+                .share_room_key(
+                    &room,
+                    users.iter().map(AsRef::as_ref),
+                    encryption_settings,
+                )
+                .await
+        })?;
         let serialized = requests
             .iter()
             .map(|r| Request::to_device(&r.txn_id, r))
@@ -930,19 +968,24 @@ mod tests {
             Code::InvalidArgument
         );
 
-        // Matrix error JSON wrapped in HTTP 200 rejected on mark_request_as_sent.
-        assert_eq!(
-            unsafe {
-                matrix_crypto_machine_mark_request_as_sent(
-                    machine,
-                    input(b"txn1"),
-                    4, // to_device
-                    input(br#"{"errcode":"M_UNKNOWN","error":"failed"}"#),
-                    ptr::null_mut(),
-                )
-            },
-            Code::InvalidJson
-        );
+        // Matrix error JSON wrapped in HTTP 200 (string or non-string errcode) rejected.
+        for payload in [
+            br#"{"errcode":"M_UNKNOWN","error":"failed"}"#.as_slice(),
+            br#"{"errcode":123}"#.as_slice(),
+        ] {
+            assert_eq!(
+                unsafe {
+                    matrix_crypto_machine_mark_request_as_sent(
+                        machine,
+                        input(b"txn1"),
+                        4, // to_device
+                        input(payload),
+                        ptr::null_mut(),
+                    )
+                },
+                Code::InvalidJson
+            );
+        }
 
         assert_eq!(unsafe { matrix_crypto_machine_free(machine) }, Code::Ok);
     }

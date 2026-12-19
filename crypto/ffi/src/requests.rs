@@ -143,7 +143,7 @@ pub(crate) async fn acknowledge(
     response: &str,
 ) -> Result<()> {
     let object = parse::<JsonObject>(response)?;
-    if object.get("errcode").is_some_and(Value::is_string) {
+    if object.contains_key("errcode") {
         return Err(Code::InvalidJson);
     }
     let response = http::Response::new(response.as_bytes());

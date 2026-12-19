@@ -52,8 +52,21 @@ fn endpointHandler(_: std.Io, target: []const u8, w: *std.Io.Writer, state: *Tes
     if (std.mem.eql(u8, target, "/badmem/_matrix/client/v3/rooms/" ++ encoded_room ++ "/joined_members")) {
         return TestServer.replyJson(w, "200 OK", "{\"joined\":{\"@alice:example.org\":{},\"not-a-user\":{}}}");
     }
+    if (std.mem.eql(u8, target, "/errcodejm/_matrix/client/v3/rooms/" ++ encoded_room ++ "/joined_members")) {
+        return TestServer.replyJson(w, "200 OK", "{\"joined\":{},\"errcode\":\"M_UNKNOWN\"}");
+    }
     if (std.mem.eql(u8, target, "/wrap200/_matrix/client/v3/keys/upload")) {
         return TestServer.replyJson(w, "200 OK", "{\"errcode\":\"M_UNKNOWN\",\"error\":\"wrapped\"}");
+    }
+    if (std.mem.eql(u8, target, "/wrapnum200/_matrix/client/v3/keys/upload")) {
+        return TestServer.replyJson(w, "200 OK", "{\"errcode\":123}");
+    }
+    if (std.mem.eql(u8, target, "/dropconn/_matrix/client/v3/keys/upload")) {
+        return false; // Close connection without sending a response.
+    }
+    if (std.mem.eql(u8, target, "/stall/_matrix/client/v3/keys/upload")) {
+        state.stall();
+        return false;
     }
     if (std.mem.eql(u8, target, "/badjson200/_matrix/client/v3/keys/upload")) {
         return TestServer.replyJson(w, "200 OK", "not-json");
@@ -257,6 +270,15 @@ test "endpoints validate JSON, room encryption, member IDs cleanly without leaks
         try std.testing.expect(out == .failed and out.failed == .invalid_response);
     }
 
+    // Top-level errcode key on HTTP 200 joined_members is rejected.
+    {
+        var errcode_jm = try makeSession(allocator, &server, "/errcodejm", alice, alice_device, "tok");
+        defer errcode_jm.deinit(allocator);
+        var out = try endpoints.joinedMembers(&http, allocator, &errcode_jm, room_id, .{});
+        defer out.deinit(allocator);
+        try std.testing.expect(out == .failed and out.failed == .invalid_response);
+    }
+
     // roomEncryption failure cases: 404 M_NOT_FOUND, unsupported algorithm, invalid rotation token.
     {
         var unenc = try makeSession(allocator, &server, "/unenc", alice, alice_device, "tok");
@@ -373,6 +395,37 @@ test "session mismatch and expired deadlines fail before any network I/O" {
     try std.testing.expect(s_to == .failed and s_to.failed == .http and s_to.failed.http == .transport);
     try std.testing.expectEqual(endpoints.TransportFailure.timeout, s_to.failed.http.transport);
     try std.testing.expectEqual(@as(usize, 0), server.requests.load(.acquire));
+
+    // Lock contention honors caller's deadline while another call is stalled in flight.
+    var stall_session = try makeSession(allocator, &server, "/stall", alice, alice_device, "tok");
+    defer stall_session.deinit(allocator);
+    var holder = try io.concurrent(Client.flushOutgoingRequests, .{
+        &client,
+        io,
+        allocator,
+        &http,
+        &stall_session,
+        Client.RequestOptions{},
+    });
+    try server.stall_entered.waitTimeout(io, .{ .duration = .{ .raw = .fromSeconds(2), .clock = .awake } });
+
+    var waiter = try client.flushOutgoingRequests(io, allocator, &http, &ok_session, .{
+        .timeout = .{ .duration = .{ .raw = .fromMilliseconds(50), .clock = .awake } },
+    });
+    defer waiter.deinit(allocator);
+    try std.testing.expect(waiter == .failed and waiter.failed.reason == .http and waiter.failed.reason.http == .transport);
+    try std.testing.expectEqual(endpoints.TransportFailure.timeout, waiter.failed.reason.http.transport);
+
+    var waiter_send = try client.sendEncryptedText(io, allocator, &http, &ok_session, room_id, "t-contend", "hi", .{
+        .timeout = .{ .duration = .{ .raw = .fromMilliseconds(50), .clock = .awake } },
+    });
+    defer waiter_send.deinit(allocator);
+    try std.testing.expect(waiter_send == .failed and waiter_send.failed == .http and waiter_send.failed.http == .transport);
+    try std.testing.expectEqual(endpoints.TransportFailure.timeout, waiter_send.failed.http.transport);
+
+    try server.releaseStall();
+    var holder_out = try holder.await(io);
+    holder_out.deinit(allocator);
 }
 
 test "failed flushOutgoingRequests never acknowledges on 401, 500, wrapped-errcode 200, or invalid JSON 200" {
@@ -388,11 +441,13 @@ test "failed flushOutgoingRequests never acknowledges on 401, 500, wrapped-errco
     defer machine.deinit() catch @panic("crypto shutdown failed");
     var client = Client.init(machine);
 
-    const cases = [_]struct { path: []const u8, expect_matrix: bool, expect_invalid: bool }{
-        .{ .path = "", .expect_matrix = true, .expect_invalid = false },
-        .{ .path = "/err500", .expect_matrix = false, .expect_invalid = false },
-        .{ .path = "/wrap200", .expect_matrix = false, .expect_invalid = true },
-        .{ .path = "/badjson200", .expect_matrix = false, .expect_invalid = true },
+    const cases = [_]struct { path: []const u8, kind: enum { matrix, invalid, transport, status500 } }{
+        .{ .path = "", .kind = .matrix },
+        .{ .path = "/err500", .kind = .status500 },
+        .{ .path = "/wrap200", .kind = .invalid },
+        .{ .path = "/wrapnum200", .kind = .invalid },
+        .{ .path = "/badjson200", .kind = .invalid },
+        .{ .path = "/dropconn", .kind = .transport },
     };
 
     for (cases) |case| {
@@ -404,13 +459,14 @@ test "failed flushOutgoingRequests never acknowledges on 401, 500, wrapped-errco
         try std.testing.expect(outcome == .failed);
         try std.testing.expectEqual(@as(usize, 0), outcome.failed.sent_count);
         try std.testing.expectEqual(crypto.RequestKind.keys_upload, outcome.failed.kind.?);
-        if (case.expect_matrix) {
-            try std.testing.expect(outcome.failed.reason.http == .matrix_error);
-            try std.testing.expectEqualStrings("M_UNKNOWN_TOKEN", outcome.failed.reason.http.matrix_error.value.errcode);
-        } else if (case.expect_invalid) {
-            try std.testing.expect(outcome.failed.reason.http == .invalid_response);
-        } else {
-            try std.testing.expectEqual(@as(u16, 500), outcome.failed.reason.http.http_status.status);
+        switch (case.kind) {
+            .matrix => {
+                try std.testing.expect(outcome.failed.reason.http == .matrix_error);
+                try std.testing.expectEqualStrings("M_UNKNOWN_TOKEN", outcome.failed.reason.http.matrix_error.value.errcode);
+            },
+            .invalid => try std.testing.expect(outcome.failed.reason.http == .invalid_response),
+            .transport => try std.testing.expect(outcome.failed.reason.http == .transport),
+            .status500 => try std.testing.expectEqual(@as(u16, 500), outcome.failed.reason.http.http_status.status),
         }
 
         // Request must still be pending after every failure kind.
@@ -803,10 +859,12 @@ const SyntheticHomeserver = struct {
             self.event_counter += 1;
             self.send_count += 1;
             const event_id = try std.fmt.allocPrint(self.allocator, "$enc-{d}:example.org", .{self.event_counter});
-            errdefer self.allocator.free(event_id);
+            var txn_owned = false;
+            errdefer if (!txn_owned) self.allocator.free(event_id);
             const txn_copy = try self.allocator.dupe(u8, txn);
-            errdefer self.allocator.free(txn_copy);
+            errdefer if (!txn_owned) self.allocator.free(txn_copy);
             try self.txn_event_ids.put(self.allocator, txn_copy, event_id);
+            txn_owned = true;
 
             const content_val = try std.json.parseFromSliceLeaky(std.json.Value, a, body, .{});
             const ev_json = try std.json.Stringify.valueAlloc(self.allocator, .{
@@ -873,8 +931,8 @@ test "full synthetic loopback round-trip rotates keys per room settings, tracks 
     var url_buf: [128]u8 = undefined;
     const base_url = try server.url(&url_buf);
 
-    // Non-default rotation_period_msgs = 1 forces a new Megolm session on message 2.
-    server.encryption_json = "{\"algorithm\":\"m.megolm.v1.aes-sha2\",\"rotation_period_msgs\":1}";
+    // Start with default rotation_period_msgs = 100; message 1 creates session 1.
+    server.encryption_json = "{\"algorithm\":\"m.megolm.v1.aes-sha2\",\"rotation_period_msgs\":100}";
 
     var http = matrix.HttpClient.init(allocator, io);
     defer http.deinit();
@@ -941,6 +999,9 @@ test "full synthetic loopback round-trip rotates keys per room settings, tracks 
     const session_1 = try server.sessionIdAt(allocator, 0);
     defer allocator.free(session_1);
 
+    // Tighten room m.room.encryption to rotation_period_msgs = 1: message 2 must rotate immediately!
+    server.encryption_json = "{\"algorithm\":\"m.megolm.v1.aes-sha2\",\"rotation_period_msgs\":1}";
+
     // Second send drops the PUT response; caller retries with SAME txn_id and gets SAME event_id.
     server.drop_next_put_response = true;
     var dropped = try alice_client.sendEncryptedText(io, allocator, &http, &alice_session, room_id, "txn-second", "follow-up message", .{});
@@ -952,7 +1013,7 @@ test "full synthetic loopback round-trip rotates keys per room settings, tracks 
     try std.testing.expectEqualStrings("$enc-2:example.org", retry_send.sent);
     const session_2 = try server.sessionIdAt(allocator, 1);
     defer allocator.free(session_2);
-    // rotation_period_msgs = 1 forced a new Megolm session!
+    // Tightening from 100 -> 1 invalidated session 1 and rotated to a new Megolm session!
     try std.testing.expect(!std.mem.eql(u8, session_1, session_2));
 
     // Bob receives both room keys via processSyncChanges and decrypts both events.
@@ -989,6 +1050,14 @@ test "full synthetic loopback round-trip rotates keys per room settings, tracks 
     var replay_second = try bob_client.decryptRoomEvent(allocator, room_id, second_raw);
     defer replay_second.deinit(allocator);
     try std.testing.expectEqualStrings("follow-up message", replay_second.event.object.get("content").?.object.get("body").?.string);
+
+    // Exercise decryptRoomEvent allocation failures on a REAL encrypted RawEvent (success path).
+    try std.testing.checkAllAllocationFailures(allocator, struct {
+        fn run(alloc: std.mem.Allocator, client: *Client, raw: matrix.sync.RawEvent) !void {
+            var dec = try client.decryptRoomEvent(alloc, room_id, raw);
+            dec.deinit(alloc);
+        }
+    }.run, .{ &bob_client, first_raw });
 
     // Departed member (Bob leaves -> only Alice joined): self-only room encrypts cleanly
     // AND sends NO fresh room key to Bob!

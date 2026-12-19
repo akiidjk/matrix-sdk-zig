@@ -285,7 +285,7 @@ pub fn roomEncryption(
     defer doc.deinit();
 
     if (doc.value != .object) return .{ .failed = .invalid_response };
-    if (hasErrcodeString(doc.value.object)) return .{ .failed = .invalid_response };
+    if (hasErrcodeKey(doc.value.object)) return .{ .failed = .invalid_response };
     const algorithm = doc.value.object.get("algorithm") orelse return .{ .failed = .unsupported_encryption };
     if (algorithm != .string) return .{ .failed = .invalid_response };
     if (!std.mem.eql(u8, algorithm.string, "m.megolm.v1.aes-sha2")) {
@@ -346,6 +346,7 @@ pub fn joinedMembers(
     defer doc.deinit();
 
     if (doc.value != .object) return .{ .failed = .invalid_response };
+    if (hasErrcodeKey(doc.value.object)) return .{ .failed = .invalid_response };
     const joined_val = doc.value.object.get("joined") orelse return .{ .failed = .invalid_response };
     if (joined_val != .object) return .{ .failed = .invalid_response };
 
@@ -434,9 +435,8 @@ pub fn isValidJsonObject(allocator: std.mem.Allocator, bytes: []const u8) std.me
     return doc.value == .object;
 }
 
-fn hasErrcodeString(obj: std.json.ObjectMap) bool {
-    const val = obj.get("errcode") orelse return false;
-    return val == .string;
+fn hasErrcodeKey(obj: std.json.ObjectMap) bool {
+    return obj.contains("errcode");
 }
 
 fn parseOptionalUnsigned(maybe_val: ?std.json.Value) error{InvalidNumber}!?u64 {
@@ -551,7 +551,7 @@ fn sendJsonBody(
             else => return .{ .failed = .invalid_response },
         };
         defer doc.deinit();
-        if (doc.value != .object or hasErrcodeString(doc.value.object)) {
+        if (doc.value != .object or hasErrcodeKey(doc.value.object)) {
             return .{ .failed = .invalid_response };
         }
     }
