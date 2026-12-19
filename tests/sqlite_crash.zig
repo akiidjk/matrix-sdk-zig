@@ -48,7 +48,7 @@ fn child(io: std.Io, allocator: std.mem.Allocator, path: []const u8) !void {
         defer doc.deinit();
         var changes = try store.apply(store.next_batch, &doc.value);
         defer changes.deinit();
-        try db.save(changes);
+        try db.save(allocator, changes);
         try stdout.writeStreamingAll(io, ".");
     }
 }

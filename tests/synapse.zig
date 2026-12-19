@@ -335,7 +335,7 @@ fn probeSync(
             var initial = try syncer.next(options);
             defer initial.deinit(allocator);
             switch (initial) {
-                .updated => |update| db.save(update.changes) catch |err| return storeError(err),
+                .updated => |update| db.save(allocator, update.changes) catch |err| return storeError(err),
                 .failed => |reason| return syncError(reason),
             }
         }
@@ -427,7 +427,7 @@ fn nextRoomUpdate(syncer: *matrix.SyncClient, db: *Store, options: matrix.SyncCl
         switch (outcome) {
             .failed => |reason| return syncError(reason),
             .updated => |update| {
-                db.save(update.changes) catch |err| return storeError(err);
+                db.save(syncer.store.allocator, update.changes) catch |err| return storeError(err);
                 if (update.changes.rooms.len != 0) {
                     if (!std.mem.eql(u8, update.changes.rooms[0].room_id, room_id)) return error.RoomNotSynced;
                     return outcome;

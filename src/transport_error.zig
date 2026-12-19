@@ -8,6 +8,8 @@ pub const MatrixHttpError = struct {
     parsed: std.json.Parsed(std.json.Value),
     /// Decoded Matrix standard error response; valid until `deinit`.
     value: MatrixError,
+    /// HTTP Retry-After header, owned by `parsed` when present.
+    retry_after: ?[]const u8 = null,
 
     pub fn deinit(self: *MatrixHttpError) void {
         self.parsed.deinit();
@@ -15,13 +17,40 @@ pub const MatrixHttpError = struct {
     }
 };
 
+pub const HttpStatus = struct {
+    status: u16,
+    /// HTTP Retry-After header, valid until the owning failure is deinitialized.
+    retry_after: ?[]const u8 = null,
+    allocator: std.mem.Allocator = .failing,
+
+    fn init(allocator: std.mem.Allocator, response: HttpClient.Response) error{OutOfMemory}!HttpStatus {
+        return .{
+            .status = response.status,
+            .retry_after = if (response.retry_after) |header| try allocator.dupe(u8, header) else null,
+            .allocator = allocator,
+        };
+    }
+
+    pub fn deinit(self: *HttpStatus) void {
+        if (self.retry_after) |header| self.allocator.free(header);
+        self.* = undefined;
+    }
+};
+
 /// Maps a non-200 response to `Failure.matrix_error` or `Failure.http_status`.
 pub fn statusFailure(comptime Failure: type, allocator: std.mem.Allocator, response: HttpClient.Response) std.mem.Allocator.Error!Failure {
+    const keeps_retry_after = @FieldType(Failure, "http_status") == HttpStatus;
     if (response.status >= 400 and response.body.len != 0) {
-        if (try parseMatrixErrorResponse(allocator, response.status, response.body)) |matrix_err| {
+        if (try parseMatrixErrorResponse(allocator, response.status, response.body)) |parsed| {
+            var matrix_err = parsed;
+            errdefer matrix_err.deinit();
+            if (keeps_retry_after) {
+                if (response.retry_after) |header| matrix_err.retry_after = try matrix_err.parsed.arena.allocator().dupe(u8, header);
+            }
             return .{ .matrix_error = matrix_err };
         }
     }
+    if (keeps_retry_after) return .{ .http_status = try HttpStatus.init(allocator, response) };
     return .{ .http_status = response.status };
 }
 

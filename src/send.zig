@@ -55,7 +55,7 @@ pub const Failure = union(enum) {
     /// Non-200 HTTP error carrying a valid Matrix standard error JSON payload.
     matrix_error: transport_error.MatrixHttpError,
     /// Non-200 HTTP response without a valid Matrix error payload (including unfollowed 3xx).
-    http_status: u16,
+    http_status: HttpStatus,
     response_too_large,
     /// HTTP 200 response without a valid event ID.
     invalid_send_response,
@@ -64,6 +64,7 @@ pub const Failure = union(enum) {
     pub fn deinit(self: *Failure) void {
         switch (self.*) {
             .matrix_error => |*err| err.deinit(),
+            .http_status => |*status| status.deinit(),
             .encryption_check => |*reason| reason.deinit(),
             else => {},
         }
@@ -71,16 +72,19 @@ pub const Failure = union(enum) {
     }
 };
 
+pub const HttpStatus = transport_error.HttpStatus;
+
 pub const CheckFailure = union(enum) {
     /// As in `Failure`. `M_NOT_FOUND` with status 404 is not a failure.
     matrix_error: transport_error.MatrixHttpError,
-    http_status: u16,
+    http_status: HttpStatus,
     response_too_large,
     transport: transport_error.TransportFailure,
 
     pub fn deinit(self: *CheckFailure) void {
         switch (self.*) {
             .matrix_error => |*err| err.deinit(),
+            .http_status => |*status| status.deinit(),
             else => {},
         }
         self.* = undefined;

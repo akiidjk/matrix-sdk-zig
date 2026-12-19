@@ -72,7 +72,7 @@ defer db.close();
 client.store = try db.load(allocator); // Right after SyncClient.init.
 
 // For every updated outcome, before the next call:
-try db.save(update.changes);
+try db.save(allocator, update.changes);
 ```
 
 `save` is one transaction, so an interrupted process resumes from the last saved batch. If it fails, retry it or stop, but do not call `next`. Saved to-device messages stay in `db.toDevice` until `db.deleteToDevice`. Read history with `db.timeline` and missing ranges with `db.gaps`.
