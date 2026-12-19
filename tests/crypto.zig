@@ -266,3 +266,24 @@ fn expectMessage(alloc: std.mem.Allocator, machine: *crypto.Machine, encrypted: 
     try std.testing.expectEqualStrings("m.room.message", (try field(event, "type")).string);
     try std.testing.expectEqualStrings(body, (try field(try field(event, "content"), "body")).string);
 }
+
+test "invalidateGroupSession rotates the outbound Megolm session on next share" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+
+    const sender = try crypto.Machine.openMemory(alice, "ALICEINV");
+    defer sender.deinit() catch @panic("crypto shutdown failed");
+
+    const users_json = try stringify(alloc, .{alice});
+    _ = try sender.shareRoomKey(alloc, room, users_json);
+    const first_raw = try sender.encryptRoomEvent(alloc, room, "m.room.message", "{\"msgtype\":\"m.text\",\"body\":\"one\"}");
+    const first_session = (try field(try parseValue(alloc, first_raw), "session_id")).string;
+
+    try sender.invalidateGroupSession(room);
+    _ = try sender.shareRoomKey(alloc, room, users_json);
+    const second_raw = try sender.encryptRoomEvent(alloc, room, "m.room.message", "{\"msgtype\":\"m.text\",\"body\":\"two\"}");
+    const second_session = (try field(try parseValue(alloc, second_raw), "session_id")).string;
+
+    try std.testing.expect(!std.mem.eql(u8, first_session, second_session));
+}

@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Add `matrix_crypto.endpoints` (keys upload/query/claim, `sendToDevice`, `joined_members`, `send/m.room.encrypted`) and `matrix_crypto.Client` (caller-driven sync processing, outgoing request flushing that acknowledges only after HTTP 200, encrypted sends without plaintext fallback, and decryption with `encryption_info`) when `-Dcrypto=true`. Add offline loopback tests (`tests/crypto_client.zig`) and a disposable Synapse E2EE probe (`zig build test-integration-crypto -Dcrypto=true`).
 - Add the optional `matrix_crypto` module and C ABI on native GNU/Linux. The offline suite exercises a two-device encrypted exchange, passphrase-protected SQLite persistence and duplicate delivery after restart.
 - Reconcile local echoes by room and transaction ID or recorded event ID. `matrix_sqlite.Store.save` now takes an allocator and commits outbox removal with the timeline and sync checkpoint.
 - Add opt-in `Outbox.sendWithRetry` and `Outbox.retryDelayMs` with Retry-After precedence, jitter, deadlines and cancellation. Expired tokens return immediately for caller refresh. The `send.Failure.http_status` and `send.CheckFailure.http_status` payloads now expose `.status` and optional `.retry_after`.
