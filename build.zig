@@ -123,7 +123,7 @@ pub fn build(b: *std.Build) void {
     };
 
     if (b.option(bool, "crypto", "Provide the optional matrix_crypto module") orelse false) {
-        addCrypto(b, target, optimize, check, test_step);
+        addCrypto(b, target, optimize, matrix, sqlite_module, check, test_step);
     }
 
     const examples = b.step("examples", "Compile SDK examples");
@@ -183,10 +183,12 @@ fn addCrypto(
     b: *std.Build,
     target: std.Build.ResolvedTarget,
     optimize: std.builtin.OptimizeMode,
+    matrix: *std.Build.Module,
+    sqlite_module: ?*std.Build.Module,
     check: *std.Build.Step,
     test_step: *std.Build.Step,
 ) void {
-    const test_crypto = b.step("test-crypto", "Run the offline crypto ABI tests");
+    const test_crypto = b.step("test-crypto", "Run the offline crypto ABI and client tests");
     const host = b.graph.host.result;
     if (target.result.os.tag != .linux or target.result.abi != .gnu or
         host.os.tag != .linux or host.abi != .gnu or target.result.cpu.arch != host.cpu.arch)
@@ -219,6 +221,7 @@ fn addCrypto(
         .target = target,
         .optimize = optimize,
         .link_libc = true,
+        .imports = &.{.{ .name = "matrix", .module = matrix }},
     });
     matrix_crypto.addObjectFile(library);
     matrix_crypto.addRPathSpecial("$ORIGIN");
@@ -240,6 +243,39 @@ fn addCrypto(
     run.enableTestRunnerMode();
     test_crypto.dependOn(&run.step);
     test_step.dependOn(&run.step);
+
+    const client_tests = b.addTest(.{ .root_module = b.createModule(.{
+        .root_source_file = b.path("tests/crypto_client.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{
+            .{ .name = "matrix", .module = matrix },
+            .{ .name = "matrix_crypto", .module = matrix_crypto },
+        },
+    }) });
+    check.dependOn(&client_tests.step);
+    const run_client = b.addRunFile(test_files.addCopyFile(client_tests.getEmittedBin(), "test-crypto-client"));
+    run_client.enableTestRunnerMode();
+    test_crypto.dependOn(&run_client.step);
+    test_step.dependOn(&run_client.step);
+
+    if (sqlite_module) |sqlite| {
+        const synapse_crypto = b.addExecutable(.{ .name = "synapse-crypto", .root_module = b.createModule(.{
+            .root_source_file = b.path("tests/synapse_crypto.zig"),
+            .target = target,
+            .optimize = optimize,
+            .imports = &.{
+                .{ .name = "matrix", .module = matrix },
+                .{ .name = "matrix_sqlite", .module = sqlite },
+                .{ .name = "matrix_crypto", .module = matrix_crypto },
+            },
+        }) });
+        check.dependOn(&synapse_crypto.step);
+        const integration = b.addSystemCommand(&.{"sh"});
+        integration.addFileArg(b.path("infra/synapse/check_crypto.sh"));
+        integration.addFileArg(test_files.addCopyFile(synapse_crypto.getEmittedBin(), "synapse-crypto"));
+        b.step("test-integration-crypto", "Check E2EE exchange against disposable Synapse and PostgreSQL").dependOn(&integration.step);
+    }
 }
 
 const ExampleWiring = struct {

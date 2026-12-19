@@ -12,7 +12,7 @@ M1 provides offline protocol types. M2 adds the reusable HTTP GET transport (`Ht
 
 `-Dcrypto=true` exposes the experimental `matrix_crypto` module and builds the Matrix Rust SDK crypto backend behind [a C ABI](crypto/include/matrix_crypto.h). The module owns a current-thread Tokio runtime per machine and supports memory and SQLite crypto stores. The SDK and crypto SQLite databases are separate. A caller passes sync changes to the crypto machine and drives its key uploads, queries, claims and to-device sends. It must serialize calls on each machine and open each crypto store directory once. The default build has no Rust dependency.
 
-The ABI passes UTF-8 slices and returns owned buffers with explicit release functions. Zig copies results into the caller's allocator. Room decryptions return sender verification metadata for the caller's trust decision. Enabling this module leaves client session integration scheduled separately. See [ADR 1](docs/adr/001-boundaries.md) for the adoption gates.
+The ABI passes UTF-8 slices and returns owned buffers with explicit release functions. Zig copies results into the caller's allocator. Room decryptions return sender verification metadata for the caller's trust decision. `matrix_crypto.endpoints` provides authenticated Matrix v1.19 HTTP helpers for key upload/query/claim, to-device sends, joined-member lookup and encrypted room sends, and `matrix_crypto.Client` coordinates sync changes (to be called before persisting the checkpoint), outgoing request flushing, key claiming/sharing, encrypted sending without plaintext fallback, and decryption. Calls taking `std.Io` are serialized per `Client` with an internal mutex. See [ADR 1](docs/adr/001-boundaries.md) for the adoption gates.
 
 ## Recovery
 
