@@ -1,6 +1,7 @@
 //! Exchanges messages between alice and bob on the disposable Synapse started by `infra/synapse/check.sh`.
 const std = @import("std");
 const matrix = @import("matrix");
+const Store = @import("matrix_sqlite").Store;
 
 const timeout: std.Io.Timeout = .{ .duration = .{ .raw = .fromSeconds(10), .clock = .awake } };
 
@@ -22,12 +23,12 @@ pub fn main(init: std.process.Init) !void {
     var bob: Account = undefined;
     try bob.init(init.gpa, &http, args[1], "bob", lines.next() orelse return error.MissingPassword);
     defer bob.deinit();
-    try exchange(init.io, &alice, &bob);
+    try exchange(init.io, &alice, &bob, init.environ_map.get("TMPDIR") orelse "/tmp");
     try alice.logout();
     try bob.logout();
 }
 
-fn exchange(io: std.Io, alice: *Account, bob: *Account) !void {
+fn exchange(io: std.Io, alice: *Account, bob: *Account, parent_dir: []const u8) !void {
     const gpa = alice.gpa;
     const room_id = room: {
         const created = try alice.call(.POST, "createRoom", "{\"invite\":[\"@bob:matrix.test\"]}");
@@ -45,13 +46,12 @@ fn exchange(io: std.Io, alice: *Account, bob: *Account) !void {
     try alice.syncUntil(room_id, .join, null);
 
     const transaction_id = matrix.send.newTransactionId(io);
-    const first = try alice.send(room_id, &transaction_id, .text, "hello \"bob\" \u{1F44B}");
+    const first = try offlineReplay(io, alice, parent_dir, .{
+        .room_id = room_id,
+        .transaction_id = &transaction_id,
+        .body = "hello \"bob\" \u{1F44B}",
+    });
     defer gpa.free(first);
-    // The device keeps its transaction IDs across a token refresh.
-    try alice.refresh();
-    const repeated = try alice.send(room_id, &transaction_id, .text, "hello \"bob\" \u{1F44B}");
-    defer gpa.free(repeated);
-    if (!std.mem.eql(u8, first, repeated)) return error.DuplicateMessage;
     try bob.expectMessage(first, "m.text", "hello \"bob\" \u{1F44B}", null);
     try alice.expectMessage(first, "m.text", "hello \"bob\" \u{1F44B}", &transaction_id);
 
@@ -92,6 +92,79 @@ fn exchange(io: std.Io, alice: *Account, bob: *Account) !void {
 
     try bob.syncUntil(room_id, .join, "m.room.encryption");
     try bob.expectRefused(room_id, .encrypted_room);
+}
+
+fn offlineReplay(io: std.Io, alice: *Account, parent_dir: []const u8, message: matrix.send.TextMessage) ![]u8 {
+    const gpa = alice.gpa;
+    const random = matrix.send.newTransactionId(io);
+    const dir = try std.fs.path.join(gpa, &.{ parent_dir, &random });
+    defer gpa.free(dir);
+    const permissions: std.Io.File.Permissions = if (@hasDecl(std.Io.File.Permissions, "fromMode")) .fromMode(0o700) else .default_dir;
+    try std.Io.Dir.cwd().createDir(io, dir, permissions);
+    defer std.Io.Dir.cwd().deleteTree(io, dir) catch {};
+    const path = try std.fs.path.join(gpa, &.{ dir, "outbox.db" });
+    defer gpa.free(path);
+    const account: Store.Account = .{
+        .user_id = alice.session.user_id,
+        .device_id = alice.session.device_id orelse return error.MissingDeviceId,
+    };
+    {
+        var db = try Store.open(io, gpa, path, account);
+        defer db.close();
+        _ = try db.enqueueOutbox(message);
+    }
+
+    var outbox = blk: {
+        var db = try Store.open(io, gpa, path, account);
+        defer db.close();
+        break :blk try db.loadOutbox(gpa);
+    };
+    defer outbox.deinit();
+    const pending = try outbox.pending(gpa);
+    defer gpa.free(pending);
+    if (pending.len != 1) return error.OutboxNotRestored;
+    const entry = pending[0];
+    const first = try alice.send(entry.room_id, entry.transaction_id, entry.msgtype, entry.body);
+    errdefer gpa.free(first);
+    // Replay the still-pending entry after refreshing the same device, as if the response was lost.
+    try alice.refresh();
+    const repeated = try alice.send(entry.room_id, entry.transaction_id, entry.msgtype, entry.body);
+    defer gpa.free(repeated);
+    if (!std.mem.eql(u8, first, repeated)) return error.DuplicateMessage;
+
+    {
+        var syncer = matrix.SyncClient.init(gpa, alice.http, &alice.session);
+        defer syncer.deinit();
+        var db = try Store.open(io, gpa, path, account);
+        defer db.close();
+        for (0..10) |_| {
+            var outcome = try syncer.next(.{ .timeout_ms = 1000, .timeout = timeout });
+            defer outcome.deinit(gpa);
+            if (outcome != .updated) return error.SyncFailed;
+            try db.save(outcome.updated.changes);
+            var remaining = try db.outbox(gpa);
+            defer remaining.deinit();
+            if (remaining.items.len == 0) break;
+        } else return error.LocalEchoNotReconciled;
+    }
+
+    var db = try Store.open(io, gpa, path, account);
+    defer db.close();
+    var remaining = try db.loadOutbox(gpa);
+    defer remaining.deinit();
+    if (remaining.count() != 0) return error.LocalEchoNotReconciled;
+    var timeline = try db.timeline(gpa, entry.room_id, null, 100);
+    defer timeline.deinit();
+    var message_count: usize = 0;
+    for (timeline.items) |row| {
+        var event = try row.event.decode(gpa);
+        defer event.deinit();
+        if (!std.mem.eql(u8, event.value.event_type, "m.room.message")) continue;
+        if (!std.mem.eql(u8, row.event_id, first)) return error.DuplicateMessage;
+        message_count += 1;
+    }
+    if (message_count != 1) return error.UnexpectedMessageCount;
+    return first;
 }
 
 fn roomPath(gpa: std.mem.Allocator, room_id: []const u8, action: []const u8) ![]u8 {
