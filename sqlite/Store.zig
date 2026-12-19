@@ -7,7 +7,6 @@ const SyncStore = matrix.SyncStore;
 const Store = @This();
 
 connection: Connection,
-allocator: std.mem.Allocator,
 
 pub const Account = struct { user_id: []const u8, device_id: []const u8 };
 
@@ -107,7 +106,7 @@ const migrations = [_][]const u8{
 };
 
 /// Opens or creates the database at `path` for `account`. A new file is readable only by its owner.
-/// Keep the allocator alive until `close`. The content is not encrypted and never includes access tokens.
+/// The content is not encrypted and never includes access tokens.
 pub fn open(io: std.Io, allocator: std.mem.Allocator, path: []const u8, account: Account) OpenError!Store {
     // SQLite gives these names a special meaning and would silently keep nothing.
     if (path.len == 0 or std.mem.eql(u8, path, ":memory:") or std.mem.findScalar(u8, path, 0) != null) return error.CannotOpen;
@@ -138,7 +137,7 @@ pub fn open(io: std.Io, allocator: std.mem.Allocator, path: []const u8, account:
     try connection.exec("PRAGMA synchronous = FULL; PRAGMA foreign_keys = ON; PRAGMA trusted_schema = OFF");
     try migrate(connection, &migrations);
     try bindAccount(connection, account);
-    return .{ .connection = connection, .allocator = allocator };
+    return .{ .connection = connection };
 }
 
 pub fn close(self: *Store) void {
@@ -217,7 +216,7 @@ fn queryInt(connection: Connection, sql: []const u8) Connection.Error!i64 {
 /// which makes the server delete the to-device messages of this batch. Timeline echoes also
 /// remove their corresponding outbox entries in this transaction.
 /// On error nothing is saved and the same changes can be saved again.
-pub fn save(self: *Store, changes: SyncStore.Changes) SaveError!void {
+pub fn save(self: *Store, allocator: std.mem.Allocator, changes: SyncStore.Changes) SaveError!void {
     const connection = self.connection;
     try connection.exec("BEGIN IMMEDIATE");
     errdefer connection.rollback();
@@ -229,7 +228,7 @@ pub fn save(self: *Store, changes: SyncStore.Changes) SaveError!void {
         defer insert.deinit();
         for (changes.to_device) |event| try insert.run(&.{.{ .blob = event.bytes }});
     }
-    for (changes.rooms) |change| try saveRoom(connection, self.allocator, change);
+    for (changes.rooms) |change| try saveRoom(connection, allocator, change);
 
     var checkpoint = try connection.prepare("UPDATE account SET next_batch = ?");
     defer checkpoint.deinit();
@@ -716,7 +715,7 @@ test "each migration is atomic and continues after a failure" {
 
 test "version 2 adds the outbox and keeps the sync state" {
     const allocator = std.testing.allocator;
-    var store: Store = .{ .connection = try Connection.open(":memory:", .{}), .allocator = allocator };
+    var store: Store = .{ .connection = try Connection.open(":memory:", .{}) };
     defer store.close();
     const version_1 = migrations[0..1];
     try migrate(store.connection, version_1);

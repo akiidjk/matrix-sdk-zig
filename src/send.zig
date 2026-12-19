@@ -64,7 +64,7 @@ pub const Failure = union(enum) {
     pub fn deinit(self: *Failure) void {
         switch (self.*) {
             .matrix_error => |*err| err.deinit(),
-            .http_status => |status| status.deinit(),
+            .http_status => |*status| status.deinit(),
             .encryption_check => |*reason| reason.deinit(),
             else => {},
         }
@@ -84,7 +84,7 @@ pub const CheckFailure = union(enum) {
     pub fn deinit(self: *CheckFailure) void {
         switch (self.*) {
             .matrix_error => |*err| err.deinit(),
-            .http_status => |status| status.deinit(),
+            .http_status => |*status| status.deinit(),
             else => {},
         }
         self.* = undefined;

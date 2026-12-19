@@ -194,7 +194,11 @@ pub fn retryDelayMs(failure: send.Failure, policy: RetryPolicy, retries_used: u8
         else => null,
     };
     const http_delay = if (header) |value| RetryPolicy.parseRetryAfterMs(value, now_epoch_ms) else null;
-    if (http_delay orelse if (matrix_error) |err| err.value.retry_after_ms else null) |delay| {
+    const matrix_delay = if (matrix_error) |err|
+        if (err.value.status == 429 and std.mem.eql(u8, err.value.errcode, "M_LIMIT_EXCEEDED")) err.value.retry_after_ms else null
+    else
+        null;
+    if (http_delay orelse matrix_delay) |delay| {
         return if (delay <= policy.max_server_delay_ms) delay else null;
     }
     return policy.backoffDelayMs(retries_used, random_u64);
@@ -215,6 +219,7 @@ pub fn sendWithRetry(client: *SyncClient, allocator: std.mem.Allocator, message:
         var outcome = try client.sendText(allocator, message, attempt);
         errdefer outcome.deinit(allocator);
         if (outcome == .sent) return outcome;
+        if (retries_used >= options.policy.max_retries or classifyFailure(outcome.failed) != .retryable) return outcome;
         var random: u64 = undefined;
         io.random(std.mem.asBytes(&random));
         const delay = retryDelayMs(outcome.failed, options.policy, retries_used, std.Io.Clock.real.now(io).toMilliseconds(), random) orelse return outcome;
@@ -360,19 +365,22 @@ pub fn reconcileChanges(self: *Outbox, allocator: std.mem.Allocator, changes: Sy
     var matched = try std.DynamicBitSetUnmanaged.initEmpty(allocator, self.items.items.len);
     defer matched.deinit(allocator);
 
-    for (changes.rooms) |room| for (room.timeline) |event| {
-        const transaction_id = try event.event.transactionIdAlloc(allocator);
-        defer if (transaction_id) |id| allocator.free(id);
-        if (transaction_id) |id| {
-            if (self.by_txn.get(id)) |index| {
-                if (std.mem.eql(u8, self.items.items[index].room_id, room.room_id)) matched.set(index);
+    for (changes.rooms) |room| {
+        if (room.timeline.len == 0 or !self.hasRoom(room.room_id)) continue;
+        for (room.timeline) |event| {
+            const transaction_id = try event.event.transactionIdAlloc(allocator);
+            defer if (transaction_id) |id| allocator.free(id);
+            if (transaction_id) |id| {
+                if (self.by_txn.get(id)) |index| {
+                    if (std.mem.eql(u8, self.items.items[index].room_id, room.room_id)) matched.set(index);
+                }
+            }
+            for (self.items.items, 0..) |item, index| {
+                const event_id = item.event_id orelse continue;
+                if (std.mem.eql(u8, event_id, event.event_id) and std.mem.eql(u8, item.room_id, room.room_id)) matched.set(index);
             }
         }
-        for (self.items.items, 0..) |item, index| {
-            const event_id = item.event_id orelse continue;
-            if (std.mem.eql(u8, event_id, event.event_id) and std.mem.eql(u8, item.room_id, room.room_id)) matched.set(index);
-        }
-    };
+    }
 
     const removed = matched.count();
     if (removed == 0) return 0;
@@ -389,6 +397,13 @@ pub fn reconcileChanges(self: *Outbox, allocator: std.mem.Allocator, changes: Sy
     }
     self.items.shrinkRetainingCapacity(kept);
     return removed;
+}
+
+fn hasRoom(self: *const Outbox, room_id: []const u8) bool {
+    for (self.items.items) |item| {
+        if (std.mem.eql(u8, item.room_id, room_id)) return true;
+    }
+    return false;
 }
 
 pub fn get(self: *const Outbox, transaction_id: []const u8) ?Entry {
