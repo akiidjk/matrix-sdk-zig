@@ -584,12 +584,16 @@ test "outbox reconciliation inside save rolls back cleanly on allocation failure
             var loaded = try db.load(allocator);
             defer loaded.deinit();
             try std.testing.expectEqual(null, loaded.next_batch);
+            var timeline = try db.timeline(allocator, messages[0].room_id, null, 10);
+            defer timeline.deinit();
+            try std.testing.expectEqual(0, timeline.items.len);
             try expectEntries(&.{messageEntry(0, .pending, null)}, try db.outbox(allocator));
         } else {
             try result;
             break;
         }
     }
+    try std.testing.expect(fail_index > 0);
     var loaded = try db.load(allocator);
     defer loaded.deinit();
     try std.testing.expectEqualStrings("oom_reconcile", loaded.next_batch.?);
