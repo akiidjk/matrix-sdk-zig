@@ -29,6 +29,21 @@ pub const Machine = opaque {
         keys_backup = 7,
     };
 
+    pub const Account = struct {
+        user_id: []const u8,
+        device_id: []const u8,
+
+        pub fn deinit(self: Account, allocator: std.mem.Allocator) void {
+            allocator.free(self.user_id);
+            allocator.free(self.device_id);
+        }
+    };
+
+    pub const EncryptionSettings = struct {
+        rotation_period_ms: ?u64 = null,
+        rotation_period_msgs: ?u64 = null,
+    };
+
     pub const IdentityKeys = struct {
         ed25519: []const u8,
         curve25519: []const u8,
@@ -70,6 +85,21 @@ pub const Machine = opaque {
     /// Consumes the machine even on failure.
     pub fn deinit(self: *Machine) Error!void {
         return check(c.matrix_crypto_machine_free(self.handle()));
+    }
+
+    pub fn account(self: *Machine, allocator: std.mem.Allocator) (Error || std.mem.Allocator.Error)!Account {
+        var out: c.Bytes = undefined;
+        try check(c.matrix_crypto_machine_account(self.handle(), &out, null));
+        defer freeBytes(&out);
+        const parsed = std.json.parseFromSlice(Account, allocator, bytes(out), .{}) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return error.InvalidBackendOutput,
+        };
+        defer parsed.deinit();
+        const user_id = try allocator.dupe(u8, parsed.value.user_id);
+        errdefer allocator.free(user_id);
+        const device_id = try allocator.dupe(u8, parsed.value.device_id);
+        return .{ .user_id = user_id, .device_id = device_id };
     }
 
     pub fn identityKeys(self: *Machine, allocator: std.mem.Allocator) (Error || std.mem.Allocator.Error)!IdentityKeys {
@@ -126,6 +156,24 @@ pub const Machine = opaque {
     pub fn shareRoomKey(self: *Machine, allocator: std.mem.Allocator, room_id: []const u8, users_json: []const u8) (Error || std.mem.Allocator.Error)![]u8 {
         var out: c.Bytes = undefined;
         try check(c.matrix_crypto_machine_share_room_key(self.handle(), input(room_id), input(users_json), &out, null));
+        return copyBytes(allocator, &out);
+    }
+
+    pub fn shareRoomKeyWithSettings(
+        self: *Machine,
+        allocator: std.mem.Allocator,
+        room_id: []const u8,
+        users_json: []const u8,
+        settings: EncryptionSettings,
+    ) (Error || std.mem.Allocator.Error)![]u8 {
+        const c_settings: c.EncryptionSettings = .{
+            .rotation_period_ms = settings.rotation_period_ms orelse 0,
+            .rotation_period_msgs = settings.rotation_period_msgs orelse 0,
+            .has_rotation_period_ms = @intFromBool(settings.rotation_period_ms != null),
+            .has_rotation_period_msgs = @intFromBool(settings.rotation_period_msgs != null),
+        };
+        var out: c.Bytes = undefined;
+        try check(c.matrix_crypto_machine_share_room_key_with_settings(self.handle(), input(room_id), input(users_json), &c_settings, &out, null));
         return copyBytes(allocator, &out);
     }
 

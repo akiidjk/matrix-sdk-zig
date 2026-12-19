@@ -142,7 +142,10 @@ pub(crate) async fn acknowledge(
     kind: u32,
     response: &str,
 ) -> Result<()> {
-    parse::<JsonObject>(response)?;
+    let object = parse::<JsonObject>(response)?;
+    if object.get("errcode").is_some_and(Value::is_string) {
+        return Err(Code::InvalidJson);
+    }
     let response = http::Response::new(response.as_bytes());
     macro_rules! acknowledge {
         ($variant:ident, $endpoint:ident) => {

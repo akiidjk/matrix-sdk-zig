@@ -1,7 +1,8 @@
 //! Caller-driven E2EE session driver built on `matrix_crypto.Machine`,
 //! `matrix.HttpClient`, and `matrix.auth.Session`.
 //! No SDK threads, callbacks, or hidden queues. Operations taking `io` are
-//! serialized per `Client` with an internal mutex.
+//! serialized per `Client` with an internal mutex. Synchronous C ABI calls
+//! into the crypto backend cannot be interrupted mid-call.
 const std = @import("std");
 const Client = @This();
 const matrix = @import("matrix");
@@ -17,13 +18,14 @@ pub const RequestOptions = struct {
 };
 
 pub const SendOptions = struct {
-    /// Recipient user IDs. When null, fetched from `GET /_matrix/client/v3/rooms/{roomId}/joined_members`.
-    recipients: ?[]const []const u8 = null,
     /// Applies to each HTTP response.
     max_body_bytes: usize = endpoints.default_max_body_bytes,
-    /// Total deadline covering membership lookup, key requests, room key sharing, and send.
+    /// Total deadline covering lock acquisition, encryption settings lookup,
+    /// membership lookup, key requests, room key sharing, and send.
+    /// Synchronous crypto FFI calls cannot be interrupted mid-call.
     timeout: std.Io.Timeout = matrix.HttpClient.default_timeout,
-    /// Opt-in bounded retries for `GET .../joined_members`. Mutations are always single-attempt.
+    /// Opt-in bounded retries for GET requests (`m.room.encryption`, `joined_members`).
+    /// Mutations are always single-attempt.
     retry: matrix.HttpClient.RetryPolicy = .none,
 };
 
@@ -37,12 +39,14 @@ pub const FlushFailure = struct {
         http: endpoints.Failure,
         unsupported_request: []u8,
         invalid_request,
+        /// `session.user_id` or `session.device_id` does not match the open `Machine`.
+        session_mismatch,
 
         pub fn deinit(self: *Reason, allocator: std.mem.Allocator) void {
             switch (self.*) {
                 .http => |*failure| failure.deinit(),
                 .unsupported_request => |name| allocator.free(name),
-                .invalid_request => {},
+                .invalid_request, .session_mismatch => {},
             }
             self.* = undefined;
         }
@@ -71,12 +75,16 @@ pub const FlushOutcome = union(enum) {
 
 pub const SendFailure = union(enum) {
     invalid_request,
+    /// `session.user_id` or `session.device_id` does not match the open `Machine`.
+    session_mismatch,
+    /// The server returned an empty joined-member list or omitted the sender.
+    invalid_membership,
     http: endpoints.Failure,
     flush: FlushFailure,
 
     pub fn deinit(self: *SendFailure, allocator: std.mem.Allocator) void {
         switch (self.*) {
-            .invalid_request => {},
+            .invalid_request, .session_mismatch, .invalid_membership => {},
             .http => |*failure| failure.deinit(),
             .flush => |*failure| failure.deinit(allocator),
         }
@@ -172,7 +180,8 @@ pub fn processSyncChanges(
 }
 
 /// Dispatches all pending requests returned by `Machine.outgoingRequests`.
-/// A request is acknowledged via `markRequestAsSent` only after HTTP 200.
+/// Validates that `session` matches the open `Machine`'s user ID and device ID before any network I/O.
+/// A request is acknowledged via `markRequestAsSent` only after a valid HTTP 200 JSON object response.
 /// Failed requests remain pending in the machine for retry after caller action (e.g. token refresh).
 /// Unsupported request kinds return `.failed` with `.unsupported_request` without acknowledging.
 pub fn flushOutgoingRequests(
@@ -183,14 +192,27 @@ pub fn flushOutgoingRequests(
     session: *const matrix.auth.Session,
     options: RequestOptions,
 ) FlushError!FlushOutcome {
+    const deadline = options.timeout.toDeadline(io);
     try self.mutex.lock(io);
     defer self.mutex.unlock(io);
-    const deadline = options.timeout.toDeadline(io);
-    return self.flushOutgoingRequestsLocked(allocator, http, session, deadline, options.max_body_bytes);
+
+    if (isDeadlineExpired(io, deadline)) return .{ .failed = try timeoutFlushFailure(allocator, 0) };
+    if (!try self.sessionMatchesMachine(allocator, session)) {
+        return .{ .failed = .{
+            .sent_count = 0,
+            .request_id = try allocator.dupe(u8, ""),
+            .kind = null,
+            .reason = .session_mismatch,
+        } };
+    }
+    return self.flushOutgoingRequestsLocked(io, allocator, http, session, deadline, options.max_body_bytes);
 }
 
 /// Encrypts and sends an `m.room.message` (`msgtype: m.text`) event without ever falling back to plaintext.
-/// Reuses caller-provided `txn_id` cleanly.
+///
+/// Retrying with the same `txn_id` re-runs room encryption lookup, membership lookup, key
+/// requests, and re-encrypts the payload; Matrix deduplicates the final PUT by
+/// `(device, path, txn_id)` only if the prior PUT reached the server.
 pub fn sendEncryptedText(
     self: *Client,
     io: std.Io,
@@ -211,9 +233,17 @@ pub fn sendEncryptedText(
     return self.sendEncryptedEvent(io, allocator, http, session, room_id, "m.room.message", txn_id, content_json, options);
 }
 
-/// Ensures recipients are tracked, flushes pending key requests, claims missing Olm sessions,
-/// shares the Megolm room key, encrypts `content_json`, and sends `m.room.encrypted` using `txn_id`.
-/// Never falls back to plaintext.
+/// Validates `session` matches the open `Machine`, fetches and enforces the room's
+/// `m.room.encryption` state (`m.megolm.v1.aes-sha2` plus rotation settings), fetches
+/// current `joined_members` (requiring the sender to be joined), tracks those users,
+/// flushes pending key requests, claims missing Olm sessions, shares the Megolm room key
+/// with the room's encryption settings, encrypts `content_json`, and sends `m.room.encrypted`
+/// using `txn_id`. Never falls back to plaintext.
+///
+/// The total deadline is captured before acquiring the mutex and checked between phases.
+/// Synchronous crypto FFI calls cannot be interrupted mid-call.
+/// Retrying with the same `txn_id` re-runs the preparation phases and re-encrypts; Matrix
+/// deduplicates the final PUT by `(device, path, txn_id)` only if the prior PUT reached the server.
 pub fn sendEncryptedEvent(
     self: *Client,
     io: std.Io,
@@ -230,80 +260,83 @@ pub fn sendEncryptedEvent(
         return .{ .failed = .invalid_request };
     }
     if (!endpoints.isValidPathSegment(event_type)) return .{ .failed = .invalid_request };
-    if (!endpoints.isJsonObject(content_json)) return .{ .failed = .invalid_request };
+    if (!try endpoints.isValidJsonObject(allocator, content_json)) return .{ .failed = .invalid_request };
 
+    const deadline = options.timeout.toDeadline(io);
     try self.mutex.lock(io);
     defer self.mutex.unlock(io);
 
-    const deadline = options.timeout.toDeadline(io);
+    if (isDeadlineExpired(io, deadline)) return .{ .failed = .{ .http = .{ .transport = .timeout } } };
+    if (!try self.sessionMatchesMachine(allocator, session)) {
+        return .{ .failed = .session_mismatch };
+    }
+
     const http_opts: endpoints.Options = .{
         .max_body_bytes = options.max_body_bytes,
         .timeout = deadline,
     };
-
-    var fetched_members: ?endpoints.JoinedMembers = null;
-    defer if (fetched_members) |*m| m.deinit(allocator);
-
-    const recipient_ids: []const []const u8 = if (options.recipients) |provided| blk: {
-        for (provided) |uid| {
-            _ = matrix.UserId.parseHistorical(uid) catch return .{ .failed = .invalid_request };
-        }
-        break :blk provided;
-    } else blk: {
-        var joined_out = try endpoints.joinedMembers(http, allocator, session, room_id, .{
-            .max_body_bytes = options.max_body_bytes,
-            .timeout = deadline,
-            .retry = options.retry,
-        });
-        switch (joined_out) {
-            .failed => |reason| {
-                joined_out = .{ .joined = .{ .user_ids = &.{} } };
-                return .{ .failed = .{ .http = reason } };
-            },
-            .joined => |members| {
-                fetched_members = members;
-                break :blk members.user_ids;
-            },
-        }
+    const get_opts: endpoints.GetOptions = .{
+        .max_body_bytes = options.max_body_bytes,
+        .timeout = deadline,
+        .retry = options.retry,
     };
 
-    const users_json = try std.json.Stringify.valueAlloc(allocator, recipient_ids, .{});
+    const enc_out = try endpoints.roomEncryption(http, allocator, session, room_id, get_opts);
+    const enc_settings: Machine.EncryptionSettings = switch (enc_out) {
+        .failed => |reason| return .{ .failed = .{ .http = reason } },
+        .encrypted => |settings| .{
+            .rotation_period_ms = settings.rotation_period_ms,
+            .rotation_period_msgs = settings.rotation_period_msgs,
+        },
+    };
+    if (isDeadlineExpired(io, deadline)) return .{ .failed = .{ .http = .{ .transport = .timeout } } };
+
+    const joined_out = try endpoints.joinedMembers(http, allocator, session, room_id, get_opts);
+    var members = switch (joined_out) {
+        .failed => |reason| return .{ .failed = .{ .http = reason } },
+        .joined => |m| m,
+    };
+    defer members.deinit(allocator);
+    if (!containsString(members.user_ids, session.user_id)) {
+        return .{ .failed = .invalid_membership };
+    }
+    if (isDeadlineExpired(io, deadline)) return .{ .failed = .{ .http = .{ .transport = .timeout } } };
+
+    const users_json = try std.json.Stringify.valueAlloc(allocator, members.user_ids, .{});
     defer allocator.free(users_json);
 
     try self.machine.updateTrackedUsers(users_json);
 
-    var flush_out = try self.flushOutgoingRequestsLocked(allocator, http, session, deadline, options.max_body_bytes);
+    const flush_out = try self.flushOutgoingRequestsLocked(io, allocator, http, session, deadline, options.max_body_bytes);
     switch (flush_out) {
         .flushed => {},
-        .failed => |failure| {
-            flush_out = .{ .flushed = 0 };
-            return .{ .failed = .{ .flush = failure } };
-        },
+        .failed => |failure| return .{ .failed = .{ .flush = failure } },
     }
+    if (isDeadlineExpired(io, deadline)) return .{ .failed = .{ .http = .{ .transport = .timeout } } };
 
     const missing_json = try self.machine.getMissingSessions(allocator, users_json);
     defer allocator.free(missing_json);
-    if (try self.dispatchRequestList(allocator, http, session, missing_json, http_opts)) |failure| {
+    if (try self.dispatchRequestList(io, allocator, http, session, missing_json, http_opts)) |failure| {
         return .{ .failed = .{ .flush = failure } };
     }
+    if (isDeadlineExpired(io, deadline)) return .{ .failed = .{ .http = .{ .transport = .timeout } } };
 
-    const share_json = try self.machine.shareRoomKey(allocator, room_id, users_json);
+    const share_json = try self.machine.shareRoomKeyWithSettings(allocator, room_id, users_json, enc_settings);
     defer allocator.free(share_json);
-    if (try self.dispatchRequestList(allocator, http, session, share_json, http_opts)) |failure| {
+    if (try self.dispatchRequestList(io, allocator, http, session, share_json, http_opts)) |failure| {
         return .{ .failed = .{ .flush = failure } };
     }
+    if (isDeadlineExpired(io, deadline)) return .{ .failed = .{ .http = .{ .transport = .timeout } } };
 
     const encrypted_json = try self.machine.encryptRoomEvent(allocator, room_id, event_type, content_json);
     defer allocator.free(encrypted_json);
+    if (isDeadlineExpired(io, deadline)) return .{ .failed = .{ .http = .{ .transport = .timeout } } };
 
-    var send_out = try endpoints.sendEncryptedEvent(http, allocator, session, room_id, txn_id, encrypted_json, http_opts);
-    switch (send_out) {
-        .sent => |event_id| return .{ .sent = event_id },
-        .failed => |reason| {
-            send_out = .{ .sent = &.{} };
-            return .{ .failed = .{ .http = reason } };
-        },
-    }
+    const send_out = try endpoints.sendEncryptedEvent(http, allocator, session, room_id, txn_id, encrypted_json, http_opts);
+    return switch (send_out) {
+        .sent => |event_id| .{ .sent = event_id },
+        .failed => |reason| .{ .failed = .{ .http = reason } },
+    };
 }
 
 /// Forwards an `m.room.encrypted` `RawEvent` to `Machine.decryptRoomEvent` and parses
@@ -337,8 +370,37 @@ pub fn decryptRoomEvent(
     };
 }
 
+fn sessionMatchesMachine(self: *Client, allocator: std.mem.Allocator, session: *const matrix.auth.Session) (Machine.Error || std.mem.Allocator.Error)!bool {
+    const device_id = session.device_id orelse return false;
+    const acct = try self.machine.account(allocator);
+    defer acct.deinit(allocator);
+    return std.mem.eql(u8, session.user_id, acct.user_id) and std.mem.eql(u8, device_id, acct.device_id);
+}
+
+fn isDeadlineExpired(io: std.Io, deadline: std.Io.Timeout) bool {
+    const remaining = deadline.toDurationFromNow(io) orelse return false;
+    return remaining.raw.nanoseconds <= 0;
+}
+
+fn timeoutFlushFailure(allocator: std.mem.Allocator, sent_count: usize) std.mem.Allocator.Error!FlushFailure {
+    return .{
+        .sent_count = sent_count,
+        .request_id = try allocator.dupe(u8, ""),
+        .kind = null,
+        .reason = .{ .http = .{ .transport = .timeout } },
+    };
+}
+
+fn containsString(haystack: []const []u8, needle: []const u8) bool {
+    for (haystack) |item| {
+        if (std.mem.eql(u8, item, needle)) return true;
+    }
+    return false;
+}
+
 fn flushOutgoingRequestsLocked(
     self: *Client,
+    io: std.Io,
     allocator: std.mem.Allocator,
     http: *matrix.HttpClient,
     session: *const matrix.auth.Session,
@@ -349,7 +411,7 @@ fn flushOutgoingRequestsLocked(
     defer allocator.free(requests_json);
 
     var sent_count: usize = 0;
-    if (try self.dispatchRequestListWithCount(allocator, http, session, requests_json, .{
+    if (try self.dispatchRequestListWithCount(io, allocator, http, session, requests_json, .{
         .max_body_bytes = max_body_bytes,
         .timeout = deadline,
     }, &sent_count)) |failure| {
@@ -360,6 +422,7 @@ fn flushOutgoingRequestsLocked(
 
 fn dispatchRequestList(
     self: *Client,
+    io: std.Io,
     allocator: std.mem.Allocator,
     http: *matrix.HttpClient,
     session: *const matrix.auth.Session,
@@ -367,11 +430,12 @@ fn dispatchRequestList(
     http_opts: endpoints.Options,
 ) FlushError!?FlushFailure {
     var sent_count: usize = 0;
-    return self.dispatchRequestListWithCount(allocator, http, session, requests_json, http_opts, &sent_count);
+    return self.dispatchRequestListWithCount(io, allocator, http, session, requests_json, http_opts, &sent_count);
 }
 
 fn dispatchRequestListWithCount(
     self: *Client,
+    io: std.Io,
     allocator: std.mem.Allocator,
     http: *matrix.HttpClient,
     session: *const matrix.auth.Session,
@@ -388,6 +452,9 @@ fn dispatchRequestListWithCount(
     defer parsed.deinit();
 
     for (parsed.value) |req| {
+        if (isDeadlineExpired(io, http_opts.timeout)) {
+            return try timeoutFlushFailure(allocator, sent_count.*);
+        }
         const kind = std.meta.stringToEnum(Machine.RequestKind, req.kind) orelse {
             const id_copy = try allocator.dupe(u8, req.id);
             errdefer allocator.free(id_copy);

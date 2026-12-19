@@ -65,6 +65,10 @@ pub const Failure = union(enum) {
     invalid_base_url,
     insecure_base_url,
     invalid_access_token,
+    /// The room has no `m.room.encryption` state event (HTTP 404 `M_NOT_FOUND`).
+    not_encrypted,
+    /// The room's `m.room.encryption` algorithm is not supported (`m.megolm.v1.aes-sha2`).
+    unsupported_encryption,
     /// Non-200 HTTP error carrying a valid Matrix standard error JSON payload.
     matrix_error: MatrixHttpError,
     /// Non-200 HTTP response without a valid Matrix error payload (including unfollowed 3xx).
@@ -79,6 +83,25 @@ pub const Failure = union(enum) {
             .matrix_error => |*err| err.deinit(),
             .http_status => |*status| status.deinit(),
             else => {},
+        }
+        self.* = undefined;
+    }
+};
+
+pub const RoomEncryption = struct {
+    /// Always `"m.megolm.v1.aes-sha2"` for validated responses.
+    rotation_period_ms: ?u64 = null,
+    rotation_period_msgs: ?u64 = null,
+};
+
+pub const RoomEncryptionOutcome = union(enum) {
+    encrypted: RoomEncryption,
+    failed: Failure,
+
+    pub fn deinit(self: *RoomEncryptionOutcome) void {
+        switch (self.*) {
+            .encrypted => {},
+            .failed => |*reason| reason.deinit(),
         }
         self.* = undefined;
     }
@@ -184,7 +207,7 @@ pub fn sendToDevice(
     if (!isValidPathSegment(event_type) or !isValidPathSegment(txn_id)) {
         return .{ .failed = .invalid_request };
     }
-    if (!std.unicode.utf8ValidateSlice(body_json)) return .{ .failed = .invalid_request };
+    if (!try isValidJsonObject(allocator, body_json)) return .{ .failed = .invalid_request };
 
     const auth = prepareAuth(allocator, session) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
@@ -204,7 +227,75 @@ pub fn sendToDevice(
     );
     defer allocator.free(target);
 
-    return sendJsonBody(.PUT, http, allocator, target, body_json, auth, options);
+    return sendJsonBody(.PUT, http, allocator, target, body_json, auth, options, true);
+}
+
+/// `GET /_matrix/client/v3/rooms/{roomId}/state/m.room.encryption/`.
+/// Requires HTTP 200 JSON object with `algorithm == "m.megolm.v1.aes-sha2"`.
+/// Returns `.failed = .not_encrypted` on 404 `M_NOT_FOUND` and `.unsupported_encryption`
+/// on other algorithms. Supports opt-in GET retries via `options.retry`.
+pub fn roomEncryption(
+    http: *HttpClient,
+    allocator: std.mem.Allocator,
+    session: *const Session,
+    room_id: []const u8,
+    options: GetOptions,
+) Error!RoomEncryptionOutcome {
+    _ = matrix.RoomId.parse(room_id) catch return .{ .failed = .invalid_request };
+
+    const auth = prepareAuth(allocator, session) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.InvalidBaseUrl => return .{ .failed = .invalid_base_url },
+        error.InsecureBaseUrl => return .{ .failed = .insecure_base_url },
+        error.InvalidAccessToken => return .{ .failed = .invalid_access_token },
+    };
+    defer auth.deinit(allocator);
+
+    const target = try buildRoomUrl(allocator, auth.base_url, room_id, "/state/m.room.encryption/", null);
+    defer allocator.free(target);
+
+    var response = http.get(allocator, target, .{
+        .max_body_bytes = options.max_body_bytes,
+        .timeout = options.timeout,
+        .retry = options.retry,
+        .headers = &.{.{ .name = "authorization", .value = auth.header }},
+        .credential_policy = auth.credential_policy,
+    }) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.Canceled => return error.Canceled,
+        error.ConcurrencyUnavailable => return error.ConcurrencyUnavailable,
+        error.ResponseTooLarge => return .{ .failed = .response_too_large },
+        else => return .{ .failed = .{ .transport = mapTransport(err) } },
+    };
+    defer response.deinit(allocator);
+
+    if (response.status != 200) {
+        var failure = try statusFailure(allocator, response);
+        if (failure == .matrix_error and response.status == 404 and std.mem.eql(u8, failure.matrix_error.value.errcode, "M_NOT_FOUND")) {
+            failure.deinit();
+            return .{ .failed = .not_encrypted };
+        }
+        return .{ .failed = failure };
+    }
+
+    const doc = matrix.parseJson(allocator, response.body) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return .{ .failed = .invalid_response },
+    };
+    defer doc.deinit();
+
+    if (doc.value != .object) return .{ .failed = .invalid_response };
+    if (hasErrcodeString(doc.value.object)) return .{ .failed = .invalid_response };
+    const algorithm = doc.value.object.get("algorithm") orelse return .{ .failed = .unsupported_encryption };
+    if (algorithm != .string) return .{ .failed = .invalid_response };
+    if (!std.mem.eql(u8, algorithm.string, "m.megolm.v1.aes-sha2")) {
+        return .{ .failed = .unsupported_encryption };
+    }
+
+    return .{ .encrypted = .{
+        .rotation_period_ms = parseOptionalUnsigned(doc.value.object.get("rotation_period_ms")) catch return .{ .failed = .invalid_response },
+        .rotation_period_msgs = parseOptionalUnsigned(doc.value.object.get("rotation_period_msgs")) catch return .{ .failed = .invalid_response },
+    } };
 }
 
 /// `GET /_matrix/client/v3/rooms/{roomId}/joined_members`. Never follows redirects.
@@ -260,10 +351,11 @@ pub fn joinedMembers(
 
     const user_ids = try allocator.alloc([]u8, joined_val.object.count());
     var filled: usize = 0;
-    errdefer {
+    var committed = false;
+    defer if (!committed) {
         for (user_ids[0..filled]) |uid| allocator.free(uid);
         allocator.free(user_ids);
-    }
+    };
     var it = joined_val.object.iterator();
     while (it.next()) |entry| {
         const uid = entry.key_ptr.*;
@@ -271,6 +363,7 @@ pub fn joinedMembers(
         user_ids[filled] = try allocator.dupe(u8, uid);
         filled += 1;
     }
+    committed = true;
     return .{ .joined = .{ .user_ids = user_ids } };
 }
 
@@ -289,7 +382,7 @@ pub fn sendEncryptedEvent(
     if (!matrix.send.isValid(.{ .room_id = room_id, .transaction_id = txn_id, .body = "" })) {
         return .{ .failed = .invalid_request };
     }
-    if (!isJsonObject(content_json)) return .{ .failed = .invalid_request };
+    if (!try isValidJsonObject(allocator, content_json)) return .{ .failed = .invalid_request };
 
     const auth = prepareAuth(allocator, session) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
@@ -302,7 +395,7 @@ pub fn sendEncryptedEvent(
     const target = try buildRoomUrl(allocator, auth.base_url, room_id, "/send/m.room.encrypted/", txn_id);
     defer allocator.free(target);
 
-    var outcome = try sendJsonBody(.PUT, http, allocator, target, content_json, auth, options);
+    var outcome = try sendJsonBody(.PUT, http, allocator, target, content_json, auth, options, true);
     defer outcome.deinit(allocator);
     switch (outcome) {
         .failed => |reason| {
@@ -331,10 +424,28 @@ pub fn isValidPathSegment(segment: []const u8) bool {
     return true;
 }
 
-pub fn isJsonObject(bytes: []const u8) bool {
+pub fn isValidJsonObject(allocator: std.mem.Allocator, bytes: []const u8) std.mem.Allocator.Error!bool {
     if (!std.unicode.utf8ValidateSlice(bytes)) return false;
-    const trimmed = std.mem.trim(u8, bytes, " \t\r\n");
-    return trimmed.len >= 2 and trimmed[0] == '{' and trimmed[trimmed.len - 1] == '}';
+    const doc = matrix.parseJson(allocator, bytes) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return false,
+    };
+    defer doc.deinit();
+    return doc.value == .object;
+}
+
+fn hasErrcodeString(obj: std.json.ObjectMap) bool {
+    const val = obj.get("errcode") orelse return false;
+    return val == .string;
+}
+
+fn parseOptionalUnsigned(maybe_val: ?std.json.Value) error{InvalidNumber}!?u64 {
+    const val = maybe_val orelse return null;
+    return switch (val) {
+        .integer => |n| std.math.cast(u64, n) orelse error.InvalidNumber,
+        .number_string => |text| std.fmt.parseInt(u64, text, 10) catch error.InvalidNumber,
+        else => error.InvalidNumber,
+    };
 }
 
 fn postJson(
@@ -345,7 +456,7 @@ fn postJson(
     body_json: []const u8,
     options: Options,
 ) Error!JsonOutcome {
-    if (!std.unicode.utf8ValidateSlice(body_json)) return .{ .failed = .invalid_request };
+    if (!try isValidJsonObject(allocator, body_json)) return .{ .failed = .invalid_request };
 
     const auth = prepareAuth(allocator, session) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
@@ -358,7 +469,7 @@ fn postJson(
     const target = try std.mem.concat(allocator, u8, &.{ auth.base_url, path });
     defer allocator.free(target);
 
-    return sendJsonBody(.POST, http, allocator, target, body_json, auth, options);
+    return sendJsonBody(.POST, http, allocator, target, body_json, auth, options, true);
 }
 
 const AuthContext = struct {
@@ -410,6 +521,7 @@ fn sendJsonBody(
     body_json: []const u8,
     auth: AuthContext,
     options: Options,
+    reject_errcode: bool,
 ) Error!JsonOutcome {
     const post_options: HttpClient.PostOptions = .{
         .content_type = HttpClient.json_content_type,
@@ -432,6 +544,16 @@ fn sendJsonBody(
 
     if (response.status != 200) {
         return .{ .failed = try statusFailure(allocator, response) };
+    }
+    if (reject_errcode) {
+        const doc = matrix.parseJson(allocator, response.body) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return .{ .failed = .invalid_response },
+        };
+        defer doc.deinit();
+        if (doc.value != .object or hasErrcodeString(doc.value.object)) {
+            return .{ .failed = .invalid_response };
+        }
     }
     const body = response.body;
     response.body = &.{};

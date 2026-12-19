@@ -49,6 +49,14 @@ typedef struct {
     MatrixCryptoBytes detail;
 } MatrixCryptoError;
 
+/* Optional room encryption overrides; set has_* to 1 to apply the field, 0 for upstream default. */
+typedef struct {
+    uint64_t rotation_period_ms;
+    uint64_t rotation_period_msgs;
+    uint8_t has_rotation_period_ms;
+    uint8_t has_rotation_period_msgs;
+} MatrixCryptoEncryptionSettings;
+
 /*
  * Input slices are UTF-8, at most 16 MiB each, borrowed through the call.
  * NULL with zero length denotes an empty slice (or an absent passphrase).
@@ -80,6 +88,10 @@ MatrixCryptoErrorCode matrix_crypto_machine_open_sqlite(
 MatrixCryptoErrorCode matrix_crypto_machine_free(MatrixCryptoMachine *machine);
 MatrixCryptoErrorCode matrix_crypto_bytes_free(MatrixCryptoBytes *bytes);
 MatrixCryptoErrorCode matrix_crypto_error_free(MatrixCryptoError *error);
+
+/* Returns {"user_id":"...","device_id":"..."} for the open machine. */
+MatrixCryptoErrorCode matrix_crypto_machine_account(
+    MatrixCryptoMachine *machine, MatrixCryptoBytes *out_json, MatrixCryptoError *out_error);
 
 MatrixCryptoErrorCode matrix_crypto_machine_identity_keys(
     MatrixCryptoMachine *machine, MatrixCryptoBytes *out_json, MatrixCryptoError *out_error);
@@ -124,6 +136,12 @@ MatrixCryptoErrorCode matrix_crypto_machine_update_tracked_users(
 /* Uses upstream default room settings. Acknowledge the returned sends. */
 MatrixCryptoErrorCode matrix_crypto_machine_share_room_key(
     MatrixCryptoMachine *machine, MatrixCryptoSlice room_id, MatrixCryptoSlice users_json,
+    MatrixCryptoBytes *out_json, MatrixCryptoError *out_error);
+
+/* Like matrix_crypto_machine_share_room_key, applying optional rotation settings when non-NULL. */
+MatrixCryptoErrorCode matrix_crypto_machine_share_room_key_with_settings(
+    MatrixCryptoMachine *machine, MatrixCryptoSlice room_id, MatrixCryptoSlice users_json,
+    const MatrixCryptoEncryptionSettings *settings,
     MatrixCryptoBytes *out_json, MatrixCryptoError *out_error);
 
 /* Share the room key before encrypting. content_json must be a JSON object. */
