@@ -1,0 +1,24 @@
+[package]
+name = "matrix-crypto-ffi"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.96"
+license = "Apache-2.0"
+publish = false
+
+[lib]
+name = "matrix_crypto"
+crate-type = ["cdylib"]
+
+[dependencies]
+matrix-sdk-common = { version = "=0.20.1", default-features = false }
+matrix-sdk-crypto = "=0.20.0"
+matrix-sdk-sqlite = { version = "=0.20.0", default-features = false, features = ["crypto-store", "bundled"] }
+ruma = { version = "0.18.0", features = ["client-api-c"] }
+serde = "1"
+serde_json = "1"
+tokio = { version = "1.54.1", features = ["rt", "time"] }
+zeroize = "1"
+
+[profile.dev]
+debug = 0
