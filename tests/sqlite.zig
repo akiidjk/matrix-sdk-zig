@@ -304,12 +304,188 @@ test "load cleans up after every allocation failure" {
     try database.fill(&batches.history);
     var db = try database.open();
     defer db.close();
+    for (messages) |message| _ = try db.enqueueOutbox(message);
+    try db.markOutboxSent("t1", "$event");
     try std.testing.checkAllAllocationFailures(allocator, struct {
         fn run(failing: std.mem.Allocator, target: *Store) !void {
             var store = try target.load(failing);
             store.deinit();
             var events = try target.timeline(failing, "!r", null, 10);
             events.deinit();
+            var queue = try target.loadOutbox(failing);
+            queue.deinit();
+            var entries = try target.outbox(failing);
+            entries.deinit();
         }
     }.run, .{&db});
+}
+
+const messages = [_]matrix.send.TextMessage{
+    .{ .room_id = "!a:example.org", .transaction_id = "t1", .msgtype = .text, .body = "héllo \u{1F600}" },
+    .{ .room_id = "!b:example.org", .transaction_id = "\u{e9}/ ?", .msgtype = .notice, .body = "nul \x00, \r\n and \u{feff}" },
+    .{ .room_id = "!a:example.org", .transaction_id = "t3", .msgtype = .emote, .body = "" },
+    .{ .room_id = "!a:example.org", .transaction_id = "t4", .body = "'; DROP TABLE outbox; --" },
+};
+
+fn messageEntry(index: usize, status: matrix.Outbox.Status, event_id: ?[]const u8) matrix.Outbox.Entry {
+    const message = messages[index];
+    return .{
+        .position = @intCast(index + 1),
+        .room_id = message.room_id,
+        .transaction_id = message.transaction_id,
+        .msgtype = message.msgtype,
+        .body = message.body,
+        .status = status,
+        .event_id = event_id,
+    };
+}
+
+/// Frees `actual`.
+fn expectEntries(expected: []const matrix.Outbox.Entry, actual: Store.List(matrix.Outbox.Entry)) !void {
+    var list = actual;
+    defer list.deinit();
+    try std.testing.expectEqualDeep(expected, list.items);
+}
+
+test "outbox entries survive reopening in insertion order" {
+    var database = try Database.init();
+    defer database.deinit();
+    {
+        var db = try database.open();
+        defer db.close();
+        for (messages, 1..) |message, position| try std.testing.expectEqual(@as(i64, @intCast(position)), try db.enqueueOutbox(message));
+        try db.markOutboxSent("t1", "$event");
+        try db.markOutboxFailed("t3");
+    }
+    var db = try database.open();
+    defer db.close();
+    const expected = [_]matrix.Outbox.Entry{
+        messageEntry(0, .sent, "$event"),
+        messageEntry(1, .pending, null),
+        messageEntry(2, .failed, null),
+        messageEntry(3, .pending, null),
+    };
+    try expectEntries(&expected, try db.outbox(allocator));
+    try expectEntries(&.{ expected[1], expected[3] }, try db.pendingOutbox(allocator));
+    try expectEntries(&.{ expected[0], expected[2], expected[3] }, try db.roomOutbox(allocator, "!a:example.org"));
+    try expectEntries(&.{}, try db.roomOutbox(allocator, "!other:example.org"));
+
+    var loaded = try db.loadOutbox(allocator);
+    defer loaded.deinit();
+    const entries = try loaded.list(allocator);
+    defer allocator.free(entries);
+    try std.testing.expectEqualDeep(@as([]const matrix.Outbox.Entry, &expected), entries);
+}
+
+test "enqueueOutbox rejects duplicate transaction IDs and invalid messages" {
+    var database = try Database.init();
+    defer database.deinit();
+    var db = try database.open();
+    defer db.close();
+    _ = try db.enqueueOutbox(messages[0]);
+    try db.markOutboxSent("t1", "$event");
+
+    var other = messages[1];
+    other.transaction_id = "t1";
+    try std.testing.expectError(error.DuplicateTransactionId, db.enqueueOutbox(messages[0]));
+    try std.testing.expectError(error.DuplicateTransactionId, db.enqueueOutbox(other));
+    for ([_]matrix.send.TextMessage{
+        .{ .room_id = "#a:example.org", .transaction_id = "x", .body = "" },
+        .{ .room_id = "!a:example.org", .transaction_id = "", .body = "" },
+        .{ .room_id = "!a:example.org", .transaction_id = "..", .body = "" },
+        .{ .room_id = "!a:example.org", .transaction_id = "x", .body = "\xff" },
+    }) |invalid| try std.testing.expectError(error.InvalidMessage, db.enqueueOutbox(invalid));
+    try expectEntries(&.{messageEntry(0, .sent, "$event")}, try db.outbox(allocator));
+
+    // A rejected message does not use up a position.
+    try std.testing.expectEqual(2, try db.enqueueOutbox(messages[1]));
+}
+
+test "outbox entries leave pending only once" {
+    var database = try Database.init();
+    defer database.deinit();
+    var db = try database.open();
+    defer db.close();
+    for (messages[0..3]) |message| _ = try db.enqueueOutbox(message);
+    try db.markOutboxSent("t1", "$event");
+    try db.markOutboxFailed("t3");
+
+    for ([_][]const u8{ "t1", "t3" }) |settled| {
+        try std.testing.expectError(error.InvalidTransition, db.markOutboxSent(settled, "$other"));
+        try std.testing.expectError(error.InvalidTransition, db.markOutboxFailed(settled));
+    }
+    try std.testing.expectError(error.UnknownTransactionId, db.markOutboxSent("missing", "$event"));
+    try std.testing.expectError(error.UnknownTransactionId, db.markOutboxFailed("missing"));
+    for ([_][]const u8{ "", "event", "$a\x00b" }) |invalid|
+        try std.testing.expectError(error.InvalidEventId, db.markOutboxSent(messages[1].transaction_id, invalid));
+    try expectEntries(&.{
+        messageEntry(0, .sent, "$event"),
+        messageEntry(1, .pending, null),
+        messageEntry(2, .failed, null),
+    }, try db.outbox(allocator));
+}
+
+test "deleted outbox positions are never reused" {
+    var database = try Database.init();
+    defer database.deinit();
+    {
+        var db = try database.open();
+        defer db.close();
+        for (messages[0..2]) |message| _ = try db.enqueueOutbox(message);
+        try std.testing.expect(try db.deleteOutbox(messages[1].transaction_id));
+        try std.testing.expect(!try db.deleteOutbox(messages[1].transaction_id));
+        try std.testing.expect(try db.deleteOutbox(messages[0].transaction_id));
+        try expectEntries(&.{}, try db.outbox(allocator));
+    }
+    var db = try database.open();
+    defer db.close();
+    // The in-memory outbox continues at the same position as the database.
+    var loaded = try db.loadOutbox(allocator);
+    defer loaded.deinit();
+    try std.testing.expectEqual(0, loaded.count());
+    try std.testing.expectEqual(3, try loaded.enqueue(messages[1]));
+    try std.testing.expectEqual(3, try db.enqueueOutbox(messages[1]));
+}
+
+test "another account cannot read the outbox" {
+    var database = try Database.init();
+    defer database.deinit();
+    {
+        var db = try database.open();
+        defer db.close();
+        _ = try db.enqueueOutbox(messages[0]);
+    }
+    for ([_]Store.Account{
+        .{ .user_id = alice.user_id, .device_id = "OTHER" },
+        .{ .user_id = "@bob:example.org", .device_id = alice.device_id },
+    }) |other| try std.testing.expectError(error.WrongAccount, Store.open(io, allocator, database.path(), other));
+    var db = try database.open();
+    defer db.close();
+    try expectEntries(&.{messageEntry(0, .pending, null)}, try db.outbox(allocator));
+}
+
+test "corrupt outbox rows are rejected" {
+    var database = try Database.init();
+    defer database.deinit();
+    var db = try database.open();
+    defer db.close();
+    _ = try db.enqueueOutbox(messages[0]);
+    try db.markOutboxSent("t1", "$event");
+
+    const bad_checks = [_][]const u8{ "status = 3", "status = 0", "msgtype = 3", "event_id = NULL" };
+    inline for (bad_checks) |change|
+        try std.testing.expectError(error.ConstraintFailed, db.connection.exec("UPDATE outbox SET " ++ change));
+
+    try db.connection.exec("PRAGMA ignore_check_constraints = ON");
+    inline for (bad_checks ++ .{ "event_id = x'00'", "room_id = x'ff'", "transaction_id = x''", "body = x'ff'", "id = 0" }) |change| {
+        try db.connection.exec("UPDATE outbox SET " ++ change);
+        try std.testing.expectError(error.Corrupt, db.loadOutbox(allocator));
+        try std.testing.expectError(error.Corrupt, db.outbox(allocator));
+        try db.connection.exec(
+            \\UPDATE outbox SET id = 1, room_id = CAST('!a:example.org' AS BLOB), transaction_id = CAST('t1' AS BLOB),
+            \\  msgtype = 0, body = x'', status = 1, event_id = CAST('$event' AS BLOB)
+        );
+        var repaired = try db.loadOutbox(allocator);
+        repaired.deinit();
+    }
 }

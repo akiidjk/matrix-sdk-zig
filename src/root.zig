@@ -21,6 +21,7 @@ pub const auth = @import("auth.zig");
 pub const oauth = @import("oauth.zig");
 pub const uia = @import("uia.zig");
 pub const send = @import("send.zig");
+pub const Outbox = @import("Outbox.zig");
 pub const sync = @import("sync.zig");
 pub const SyncStore = @import("SyncStore.zig");
 pub const SyncClient = @import("SyncClient.zig");

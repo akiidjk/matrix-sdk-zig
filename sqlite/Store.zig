@@ -1,4 +1,4 @@
-//! Saves the sync state of one device. Calls block on disk, so keep them off a UI thread.
+//! Saves the sync state and outbox of one device. Calls block on disk, so keep them off a UI thread.
 //! Use a store from one thread at a time.
 const std = @import("std");
 const matrix = @import("matrix");
@@ -88,6 +88,20 @@ const migrations = [_][]const u8{
     \\  to_token BLOB
     \\) STRICT;
     \\CREATE INDEX gap_order ON gap (room, position);
+    ,
+    // `room_id` does not reference `room`, because an entry can outlive or precede the synced room.
+    \\CREATE TABLE outbox (
+    \\  id INTEGER PRIMARY KEY AUTOINCREMENT,
+    \\  transaction_id BLOB NOT NULL UNIQUE,
+    \\  room_id BLOB NOT NULL,
+    \\  msgtype INTEGER NOT NULL CHECK (msgtype IN (0, 1, 2)),
+    \\  body BLOB NOT NULL,
+    \\  status INTEGER NOT NULL CHECK (status IN (0, 1, 2)),
+    \\  event_id BLOB,
+    \\  CHECK ((status = 1 AND event_id IS NOT NULL) OR (status != 1 AND event_id IS NULL))
+    \\) STRICT;
+    \\CREATE INDEX outbox_room ON outbox (room_id, id);
+    \\CREATE INDEX outbox_status ON outbox (status, id);
     ,
 };
 
@@ -476,6 +490,174 @@ pub fn gaps(self: *Store, allocator: std.mem.Allocator, room_id: []const u8) Con
     }.read);
 }
 
+pub const OutboxEnqueueError = Connection.Error || error{ InvalidMessage, DuplicateTransactionId };
+
+pub const OutboxTransitionError = Connection.Error || error{
+    UnknownTransactionId,
+    /// The entry is already sent or failed.
+    InvalidTransition,
+    InvalidEventId,
+};
+
+/// Saved in the database, so never renumber.
+const MessageTypeCode = enum(i64) { text = 0, notice = 1, emote = 2 };
+
+/// Saved in the database, so never renumber.
+const OutboxStatusCode = enum(i64) { pending = 0, sent = 1, failed = 2 };
+
+/// Saves a pending message and returns its position, which is never reused, even after `deleteOutbox`.
+/// Call it before sending, so a restart repeats the message with the same transaction ID.
+/// On error nothing is saved.
+pub fn enqueueOutbox(self: *Store, message: matrix.send.TextMessage) OutboxEnqueueError!i64 {
+    if (!matrix.send.isValid(message)) return error.InvalidMessage;
+    const msgtype: MessageTypeCode = switch (message.msgtype) {
+        inline else => |tag| @field(MessageTypeCode, @tagName(tag)),
+    };
+    const connection = self.connection;
+    try connection.exec("BEGIN IMMEDIATE");
+    // Also after a duplicate, which would otherwise use up a position.
+    errdefer connection.rollback();
+    const position = blk: {
+        var insert = try connection.prepare(
+            \\INSERT INTO outbox (transaction_id, room_id, msgtype, body, status) VALUES (?, ?, ?, ?, ?)
+            \\ON CONFLICT (transaction_id) DO NOTHING RETURNING id
+        );
+        defer insert.deinit();
+        try insert.bind(&.{
+            .{ .blob = message.transaction_id },
+            .{ .blob = message.room_id },
+            .{ .int = @backingInt(msgtype) },
+            .{ .blob = message.body },
+            .{ .int = @backingInt(OutboxStatusCode.pending) },
+        });
+        if (!try insert.step()) return error.DuplicateTransactionId;
+        const id = try insert.int(0);
+        while (try insert.step()) {}
+        break :blk id;
+    };
+    try connection.exec("COMMIT");
+    return position;
+}
+
+/// Records that the server accepted a pending message. On error nothing changes.
+pub fn markOutboxSent(self: *Store, transaction_id: []const u8, event_id: []const u8) OutboxTransitionError!void {
+    _ = matrix.EventId.parse(event_id) catch return error.InvalidEventId;
+    return settleOutbox(self.connection, transaction_id, .sent, event_id);
+}
+
+/// Records that a pending message must not be sent again. On error nothing changes.
+pub fn markOutboxFailed(self: *Store, transaction_id: []const u8) OutboxTransitionError!void {
+    return settleOutbox(self.connection, transaction_id, .failed, null);
+}
+
+fn settleOutbox(connection: Connection, transaction_id: []const u8, status: OutboxStatusCode, event_id: ?[]const u8) OutboxTransitionError!void {
+    const key: Connection.Value = .{ .blob = transaction_id };
+    try connection.exec("BEGIN IMMEDIATE");
+    errdefer connection.rollback();
+    {
+        var select = try connection.prepare("SELECT status FROM outbox WHERE transaction_id = ?");
+        defer select.deinit();
+        try select.bind(&.{key});
+        if (!try select.step()) return error.UnknownTransactionId;
+        const current = std.enums.fromInt(OutboxStatusCode, try select.int(0)) orelse return error.Corrupt;
+        if (current != .pending) return error.InvalidTransition;
+    }
+    try runOnce(connection, "UPDATE outbox SET status = ?2, event_id = ?3 WHERE transaction_id = ?1", &.{ key, .{ .int = @backingInt(status) }, .optional(event_id) });
+    try connection.exec("COMMIT");
+}
+
+/// Deletes an entry in any status. Returns whether it existed.
+pub fn deleteOutbox(self: *Store, transaction_id: []const u8) Connection.Error!bool {
+    var delete = try self.connection.prepare("DELETE FROM outbox WHERE transaction_id = ? RETURNING id");
+    defer delete.deinit();
+    try delete.bind(&.{.{ .blob = transaction_id }});
+    const deleted = try delete.step();
+    if (deleted) {
+        // The deletion commits when the statement completes.
+        while (try delete.step()) {}
+    }
+    return deleted;
+}
+
+const select_outbox = "SELECT id, room_id, transaction_id, msgtype, body, status, event_id FROM outbox ";
+
+/// All saved entries, oldest first.
+pub fn outbox(self: *Store, allocator: std.mem.Allocator) Connection.Error!List(matrix.Outbox.Entry) {
+    return listOutbox(self.connection, allocator, select_outbox ++ "ORDER BY id", &.{});
+}
+
+/// Entries that still have to be sent, oldest first.
+pub fn pendingOutbox(self: *Store, allocator: std.mem.Allocator) Connection.Error!List(matrix.Outbox.Entry) {
+    return listOutbox(self.connection, allocator, select_outbox ++ "WHERE status = ? ORDER BY id", &.{.{ .int = @backingInt(OutboxStatusCode.pending) }});
+}
+
+/// Entries of a room, oldest first.
+pub fn roomOutbox(self: *Store, allocator: std.mem.Allocator, room_id: []const u8) Connection.Error!List(matrix.Outbox.Entry) {
+    return listOutbox(self.connection, allocator, select_outbox ++ "WHERE room_id = ? ORDER BY id", &.{.{ .blob = room_id }});
+}
+
+fn listOutbox(connection: Connection, allocator: std.mem.Allocator, sql: []const u8, values: []const Connection.Value) Connection.Error!List(matrix.Outbox.Entry) {
+    var select = try connection.prepare(sql);
+    defer select.deinit();
+    try select.bind(values);
+    return collect(matrix.Outbox.Entry, allocator, select, struct {
+        fn read(arena: std.mem.Allocator, row: Connection.Statement) Connection.Error!matrix.Outbox.Entry {
+            var entry = try readOutboxEntry(row);
+            if (!matrix.Outbox.isValidEntry(entry)) return error.Corrupt;
+            entry.room_id = try arena.dupe(u8, entry.room_id);
+            entry.transaction_id = try arena.dupe(u8, entry.transaction_id);
+            entry.body = try arena.dupe(u8, entry.body);
+            if (entry.event_id) |id| entry.event_id = try arena.dupe(u8, id);
+            return entry;
+        }
+    }.read);
+}
+
+/// Borrows from the row of a `select_outbox` query. The entry is not validated.
+fn readOutboxEntry(row: Connection.Statement) Connection.Error!matrix.Outbox.Entry {
+    const msgtype = std.enums.fromInt(MessageTypeCode, try row.int(3)) orelse return error.Corrupt;
+    const status = std.enums.fromInt(OutboxStatusCode, try row.int(5)) orelse return error.Corrupt;
+    return .{
+        .position = try row.int(0),
+        .room_id = try row.blob(1),
+        .transaction_id = try row.blob(2),
+        .msgtype = switch (msgtype) {
+            inline else => |tag| @field(matrix.send.MessageType, @tagName(tag)),
+        },
+        .body = try row.blob(4),
+        .status = switch (status) {
+            inline else => |tag| @field(matrix.Outbox.Status, @tagName(tag)),
+        },
+        .event_id = try row.optionalBlob(6),
+    };
+}
+
+/// Rebuilds the in-memory outbox, which continues at the next position of the database.
+/// The caller owns the result.
+pub fn loadOutbox(self: *Store, allocator: std.mem.Allocator) Connection.Error!matrix.Outbox {
+    const connection = self.connection;
+    // One read transaction, so both queries see the same entries.
+    try connection.exec("BEGIN");
+    defer connection.rollback();
+
+    var loaded = matrix.Outbox.init(allocator);
+    errdefer loaded.deinit();
+    var select = try connection.prepare(select_outbox ++ "ORDER BY id");
+    defer select.deinit();
+    while (try select.step()) loaded.restore(try readOutboxEntry(select)) catch |err| return switch (err) {
+        error.OutOfMemory => error.OutOfMemory,
+        error.InvalidEntry, error.DuplicateTransactionId, error.DuplicatePosition => error.Corrupt,
+    };
+    // Deleted entries can have had higher positions than the remaining ones.
+    const last_position = try queryInt(connection, "SELECT coalesce((SELECT seq FROM sqlite_sequence WHERE name = 'outbox'), 0)");
+    if (last_position == std.math.maxInt(i64)) {
+        loaded.next_position = null;
+    } else if (loaded.next_position) |next| {
+        loaded.next_position = @max(next, last_position + 1);
+    }
+    return loaded;
+}
+
 fn collect(
     comptime T: type,
     allocator: std.mem.Allocator,
@@ -507,4 +689,48 @@ test "each migration is atomic and continues after a failure" {
     // Existing data survives, and an older SDK refuses the file.
     try std.testing.expectEqual(1, try queryInt(connection, "SELECT count(*) FROM account WHERE extra IS NULL"));
     try std.testing.expectError(error.NewerVersion, migrate(connection, &migrations));
+}
+
+test "version 2 adds the outbox and keeps the sync state" {
+    const allocator = std.testing.allocator;
+    var store: Store = .{ .connection = try Connection.open(":memory:", .{}) };
+    defer store.close();
+    const version_1 = migrations[0..1];
+    try migrate(store.connection, version_1);
+    try bindAccount(store.connection, .{ .user_id = "@a:x", .device_id = "D" });
+    {
+        const doc = try matrix.sync.parseBatch(allocator,
+            \\{"next_batch":"s1","to_device":{"events":[{"n":1}]},"rooms":{"join":{"!r":{"state":{"events":[{"type":"n","state_key":"","content":{}}]},
+            \\"timeline":{"events":[{"type":"x","event_id":"$1","content":{}}]}}}}}
+        );
+        defer doc.deinit();
+        var memory = SyncStore.init(allocator);
+        defer memory.deinit();
+        var changes = try memory.apply(null, &doc.value);
+        defer changes.deinit();
+        try store.save(changes);
+    }
+
+    try migrate(store.connection, migrations[0..2]);
+    try std.testing.expectEqual(2, try queryInt(store.connection, "PRAGMA user_version"));
+    try bindAccount(store.connection, .{ .user_id = "@a:x", .device_id = "D" });
+    var loaded = try store.load(allocator);
+    defer loaded.deinit();
+    try std.testing.expectEqualStrings("s1", loaded.next_batch.?);
+    try std.testing.expect(loaded.room("!r").?.stateEvent("n", "") != null);
+    var messages = try store.toDevice(allocator);
+    defer messages.deinit();
+    try std.testing.expectEqual(1, messages.items.len);
+    var events = try store.timeline(allocator, "!r", null, 10);
+    defer events.deinit();
+    try std.testing.expectEqual(1, events.items.len);
+
+    try std.testing.expectEqual(1, try store.enqueueOutbox(.{ .room_id = "!r", .transaction_id = "t", .body = "b" }));
+    try store.markOutboxSent("t", "$2");
+    var outbox_entries = try store.outbox(allocator);
+    defer outbox_entries.deinit();
+    try std.testing.expectEqualStrings("$2", outbox_entries.items[0].event_id.?);
+
+    // An SDK that knows only version 1 refuses the file.
+    try std.testing.expectError(error.NewerVersion, migrate(store.connection, version_1));
 }
