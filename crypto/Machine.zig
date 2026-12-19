@@ -153,12 +153,20 @@ pub const Machine = opaque {
         return check(c.matrix_crypto_machine_update_tracked_users(self.handle(), input(users_json), null));
     }
 
+    pub fn invalidateGroupSession(self: *Machine, room_id: []const u8) Error!void {
+        return check(c.matrix_crypto_machine_invalidate_group_session(self.handle(), input(room_id), null));
+    }
+
     pub fn shareRoomKey(self: *Machine, allocator: std.mem.Allocator, room_id: []const u8, users_json: []const u8) (Error || std.mem.Allocator.Error)![]u8 {
         var out: c.Bytes = undefined;
         try check(c.matrix_crypto_machine_share_room_key(self.handle(), input(room_id), input(users_json), &out, null));
         return copyBytes(allocator, &out);
     }
 
+    /// Applies optional room rotation settings and invalidates an active outbound session when
+    /// the supplied thresholds are tighter than the session's stored settings.
+    /// Note: `matrix-sdk-crypto` 0.20.0 enforces a 1-hour floor on `rotation_period_ms`
+    /// (and clamps `rotation_period_msgs` to `1..=10000`).
     pub fn shareRoomKeyWithSettings(
         self: *Machine,
         allocator: std.mem.Allocator,

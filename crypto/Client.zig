@@ -11,6 +11,8 @@ const endpoints = @import("endpoints.zig");
 
 machine: *Machine,
 mutex: std.Io.Mutex = .init,
+cond: std.Io.Condition = .init,
+busy: bool = false,
 
 pub const RequestOptions = struct {
     max_body_bytes: usize = endpoints.default_max_body_bytes,
@@ -154,8 +156,11 @@ pub fn processSyncChanges(
     allocator: std.mem.Allocator,
     batch: *const matrix.sync.Batch,
 ) ProcessSyncError![]u8 {
-    try self.mutex.lock(io);
-    defer self.mutex.unlock(io);
+    self.acquire(io, .none) catch |err| switch (err) {
+        error.Canceled => return error.Canceled,
+        error.Timeout => unreachable,
+    };
+    defer self.release(io);
 
     var arena = std.heap.ArenaAllocator.init(allocator);
     defer arena.deinit();
@@ -193,8 +198,11 @@ pub fn flushOutgoingRequests(
     options: RequestOptions,
 ) FlushError!FlushOutcome {
     const deadline = options.timeout.toDeadline(io);
-    try self.mutex.lock(io);
-    defer self.mutex.unlock(io);
+    self.acquire(io, deadline) catch |err| switch (err) {
+        error.Canceled => return error.Canceled,
+        error.Timeout => return .{ .failed = try timeoutFlushFailure(allocator, 0) },
+    };
+    defer self.release(io);
 
     if (isDeadlineExpired(io, deadline)) return .{ .failed = try timeoutFlushFailure(allocator, 0) };
     if (!try self.sessionMatchesMachine(allocator, session)) {
@@ -240,8 +248,10 @@ pub fn sendEncryptedText(
 /// with the room's encryption settings, encrypts `content_json`, and sends `m.room.encrypted`
 /// using `txn_id`. Never falls back to plaintext.
 ///
-/// The total deadline is captured before acquiring the mutex and checked between phases.
+/// The total deadline is captured before waiting to acquire the client lock and checked between phases.
 /// Synchronous crypto FFI calls cannot be interrupted mid-call.
+/// Note: `matrix-sdk-crypto` 0.20.0 enforces a 1-hour floor on `rotation_period_ms`
+/// (and clamps `rotation_period_msgs` to `1..=10000`). Tighter settings invalidate the active session.
 /// Retrying with the same `txn_id` re-runs the preparation phases and re-encrypts; Matrix
 /// deduplicates the final PUT by `(device, path, txn_id)` only if the prior PUT reached the server.
 pub fn sendEncryptedEvent(
@@ -263,8 +273,11 @@ pub fn sendEncryptedEvent(
     if (!try endpoints.isValidJsonObject(allocator, content_json)) return .{ .failed = .invalid_request };
 
     const deadline = options.timeout.toDeadline(io);
-    try self.mutex.lock(io);
-    defer self.mutex.unlock(io);
+    self.acquire(io, deadline) catch |err| switch (err) {
+        error.Canceled => return error.Canceled,
+        error.Timeout => return .{ .failed = .{ .http = .{ .transport = .timeout } } },
+    };
+    defer self.release(io);
 
     if (isDeadlineExpired(io, deadline)) return .{ .failed = .{ .http = .{ .transport = .timeout } } };
     if (!try self.sessionMatchesMachine(allocator, session)) {
@@ -368,6 +381,22 @@ pub fn decryptRoomEvent(
         .event = event,
         .encryption_info = encryption_info,
     };
+}
+
+fn acquire(self: *Client, io: std.Io, deadline: std.Io.Timeout) (std.Io.Cancelable || std.Io.Timeout.Error)!void {
+    try self.mutex.lock(io);
+    defer self.mutex.unlock(io);
+    while (self.busy) {
+        try self.cond.waitTimeout(io, &self.mutex, deadline);
+    }
+    self.busy = true;
+}
+
+fn release(self: *Client, io: std.Io) void {
+    self.mutex.lockUncancelable(io);
+    self.busy = false;
+    self.cond.signal(io);
+    self.mutex.unlock(io);
 }
 
 fn sessionMatchesMachine(self: *Client, allocator: std.mem.Allocator, session: *const matrix.auth.Session) (Machine.Error || std.mem.Allocator.Error)!bool {

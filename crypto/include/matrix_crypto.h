@@ -133,12 +133,21 @@ MatrixCryptoErrorCode matrix_crypto_machine_mark_request_as_sent(
 MatrixCryptoErrorCode matrix_crypto_machine_update_tracked_users(
     MatrixCryptoMachine *machine, MatrixCryptoSlice users_json, MatrixCryptoError *out_error);
 
+/* Marks the current outbound Megolm session for room_id invalidated so the next share rotates. */
+MatrixCryptoErrorCode matrix_crypto_machine_invalidate_group_session(
+    MatrixCryptoMachine *machine, MatrixCryptoSlice room_id, MatrixCryptoError *out_error);
+
 /* Uses upstream default room settings. Acknowledge the returned sends. */
 MatrixCryptoErrorCode matrix_crypto_machine_share_room_key(
     MatrixCryptoMachine *machine, MatrixCryptoSlice room_id, MatrixCryptoSlice users_json,
     MatrixCryptoBytes *out_json, MatrixCryptoError *out_error);
 
-/* Like matrix_crypto_machine_share_room_key, applying optional rotation settings when non-NULL. */
+/*
+ * Like matrix_crypto_machine_share_room_key, applying optional rotation settings when non-NULL.
+ * Invalidates an active outbound session if the supplied rotation thresholds are tighter than
+ * the session's stored settings. Note: matrix-sdk-crypto 0.20.0 enforces a 1-hour minimum on
+ * rotation_period_ms (and clamps rotation_period_msgs to 1..=10000).
+ */
 MatrixCryptoErrorCode matrix_crypto_machine_share_room_key_with_settings(
     MatrixCryptoMachine *machine, MatrixCryptoSlice room_id, MatrixCryptoSlice users_json,
     const MatrixCryptoEncryptionSettings *settings,
