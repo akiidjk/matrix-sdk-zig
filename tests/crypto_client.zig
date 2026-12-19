@@ -407,8 +407,16 @@ test "session mismatch and expired deadlines fail before any network I/O" {
         &stall_session,
         Client.RequestOptions{},
     });
+    defer {
+        server.releaseStall() catch {};
+        if (holder.cancel(io)) |result| {
+            var owned = result;
+            owned.deinit(allocator);
+        } else |_| {}
+    }
     try server.stall_entered.waitTimeout(io, .{ .duration = .{ .raw = .fromSeconds(2), .clock = .awake } });
 
+    const wait_start = std.Io.Clock.Timestamp.now(io, .awake);
     var waiter = try client.flushOutgoingRequests(io, allocator, &http, &ok_session, .{
         .timeout = .{ .duration = .{ .raw = .fromMilliseconds(50), .clock = .awake } },
     });
@@ -423,9 +431,20 @@ test "session mismatch and expired deadlines fail before any network I/O" {
     try std.testing.expect(waiter_send == .failed and waiter_send.failed == .http and waiter_send.failed.http == .transport);
     try std.testing.expectEqual(endpoints.TransportFailure.timeout, waiter_send.failed.http.transport);
 
+    // Both waiters must time out promptly at ~50ms, well before the holder's 30s default timeout.
+    const elapsed_ns = std.Io.Clock.Timestamp.now(io, .awake).raw.nanoseconds - wait_start.raw.nanoseconds;
+    try std.testing.expect(@divTrunc(elapsed_ns, std.time.ns_per_ms) < 5_000);
+
     try server.releaseStall();
-    var holder_out = try holder.await(io);
-    holder_out.deinit(allocator);
+    const holder_out = try holder.await(io);
+    try std.testing.expect(holder_out == .failed and holder_out.failed.reason == .http and holder_out.failed.reason.http == .transport);
+
+    // Send one sentinel request to flush any queued connections on the single-threaded server;
+    // total requests must equal exactly 2 (holder + sentinel), proving neither waiter hit HTTP.
+    var sentinel = try endpoints.joinedMembers(&http, allocator, &ok_session, room_id, .{});
+    defer sentinel.deinit(allocator);
+    try std.testing.expect(sentinel == .joined);
+    try std.testing.expectEqual(@as(usize, 2), server.requests.load(.acquire));
 }
 
 test "failed flushOutgoingRequests never acknowledges on 401, 500, wrapped-errcode 200, or invalid JSON 200" {
