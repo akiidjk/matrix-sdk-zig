@@ -30,7 +30,8 @@ fn handle(io: std.Io, target: []const u8, w: *std.Io.Writer, state: *TestServer)
         if (previous_sends == 0) return retryResponse(w, "429 Too Many Requests", "0", "{\"errcode\":\"M_LIMIT_EXCEEDED\",\"error\":\"Slow\",\"retry_after_ms\":10000}");
     }
     if (std.mem.startsWith(u8, target, "/retry-header")) return retryResponse(w, "503 Service Unavailable", "1", "oops");
-    if (std.mem.startsWith(u8, target, "/retry-matrix")) return retryResponse(w, "503 Service Unavailable", "invalid", "{\"errcode\":\"M_UNKNOWN\",\"error\":\"Slow\",\"retry_after_ms\":125}");
+    if (std.mem.startsWith(u8, target, "/retry-matrix")) return retryResponse(w, "429 Too Many Requests", "invalid", "{\"errcode\":\"M_LIMIT_EXCEEDED\",\"error\":\"Slow\",\"retry_after_ms\":125}");
+    if (std.mem.startsWith(u8, target, "/retry-unknown-503")) return retryResponse(w, "503 Service Unavailable", "invalid", "{\"errcode\":\"M_UNKNOWN\",\"error\":\"Slow\",\"retry_after_ms\":125}");
     if (std.mem.startsWith(u8, target, "/forbidden")) return TestServer.replyJson(w, "403 Forbidden", "{\"errcode\":\"M_FORBIDDEN\",\"error\":\"No\"}");
     if (std.mem.startsWith(u8, target, "/expired")) return TestServer.replyJson(w, "401 Unauthorized", "{\"errcode\":\"M_UNKNOWN_TOKEN\",\"error\":\"Expired\"}");
     if (std.mem.startsWith(u8, target, "/limited"))
@@ -60,7 +61,7 @@ fn handleCheck(io: std.Io, target: []const u8, w: *std.Io.Writer, state: *TestSe
     if (std.mem.startsWith(u8, target, "/check-unrecognized")) return TestServer.replyJson(w, "404 Not Found", "{\"errcode\":\"M_UNRECOGNIZED\",\"error\":\"No\"}");
     if (std.mem.startsWith(u8, target, "/check-plain-404")) return TestServer.replyJson(w, "404 Not Found", "{}");
     if (std.mem.startsWith(u8, target, "/check-wrong-status")) return TestServer.replyJson(w, "400 Bad Request", not_found);
-    if (std.mem.startsWith(u8, target, "/check-limited")) return TestServer.replyJson(w, "429 Too Many Requests", "{\"errcode\":\"M_LIMIT_EXCEEDED\",\"error\":\"Slow\"}");
+    if (std.mem.startsWith(u8, target, "/check-limited")) return retryResponse(w, "429 Too Many Requests", "invalid", "{\"errcode\":\"M_LIMIT_EXCEEDED\",\"error\":\"Slow\",\"retry_after_ms\":250}");
     if (std.mem.startsWith(u8, target, "/check-gateway")) return TestServer.replyJson(w, "502 Bad Gateway", "oops");
     if (std.mem.startsWith(u8, target, "/check-redirect")) return redirect(w);
     if (std.mem.startsWith(u8, target, "/check-drop")) return false;
@@ -487,6 +488,16 @@ test "retry delay preserves both hints and falls back to equal jitter" {
     var matrix_only = try fixture.client.sendText(gpa, message, .{});
     defer matrix_only.deinit(gpa);
     try std.testing.expectEqual(125, matrix.Outbox.retryDelayMs(matrix_only.failed, policy, 0, 0, 0).?);
+    // Non-M_LIMIT_EXCEEDED 5xx ignores retry_after_ms and falls back to equal jitter.
+    try fixture.usePath("/retry-unknown-503");
+    var non_limit = try fixture.client.sendText(gpa, message, .{});
+    defer non_limit.deinit(gpa);
+    try std.testing.expectEqual(50, matrix.Outbox.retryDelayMs(non_limit.failed, policy, 0, 0, 0).?);
+    // Encryption check 429 M_LIMIT_EXCEEDED also honors retry_after_ms.
+    try fixture.usePath("/check-limited");
+    var check_limited = try fixture.client.sendText(gpa, message, .{});
+    defer check_limited.deinit(gpa);
+    try std.testing.expectEqual(250, matrix.Outbox.retryDelayMs(check_limited.failed, policy, 0, 0, 0).?);
 }
 
 test "retry backoff is interrupted by cancellation" {

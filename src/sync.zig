@@ -51,6 +51,7 @@ pub const RawEvent = struct {
         defer doc.deinit();
         const metadata = doc.value.unsigned orelse return null;
         const transaction_id = metadata.transaction_id orelse return null;
+        if (transaction_id.bytes.len == 0) return null;
         return try allocator.dupe(u8, transaction_id.bytes);
     }
 };

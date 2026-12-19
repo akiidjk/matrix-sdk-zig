@@ -141,7 +141,7 @@ fn offlineReplay(io: std.Io, alice: *Account, parent_dir: []const u8, message: m
             var outcome = try syncer.next(.{ .timeout_ms = 1000, .timeout = timeout });
             defer outcome.deinit(gpa);
             if (outcome != .updated) return error.SyncFailed;
-            try db.save(outcome.updated.changes);
+            try db.save(gpa, outcome.updated.changes);
             var remaining = try db.outbox(gpa);
             defer remaining.deinit();
             if (remaining.items.len == 0) break;

@@ -31,8 +31,9 @@ pub const HttpStatus = struct {
         };
     }
 
-    pub fn deinit(self: HttpStatus) void {
+    pub fn deinit(self: *HttpStatus) void {
         if (self.retry_after) |header| self.allocator.free(header);
+        self.* = undefined;
     }
 };
 
