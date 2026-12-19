@@ -180,6 +180,20 @@ impl Drop for BusyGuard<'_> {
     }
 }
 
+#[repr(C)]
+pub struct EncryptionSettingsInput {
+    rotation_period_ms: u64,
+    rotation_period_msgs: u64,
+    has_rotation_period_ms: u8,
+    has_rotation_period_msgs: u8,
+}
+
+#[derive(Serialize)]
+struct AccountOutput<'a> {
+    user_id: &'a str,
+    device_id: &'a str,
+}
+
 #[derive(Serialize)]
 struct IdentityKeysOutput {
     ed25519: String,
@@ -487,6 +501,20 @@ pub unsafe extern "C" fn matrix_crypto_error_free(error: *mut Error) -> Code {
 }
 
 #[unsafe(no_mangle)]
+pub unsafe extern "C" fn matrix_crypto_machine_account(
+    machine: *mut Machine,
+    out: *mut Bytes,
+    out_error: *mut Error,
+) -> Code {
+    output(machine, out, out_error, |machine| {
+        encode(&AccountOutput {
+            user_id: machine.olm.user_id().as_str(),
+            device_id: machine.olm.device_id().as_str(),
+        })
+    })
+}
+
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn matrix_crypto_machine_identity_keys(
     machine: *mut Machine,
     out: *mut Bytes,
@@ -642,6 +670,23 @@ pub unsafe extern "C" fn matrix_crypto_machine_update_tracked_users(
 }
 
 #[unsafe(no_mangle)]
+pub unsafe extern "C" fn matrix_crypto_machine_invalidate_group_session(
+    machine: *mut Machine,
+    room: Input,
+    out_error: *mut Error,
+) -> Code {
+    boundary(out_error, || {
+        with_machine(machine, |machine| {
+            let room = RoomId::parse(room.nonempty()?).map_err(|_| Code::InvalidArgument)?;
+            machine
+                .runtime
+                .block_on(machine.olm.discard_room_key(&room))?;
+            Ok(())
+        })
+    })
+}
+
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn matrix_crypto_machine_share_room_key(
     machine: *mut Machine,
     room: Input,
@@ -649,14 +694,73 @@ pub unsafe extern "C" fn matrix_crypto_machine_share_room_key(
     out: *mut Bytes,
     out_error: *mut Error,
 ) -> Code {
+    unsafe {
+        matrix_crypto_machine_share_room_key_with_settings(
+            machine,
+            room,
+            users,
+            ptr::null(),
+            out,
+            out_error,
+        )
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn matrix_crypto_machine_share_room_key_with_settings(
+    machine: *mut Machine,
+    room: Input,
+    users: Input,
+    settings: *const EncryptionSettingsInput,
+    out: *mut Bytes,
+    out_error: *mut Error,
+) -> Code {
     output(machine, out, out_error, |machine| {
         let room = RoomId::parse(room.nonempty()?).map_err(|_| Code::InvalidArgument)?;
         let users: Vec<OwnedUserId> = parse(users.text()?)?;
-        let requests = machine.runtime.block_on(machine.olm.share_room_key(
-            &room,
-            users.iter().map(AsRef::as_ref),
-            EncryptionSettings::default(),
-        ))?;
+        let mut encryption_settings = EncryptionSettings::default();
+        if !settings.is_null() {
+            if !valid(settings) {
+                return Err(Code::InvalidArgument);
+            }
+            let s = unsafe { &*settings };
+            if s.has_rotation_period_ms > 1 || s.has_rotation_period_msgs > 1 {
+                return Err(Code::InvalidArgument);
+            }
+            if s.has_rotation_period_ms == 1 {
+                encryption_settings.rotation_period =
+                    std::time::Duration::from_millis(s.rotation_period_ms);
+            }
+            if s.has_rotation_period_msgs == 1 {
+                encryption_settings.rotation_period_msgs = s.rotation_period_msgs;
+            }
+        }
+        let requests = machine.runtime.block_on(async {
+            if !settings.is_null()
+                && let Some(existing) = machine
+                    .olm
+                    .store()
+                    .get_outbound_group_session(&room)
+                    .await?
+            {
+                let prev = existing.settings();
+                if !existing.expired()
+                    && !existing.invalidated()
+                    && (encryption_settings.rotation_period_msgs < prev.rotation_period_msgs
+                        || encryption_settings.rotation_period < prev.rotation_period)
+                {
+                    machine.olm.discard_room_key(&room).await?;
+                }
+            }
+            machine
+                .olm
+                .share_room_key(
+                    &room,
+                    users.iter().map(AsRef::as_ref),
+                    encryption_settings,
+                )
+                .await
+        })?;
         let serialized = requests
             .iter()
             .map(|r| Request::to_device(&r.txn_id, r))
@@ -813,5 +917,76 @@ mod tests {
         assert_eq!(unsafe { matrix_crypto_error_free(&mut error) }, Code::Ok);
         assert!(error.detail.ptr.is_null());
         assert_eq!(error.detail.len, 0);
+    }
+
+    #[test]
+    fn account_and_settings_validation_and_errcode_rejection() {
+        let user = b"@alice:example.org";
+        let device = b"ALICE";
+        let mut machine = ptr::null_mut();
+        assert_eq!(
+            unsafe {
+                matrix_crypto_machine_open_memory(
+                    input(user),
+                    input(device),
+                    &mut machine,
+                    ptr::null_mut(),
+                )
+            },
+            Code::Ok
+        );
+
+        let mut out = Bytes::EMPTY;
+        assert_eq!(
+            unsafe { matrix_crypto_machine_account(machine, &mut out, ptr::null_mut()) },
+            Code::Ok
+        );
+        let text = unsafe { str::from_utf8_unchecked(slice::from_raw_parts(out.ptr, out.len)) };
+        let val: serde_json::Value = serde_json::from_str(text).unwrap();
+        assert_eq!(val["user_id"], "@alice:example.org");
+        assert_eq!(val["device_id"], "ALICE");
+        assert_eq!(unsafe { matrix_crypto_bytes_free(&mut out) }, Code::Ok);
+
+        // Invalid boolean flag in EncryptionSettingsInput rejected.
+        let bad_settings = EncryptionSettingsInput {
+            rotation_period_ms: 0,
+            rotation_period_msgs: 1,
+            has_rotation_period_ms: 2,
+            has_rotation_period_msgs: 1,
+        };
+        assert_eq!(
+            unsafe {
+                matrix_crypto_machine_share_room_key_with_settings(
+                    machine,
+                    input(b"!r:example.org"),
+                    input(b"[]"),
+                    &bad_settings,
+                    &mut out,
+                    ptr::null_mut(),
+                )
+            },
+            Code::InvalidArgument
+        );
+
+        // Matrix error JSON wrapped in HTTP 200 (string or non-string errcode) rejected.
+        for payload in [
+            br#"{"errcode":"M_UNKNOWN","error":"failed"}"#.as_slice(),
+            br#"{"errcode":123}"#.as_slice(),
+        ] {
+            assert_eq!(
+                unsafe {
+                    matrix_crypto_machine_mark_request_as_sent(
+                        machine,
+                        input(b"txn1"),
+                        4, // to_device
+                        input(payload),
+                        ptr::null_mut(),
+                    )
+                },
+                Code::InvalidJson
+            );
+        }
+
+        assert_eq!(unsafe { matrix_crypto_machine_free(machine) }, Code::Ok);
     }
 }
