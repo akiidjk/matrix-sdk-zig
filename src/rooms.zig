@@ -197,8 +197,8 @@ pub fn invite(client: *HttpClient, allocator: std.mem.Allocator, session: Sessio
 pub const Typing = struct {
     room_id: []const u8,
     typing: bool,
-    /// How long the server shows the user as typing. Omitted when `typing` is false.
-    timeout_ms: ?u64 = null,
+    /// How long the server shows the user as typing. Not sent when `typing` is false.
+    timeout_ms: u64 = 30_000,
 };
 
 /// `PUT /_matrix/client/v3/rooms/{roomId}/typing/{userId}` for the session's user.
@@ -206,7 +206,7 @@ pub fn setTyping(client: *HttpClient, allocator: std.mem.Allocator, session: Ses
     if (!isRoomId(typing.room_id)) return .{ .failed = .invalid_request };
     const path = try std.fmt.allocPrint(allocator, rooms_path ++ "{f}/typing/{f}", .{ uri.escaped(typing.room_id), uri.escaped(session.user_id) });
     defer allocator.free(path);
-    const body = .{ .typing = typing.typing, .timeout = if (typing.typing) typing.timeout_ms else null };
+    const body = .{ .typing = typing.typing, .timeout = if (typing.typing) @as(?u64, typing.timeout_ms) else null };
     return perform(client, allocator, session, .put, path, body, options);
 }
 

@@ -96,14 +96,14 @@ fn live(io: std.Io, alice: *Account, bob: *Account, db: *Store) !void {
 
     const last = sent[sent.len - 1];
     try expectDone(gpa, try rooms.setTyping(bob.http, gpa, bob.session, .{ .room_id = room_id, .typing = true, .timeout_ms = 30_000 }, options));
-    try expectSynced(alice, room_id, .ephemeral, "m.typing", bob.session.user_id);
+    try expectSynced(alice, room_id, .{ .typing = bob.session.user_id });
     try expectDone(gpa, try rooms.setTyping(bob.http, gpa, bob.session, .{ .room_id = room_id, .typing = false }, options));
     try expectDone(gpa, try rooms.sendReceipt(bob.http, gpa, bob.session, .{ .room_id = room_id, .event_id = last, .thread_id = "main" }, options));
-    try expectSynced(alice, room_id, .ephemeral, "m.receipt", bob.session.user_id);
+    try expectSynced(alice, room_id, .{ .receipt = .{ .event_id = last, .kind = "m.read", .user_id = bob.session.user_id, .thread_id = "main" } });
     try expectDone(gpa, try rooms.sendReceipt(alice.http, gpa, alice.session, .{ .room_id = room_id, .event_id = sent[0], .kind = .read_private }, options));
-    try expectSynced(alice, room_id, .ephemeral, "m.receipt", "m.read.private");
+    try expectSynced(alice, room_id, .{ .receipt = .{ .event_id = sent[0], .kind = "m.read.private", .user_id = alice.session.user_id, .thread_id = null } });
     try expectDone(gpa, try rooms.setReadMarkers(alice.http, gpa, alice.session, .{ .room_id = room_id, .fully_read = last, .read = last, .read_private = last }, options));
-    try expectSynced(alice, room_id, .account_data, "m.fully_read", last);
+    try expectSynced(alice, room_id, .{ .fully_read = last });
 
     try expectDone(gpa, try rooms.leave(bob.http, gpa, bob.session, room_id, "synthetic", options));
     try bob.syncUntil(room_id, .leave, null);
@@ -149,22 +149,56 @@ fn syncAndSave(account: *Account, db: *Store, filter: []const u8) !void {
     try db.save(account.gpa, outcome.updated.changes);
 }
 
-/// Syncs until the room receives an event of this type that contains `text`.
-fn expectSynced(account: *Account, room_id: []const u8, section: enum { ephemeral, account_data }, event_type: []const u8, text: []const u8) !void {
+const Expected = union(enum) {
+    /// The only user typing.
+    typing: []const u8,
+    receipt: struct { event_id: []const u8, kind: []const u8, user_id: []const u8, thread_id: ?[]const u8 },
+    /// The event ID of the marker.
+    fully_read: []const u8,
+
+    fn matches(self: Expected, event_type: []const u8, content: std.json.ObjectMap) bool {
+        switch (self) {
+            .typing => |user_id| {
+                if (!std.mem.eql(u8, event_type, "m.typing")) return false;
+                const users = content.get("user_ids") orelse return false;
+                return users == .array and users.array.items.len == 1 and isString(users.array.items[0], user_id);
+            },
+            .receipt => |receipt| {
+                if (!std.mem.eql(u8, event_type, "m.receipt")) return false;
+                var value: std.json.Value = .{ .object = content };
+                for ([_][]const u8{ receipt.event_id, receipt.kind, receipt.user_id }) |key| {
+                    if (value != .object) return false;
+                    value = value.object.get(key) orelse return false;
+                }
+                if (value != .object) return false;
+                const thread_id = value.object.get("thread_id");
+                const expected = receipt.thread_id orelse return thread_id == null;
+                return thread_id != null and isString(thread_id.?, expected);
+            },
+            .fully_read => |event_id| {
+                return std.mem.eql(u8, event_type, "m.fully_read") and isString(content.get("event_id") orelse return false, event_id);
+            },
+        }
+    }
+
+    fn isString(value: std.json.Value, expected: []const u8) bool {
+        return value == .string and std.mem.eql(u8, value.string, expected);
+    }
+};
+
+/// Syncs until the room receives the expected ephemeral event or account data.
+fn expectSynced(account: *Account, room_id: []const u8, expected: Expected) !void {
     for (0..10) |_| {
         var outcome = try account.syncer.next(.{ .timeout_ms = 1000, .timeout = timeout });
         defer outcome.deinit(account.gpa);
         if (outcome != .updated) return error.SyncFailed;
         const room = outcome.updated.response.batch().rooms.join.map.get(room_id) orelse continue;
-        const events = switch (section) {
-            .ephemeral => room.ephemeral.events,
-            .account_data => room.account_data.events,
-        };
-        for (events) |raw| {
+        for ([_]matrix.sync.Events{ room.ephemeral, room.account_data }) |section| for (section.events) |raw| {
             var event = try raw.decode(account.gpa);
             defer event.deinit();
-            if (std.mem.eql(u8, event.value.event_type, event_type) and std.mem.find(u8, raw.bytes, text) != null) return;
-        }
+            const content = event.value.raw.object.get("content") orelse continue;
+            if (content == .object and expected.matches(event.value.event_type, content.object)) return;
+        };
     }
     return error.EventNotSynced;
 }

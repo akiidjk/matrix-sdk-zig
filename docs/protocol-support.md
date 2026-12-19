@@ -34,7 +34,7 @@ Server parsing requires nonempty DNS labels up to 63 bytes, ports that fit u16 a
 
 Sync treats room IDs as opaque keys and does not validate them. An event whose content fails to decode still replaces the previous state for its key, so state never goes stale silently. Only the content of redacted messages is recognized, as `unknown`. The v1.20 `sticky` section is ignored.
 
-`messages.get` always sends `from`, which the specification made optional in v1.3. Its `filter` is sent unchanged: `/messages` specifies only inline JSON, unlike `/sync`. `rooms.join` sends `via` and not the older `server_name`, which v1.19 no longer defines, so a server older than v1.12 ignores it. `rooms.setReadMarkers` requires `m.fully_read`, which the specification made optional in v1.4. `rooms.sendReceipt` accepts only `main` or an event ID as `thread_id`.
+`messages.get` always sends `from`, which the specification made optional in v1.3. Its `filter` is sent unchanged: `/messages` specifies only inline JSON, unlike `/sync`. `rooms.join` sends `via` and not the older `server_name`, which v1.19 no longer defines, so a server older than v1.12 ignores it. `rooms.setReadMarkers` requires `m.fully_read`, which the specification made optional in v1.4. `rooms.setTyping` always sends a `timeout` with `typing: true`, 30 seconds by default. `rooms.sendReceipt` accepts only `main` or an event ID as `thread_id`.
 
 `sendText` treats any `m.room.encryption` event as encryption, whatever its content. For a room the user has left, the spec makes the server answer the encryption check with the state at that moment. The send that follows is then rejected because the user is not joined. Transaction IDs are opaque, but `.` and `..` are refused because proxies can remove them from the path.
 
