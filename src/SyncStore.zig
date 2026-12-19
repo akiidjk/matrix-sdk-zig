@@ -67,8 +67,8 @@ pub const Room = struct {
     }
 };
 
-/// Events the server omitted between two batches. Fetch them from `/rooms/{roomId}/messages`
-/// with these `from` and `to` tokens.
+/// Events the server omitted between two batches. Fetch them with `messages.get`,
+/// backward from `to` to `from`.
 pub const Gap = struct {
     from: []const u8,
     /// Null when the server sent no `prev_batch`.

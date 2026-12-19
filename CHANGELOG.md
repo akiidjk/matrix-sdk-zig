@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- Add `matrix.messages.get` for remote room history, with opt-in retries.
+- Add `matrix_sqlite.Store.fillGap`, which saves a page of missing events in chronological order and shrinks or removes the gap in one transaction. `Store.save` can now return `PositionOverflow`. Databases upgrade to version 3 and older SDK versions refuse them. The upgrade changes the values of `TimelineEvent.position` and `Gap.position`, so discard positions kept outside the database.
+- Add `matrix.rooms` to create, join, leave and invite, and to send typing notifications, receipts and read markers. `rooms.uploadFilter` returns a filter ID for sync.
+- Add `sync.RawEvent.eventIdAlloc`.
 - Add `matrix_crypto.endpoints` (keys upload/query/claim, `sendToDevice`, `joined_members`, `send/m.room.encrypted`) and `matrix_crypto.Client` (caller-driven sync processing, outgoing request flushing that acknowledges only after HTTP 200, encrypted sends without plaintext fallback, and decryption with `encryption_info`) when `-Dcrypto=true`. Add offline loopback tests (`tests/crypto_client.zig`) and a disposable Synapse E2EE probe (`zig build test-integration-crypto -Dcrypto=true`).
 - Add the optional `matrix_crypto` module and C ABI on native GNU/Linux. The offline suite exercises a two-device encrypted exchange, passphrase-protected SQLite persistence and duplicate delivery after restart.
 - Reconcile local echoes by room and transaction ID or recorded event ID. `matrix_sqlite.Store.save` now takes an allocator and commits outbox removal with the timeline and sync checkpoint.
