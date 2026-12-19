@@ -491,7 +491,7 @@ fn reconcileBatch(gpa: std.mem.Allocator) !void {
 }
 
 test "malformed raw events have no transaction ID" {
-    for ([_][]const u8{ "{", "[]", "{\"unsigned\":{\"transaction_id\":\"t\"}}x", "{\"unsigned\":{\"transaction_id\":\"a\",\"transaction_id\":\"b\"}}" }) |bytes| {
+    for ([_][]const u8{ "{", "[]", "{\"unsigned\":{\"transaction_id\":\"\"}}", "{\"unsigned\":{\"transaction_id\":\"t\"}}x", "{\"unsigned\":{\"transaction_id\":\"a\",\"transaction_id\":\"b\"}}" }) |bytes| {
         const raw: matrix.sync.RawEvent = .{ .bytes = bytes };
         try std.testing.expectEqual(null, try raw.transactionIdAlloc(allocator));
     }
