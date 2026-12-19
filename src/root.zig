@@ -25,6 +25,8 @@ pub const Outbox = @import("Outbox.zig");
 pub const sync = @import("sync.zig");
 pub const SyncStore = @import("SyncStore.zig");
 pub const SyncClient = @import("SyncClient.zig");
+pub const messages = @import("messages.zig");
+pub const rooms = @import("rooms.zig");
 const json = @import("json.zig");
 pub const JsonError = json.Error;
 
