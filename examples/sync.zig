@@ -60,7 +60,7 @@ pub fn main(init: std.process.Init) !u8 {
             .updated => |update| {
                 // Save first: the next request makes the server delete the to-device messages of this batch.
                 // They stay in `db.toDevice` until something can process them.
-                try db.save(update.changes);
+                try db.save(gpa, update.changes);
                 try writeSummary(&stdout.interface, update.changes);
                 try stdout.interface.flush();
             },

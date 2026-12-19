@@ -272,12 +272,13 @@ fn nextRandomU64(io: std.Io) u64 {
     return value;
 }
 
-fn sleepBeforeRetry(
+/// Shared cancellable backoff wait. Returns Timeout if the full delay cannot fit.
+pub fn sleepBeforeRetry(
     io: std.Io,
     deadline: ?std.Io.Clock.Timestamp,
     delay_ms: u64,
     canceled: ?*const std.atomic.Value(bool),
-) Error!void {
+) (std.Io.Cancelable || std.Io.Timeout.Error)!void {
     try checkCanceled(io, canceled);
     const delay_ns: i96 = @as(i96, delay_ms) * std.time.ns_per_ms;
     if (deadline) |dl| {

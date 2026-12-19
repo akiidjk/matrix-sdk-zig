@@ -39,7 +39,7 @@ const Database = struct {
         for (bodies) |body| {
             var applied = try batches.apply(&store, store.next_batch, body);
             defer applied.deinit();
-            try db.save(applied.changes);
+            try db.save(allocator, applied.changes);
         }
     }
 };
@@ -109,11 +109,11 @@ test "save refuses changes that do not follow the checkpoint" {
     var two = try batches.apply(&store, "s1", batches.history[1]);
     defer two.deinit();
 
-    try std.testing.expectError(error.StaleChanges, first.save(two.changes));
-    try first.save(one.changes);
-    try std.testing.expectError(error.StaleChanges, second.save(one.changes));
-    try second.save(two.changes);
-    try std.testing.expectError(error.StaleChanges, first.save(two.changes));
+    try std.testing.expectError(error.StaleChanges, first.save(allocator, two.changes));
+    try first.save(allocator, one.changes);
+    try std.testing.expectError(error.StaleChanges, second.save(allocator, one.changes));
+    try second.save(allocator, two.changes);
+    try std.testing.expectError(error.StaleChanges, first.save(allocator, two.changes));
     var loaded = try first.load(allocator);
     defer loaded.deinit();
     try batches.expectSameStore(&store, &loaded);
@@ -140,7 +140,7 @@ test "a failed save keeps the old checkpoint and can be repeated" {
     defer applied.deinit();
 
     try db.connection.exec("PRAGMA max_page_count = 60");
-    try std.testing.expectError(error.DiskFull, db.save(applied.changes));
+    try std.testing.expectError(error.DiskFull, db.save(allocator, applied.changes));
     {
         var loaded = try db.load(allocator);
         defer loaded.deinit();
@@ -150,7 +150,7 @@ test "a failed save keeps the old checkpoint and can be repeated" {
         try std.testing.expectEqual(0, pending.items.len);
     }
     try db.connection.exec("PRAGMA max_page_count = 100000");
-    try db.save(applied.changes);
+    try db.save(allocator, applied.changes);
     var loaded = try db.load(allocator);
     defer loaded.deinit();
     try batches.expectSameStore(&store, &loaded);
@@ -211,7 +211,7 @@ test "an event repeated after leaving the in-memory window stays known after reo
             var applied = try batches.apply(&live, live.next_batch, body);
             defer applied.deinit();
             try std.testing.expectEqual(1, applied.changes.rooms[0].timeline.len);
-            try db.save(applied.changes);
+            try db.save(allocator, applied.changes);
         }
         var events = try db.timeline(allocator, "!r", null, 1000);
         defer events.deinit();
@@ -488,4 +488,114 @@ test "corrupt outbox rows are rejected" {
         var repaired = try db.loadOutbox(allocator);
         repaired.deinit();
     }
+}
+
+test "the checkpoint, timeline and outbox reconciliation commit together" {
+    var database = try Database.init();
+    defer database.deinit();
+    var db = try database.open();
+    defer db.close();
+    for (messages) |message| _ = try db.enqueueOutbox(message);
+    try db.markOutboxSent("t3", "$sent");
+    try db.markOutboxFailed("t4");
+    const sent_elsewhere: matrix.send.TextMessage = .{ .room_id = "!a:example.org", .transaction_id = "t5", .body = "synthetic" };
+    _ = try db.enqueueOutbox(sent_elsewhere);
+    try db.markOutboxSent("t5", "$keep");
+    const retained: matrix.Outbox.Entry = .{
+        .position = 5,
+        .room_id = sent_elsewhere.room_id,
+        .transaction_id = sent_elsewhere.transaction_id,
+        .msgtype = sent_elsewhere.msgtype,
+        .body = sent_elsewhere.body,
+        .status = .sent,
+        .event_id = "$keep",
+    };
+
+    var store = matrix.SyncStore.init(allocator);
+    defer store.deinit();
+    var applied = try batches.apply(&store, null,
+        \\{"next_batch":"echoed","rooms":{"join":{
+        \\  "!a:example.org":{"timeline":{"events":[
+        \\    {"type":"m.room.message","event_id":"$pending","unsigned":{"transaction_id":"t1"}},
+        \\    {"type":"m.room.message","event_id":"$sent","unsigned":{"transaction_id":3}},
+        \\    {"type":"m.room.message","event_id":"$failed","unsigned":{"transaction_id":"t4"}}
+        \\  ]}},
+        \\  "!b:example.org":{"timeline":{"events":[{"type":"m.room.message","event_id":"$keep","unsigned":{"transaction_id":"t5"}}]}},
+        \\  "!c:example.org":{"timeline":{"events":[{"type":"m.room.message","event_id":"$other","unsigned":{"transaction_id":"é/ ?"}}]}}
+        \\}}}
+    );
+    defer applied.deinit();
+
+    // Fail the last write, after the room and outbox writes have run.
+    try db.connection.exec("CREATE TEMP TRIGGER fail_checkpoint BEFORE UPDATE OF next_batch ON account BEGIN SELECT RAISE(ABORT, 'test'); END");
+    try std.testing.expectError(error.ConstraintFailed, db.save(allocator, applied.changes));
+    {
+        var reopened = try database.open();
+        defer reopened.close();
+        var loaded = try reopened.load(allocator);
+        defer loaded.deinit();
+        try std.testing.expectEqual(null, loaded.next_batch);
+        var timeline = try reopened.timeline(allocator, messages[0].room_id, null, 10);
+        defer timeline.deinit();
+        try std.testing.expectEqual(0, timeline.items.len);
+        try expectEntries(&.{ messageEntry(0, .pending, null), messageEntry(1, .pending, null), messageEntry(2, .sent, "$sent"), messageEntry(3, .failed, null), retained }, try reopened.outbox(allocator));
+    }
+
+    try db.connection.exec("DROP TRIGGER fail_checkpoint");
+    try db.save(allocator, applied.changes);
+    var reopened = try database.open();
+    defer reopened.close();
+    var loaded = try reopened.load(allocator);
+    defer loaded.deinit();
+    try std.testing.expectEqualStrings("echoed", loaded.next_batch.?);
+    var timeline = try reopened.timeline(allocator, messages[0].room_id, null, 10);
+    defer timeline.deinit();
+    try std.testing.expectEqual(3, timeline.items.len);
+    for (timeline.items, [_][]const u8{ "$failed", "$sent", "$pending" }) |event, id| try std.testing.expectEqualStrings(id, event.event_id);
+    try expectEntries(&.{ messageEntry(1, .pending, null), retained }, try reopened.outbox(allocator));
+    try std.testing.expectEqual(6, try reopened.enqueueOutbox(messages[0]));
+}
+
+test "outbox reconciliation inside save rolls back cleanly on allocation failure" {
+    var database = try Database.init();
+    defer database.deinit();
+    var db = try database.open();
+    defer db.close();
+    _ = try db.enqueueOutbox(messages[0]);
+
+    var store = matrix.SyncStore.init(allocator);
+    defer store.deinit();
+    var applied = try batches.apply(&store, null,
+        \\{"next_batch":"oom_reconcile","rooms":{"join":{
+        \\  "!a:example.org":{"timeline":{"events":[
+        \\    {"type":"m.room.message","event_id":"$oom1","unsigned":{"transaction_id":"t1"}}
+        \\  ]}}
+        \\}}}
+    );
+    defer applied.deinit();
+
+    var fail_index: usize = 0;
+    while (true) : (fail_index += 1) {
+        var failing = std.testing.FailingAllocator.init(allocator, .{ .fail_index = fail_index, .resize_fail_index = 0 });
+        const result = db.save(failing.allocator(), applied.changes);
+        try std.testing.expectEqual(failing.allocated_bytes, failing.freed_bytes);
+        if (failing.has_induced_failure) {
+            try std.testing.expectError(error.OutOfMemory, result);
+            var loaded = try db.load(allocator);
+            defer loaded.deinit();
+            try std.testing.expectEqual(null, loaded.next_batch);
+            var timeline = try db.timeline(allocator, messages[0].room_id, null, 10);
+            defer timeline.deinit();
+            try std.testing.expectEqual(0, timeline.items.len);
+            try expectEntries(&.{messageEntry(0, .pending, null)}, try db.outbox(allocator));
+        } else {
+            try result;
+            break;
+        }
+    }
+    try std.testing.expect(fail_index > 0);
+    var loaded = try db.load(allocator);
+    defer loaded.deinit();
+    try std.testing.expectEqualStrings("oom_reconcile", loaded.next_batch.?);
+    try expectEntries(&.{}, try db.outbox(allocator));
 }

@@ -213,9 +213,10 @@ fn queryInt(connection: Connection, sql: []const u8) Connection.Error!i64 {
 }
 
 /// Saves one batch in one transaction. Call it after `SyncClient.next` and before the next call,
-/// which makes the server delete the to-device messages of this batch.
+/// which makes the server delete the to-device messages of this batch. Timeline echoes also
+/// remove their corresponding outbox entries in this transaction.
 /// On error nothing is saved and the same changes can be saved again.
-pub fn save(self: *Store, changes: SyncStore.Changes) SaveError!void {
+pub fn save(self: *Store, allocator: std.mem.Allocator, changes: SyncStore.Changes) SaveError!void {
     const connection = self.connection;
     try connection.exec("BEGIN IMMEDIATE");
     errdefer connection.rollback();
@@ -227,7 +228,7 @@ pub fn save(self: *Store, changes: SyncStore.Changes) SaveError!void {
         defer insert.deinit();
         for (changes.to_device) |event| try insert.run(&.{.{ .blob = event.bytes }});
     }
-    for (changes.rooms) |change| try saveRoom(connection, change);
+    for (changes.rooms) |change| try saveRoom(connection, allocator, change);
 
     var checkpoint = try connection.prepare("UPDATE account SET next_batch = ?");
     defer checkpoint.deinit();
@@ -244,7 +245,7 @@ fn checkCheckpoint(connection: Connection, since: ?[]const u8) SaveError!void {
     if (!matches) return error.StaleChanges;
 }
 
-fn saveRoom(connection: Connection, change: SyncStore.RoomChange) Connection.Error!void {
+fn saveRoom(connection: Connection, allocator: std.mem.Allocator, change: SyncStore.RoomChange) Connection.Error!void {
     const room = blk: {
         var upsert = try connection.prepare(
             \\INSERT INTO room (room_id, membership) VALUES (?, ?)
@@ -296,6 +297,27 @@ fn saveRoom(connection: Connection, change: SyncStore.RoomChange) Connection.Err
     );
     defer insert.deinit();
     for (change.timeline) |event| try insert.run(&.{ key, .{ .blob = event.event_id }, .{ .blob = event.event.bytes } });
+    if (change.timeline.len != 0) try reconcileRoom(connection, allocator, change);
+}
+
+fn reconcileRoom(connection: Connection, allocator: std.mem.Allocator, change: SyncStore.RoomChange) Connection.Error!void {
+    const room: Connection.Value = .{ .blob = change.room_id };
+    {
+        var select = try connection.prepare("SELECT 1 FROM outbox WHERE room_id = ? LIMIT 1");
+        defer select.deinit();
+        try select.bind(&.{room});
+        if (!try select.step()) return;
+    }
+    var delete = try connection.prepare(
+        \\DELETE FROM outbox
+        \\WHERE (room_id = ?1 AND event_id = ?2) OR (transaction_id = ?3 AND room_id = ?1)
+    );
+    defer delete.deinit();
+    for (change.timeline) |event| {
+        const transaction_id = try event.event.transactionIdAlloc(allocator);
+        defer if (transaction_id) |id| allocator.free(id);
+        try delete.run(&.{ room, .{ .blob = event.event_id }, .optional(transaction_id) });
+    }
 }
 
 /// Parameters are the room, event type, state key and JSON. Without a room, only type and JSON.
@@ -698,18 +720,14 @@ test "version 2 adds the outbox and keeps the sync state" {
     const version_1 = migrations[0..1];
     try migrate(store.connection, version_1);
     try bindAccount(store.connection, .{ .user_id = "@a:x", .device_id = "D" });
-    {
-        const doc = try matrix.sync.parseBatch(allocator,
-            \\{"next_batch":"s1","to_device":{"events":[{"n":1}]},"rooms":{"join":{"!r":{"state":{"events":[{"type":"n","state_key":"","content":{}}]},
-            \\"timeline":{"events":[{"type":"x","event_id":"$1","content":{}}]}}}}}
-        );
-        defer doc.deinit();
-        var memory = SyncStore.init(allocator);
-        defer memory.deinit();
-        var changes = try memory.apply(null, &doc.value);
-        defer changes.deinit();
-        try store.save(changes);
-    }
+    try store.connection.exec(
+        \\UPDATE account SET next_batch = CAST('s1' AS BLOB);
+        \\INSERT INTO room (id, room_id, membership) VALUES (1, CAST('!r' AS BLOB), 0);
+        \\INSERT INTO state VALUES (1, CAST('n' AS BLOB), X'', CAST('{"type":"n","state_key":"","content":{}}' AS BLOB));
+        \\INSERT INTO to_device (json) VALUES (CAST('{"n":1}' AS BLOB));
+        \\INSERT INTO timeline (room, event_id, json, seen)
+        \\VALUES (1, CAST('$1' AS BLOB), CAST('{"type":"x","event_id":"$1","content":{}}' AS BLOB), 1);
+    );
 
     try migrate(store.connection, migrations[0..2]);
     try std.testing.expectEqual(2, try queryInt(store.connection, "PRAGMA user_version"));

@@ -5,8 +5,13 @@
 //! crashes or uncertain transport failures reuse the same `transaction_id` on restart.
 //! Not thread-safe; serialize mutations externally.
 const std = @import("std");
+const HttpClient = @import("HttpClient.zig");
 const identifiers = @import("identifiers.zig");
+const RetryPolicy = @import("RetryPolicy.zig");
 const send = @import("send.zig");
+const SyncClient = @import("SyncClient.zig");
+const SyncStore = @import("SyncStore.zig");
+const transport_error = @import("transport_error.zig");
 const Outbox = @This();
 
 allocator: std.mem.Allocator,
@@ -145,11 +150,11 @@ pub fn classifyFailure(failure: send.Failure) FailureDisposition {
         .response_too_large,
         .invalid_send_response,
         => .retryable,
-        .http_status => |status| classifyHttpStatus(status),
+        .http_status => |status| classifyHttpStatus(status.status),
         .matrix_error => |err| classifyMatrixError(err.value.status, err.value.errcode),
         .encryption_check => |check| switch (check) {
             .transport, .response_too_large => .retryable,
-            .http_status => |status| classifyHttpStatus(status),
+            .http_status => |status| classifyHttpStatus(status.status),
             .matrix_error => |err| classifyMatrixError(err.value.status, err.value.errcode),
         },
     };
@@ -163,6 +168,67 @@ fn classifyMatrixError(status: u16, errcode: []const u8) FailureDisposition {
     if (status == 429 or (status >= 500 and status <= 599)) return .retryable;
     if (status == 401 and std.mem.eql(u8, errcode, "M_UNKNOWN_TOKEN")) return .retryable;
     return .terminal;
+}
+
+pub const RetryOptions = struct {
+    /// The timeout spans every attempt and all backoff waits.
+    send_options: send.Options = .{},
+    policy: RetryPolicy = .default,
+};
+
+/// Returns the delay before another attempt, or null to return the failure to the application.
+/// A 401 M_UNKNOWN_TOKEN leaves the entry pending for caller refresh and replay.
+pub fn retryDelayMs(failure: send.Failure, policy: RetryPolicy, retries_used: u8, now_epoch_ms: i64, random_u64: u64) ?u64 {
+    if (retries_used >= policy.max_retries or classifyFailure(failure) != .retryable) return null;
+    const matrix_error: ?transport_error.MatrixHttpError = switch (failure) {
+        .matrix_error => |err| err,
+        .encryption_check => |check| if (check == .matrix_error) check.matrix_error else null,
+        else => null,
+    };
+    if (matrix_error) |err| {
+        if (err.value.status == 401 and std.mem.eql(u8, err.value.errcode, "M_UNKNOWN_TOKEN")) return null;
+    }
+    const header = if (matrix_error) |err| err.retry_after else switch (failure) {
+        .http_status => |status| status.retry_after,
+        .encryption_check => |check| if (check == .http_status) check.http_status.retry_after else null,
+        else => null,
+    };
+    const http_delay = if (header) |value| RetryPolicy.parseRetryAfterMs(value, now_epoch_ms) else null;
+    const matrix_delay = if (matrix_error) |err|
+        if (err.value.status == 429 and std.mem.eql(u8, err.value.errcode, "M_LIMIT_EXCEEDED")) err.value.retry_after_ms else null
+    else
+        null;
+    if (http_delay orelse matrix_delay) |delay| {
+        return if (delay <= policy.max_server_delay_ms) delay else null;
+    }
+    return policy.backoffDelayMs(retries_used, random_u64);
+}
+
+/// Opt-in replay of one immutable message from the calling task. Each attempt rechecks encryption
+/// and reuses the same transaction ID. Keep the borrowed message alive across attempts and waits.
+/// The caller owns the final outcome and any outbox mutations. If the delay cannot fit inside the
+/// deadline, returns the last outcome. Cancellation interrupts the wait.
+pub fn sendWithRetry(client: *SyncClient, allocator: std.mem.Allocator, message: send.TextMessage, options: RetryOptions) send.Error!send.Outcome {
+    const io = client.http.client.io;
+    var attempt = options.send_options;
+    attempt.timeout = attempt.timeout.toDeadline(io);
+    const deadline = attempt.timeout.toTimestamp(io);
+    var retries_used: u8 = 0;
+    while (true) : (retries_used += 1) {
+        try io.checkCancel();
+        var outcome = try client.sendText(allocator, message, attempt);
+        errdefer outcome.deinit(allocator);
+        if (outcome == .sent) return outcome;
+        if (retries_used >= options.policy.max_retries or classifyFailure(outcome.failed) != .retryable) return outcome;
+        var random: u64 = undefined;
+        io.random(std.mem.asBytes(&random));
+        const delay = retryDelayMs(outcome.failed, options.policy, retries_used, std.Io.Clock.real.now(io).toMilliseconds(), random) orelse return outcome;
+        HttpClient.sleepBeforeRetry(io, deadline, delay, null) catch |err| switch (err) {
+            error.Timeout => return outcome,
+            error.Canceled => return error.Canceled,
+        };
+        outcome.deinit(allocator);
+    }
 }
 
 /// Enqueues a new pending text message and returns its monotonic position.
@@ -288,6 +354,56 @@ pub fn remove(self: *Outbox, transaction_id: []const u8) bool {
         self.by_txn.putAssumeCapacity(self.items.items[i].transaction_id, i);
     }
     return true;
+}
+
+/// Removes local echoes confirmed by the accepted timeline events in `changes`. A transaction ID
+/// confirms any status in that room. An event ID confirms only a sent entry in that room.
+/// Returns the number removed and preserves the order of the remaining entries.
+/// On error the outbox is unchanged.
+pub fn reconcileChanges(self: *Outbox, allocator: std.mem.Allocator, changes: SyncStore.Changes) error{OutOfMemory}!usize {
+    if (self.items.items.len == 0) return 0;
+    var matched = try std.DynamicBitSetUnmanaged.initEmpty(allocator, self.items.items.len);
+    defer matched.deinit(allocator);
+
+    for (changes.rooms) |room| {
+        if (room.timeline.len == 0 or !self.hasRoom(room.room_id)) continue;
+        for (room.timeline) |event| {
+            const transaction_id = try event.event.transactionIdAlloc(allocator);
+            defer if (transaction_id) |id| allocator.free(id);
+            if (transaction_id) |id| {
+                if (self.by_txn.get(id)) |index| {
+                    if (std.mem.eql(u8, self.items.items[index].room_id, room.room_id)) matched.set(index);
+                }
+            }
+            for (self.items.items, 0..) |item, index| {
+                const event_id = item.event_id orelse continue;
+                if (std.mem.eql(u8, event_id, event.event_id) and std.mem.eql(u8, item.room_id, room.room_id)) matched.set(index);
+            }
+        }
+    }
+
+    const removed = matched.count();
+    if (removed == 0) return 0;
+    var kept: usize = 0;
+    for (self.items.items, 0..) |*item, index| {
+        if (matched.isSet(index)) {
+            _ = self.by_txn.remove(item.transaction_id);
+            item.deinit(self.allocator);
+        } else {
+            self.items.items[kept] = item.*;
+            self.by_txn.getPtr(item.transaction_id).?.* = kept;
+            kept += 1;
+        }
+    }
+    self.items.shrinkRetainingCapacity(kept);
+    return removed;
+}
+
+fn hasRoom(self: *const Outbox, room_id: []const u8) bool {
+    for (self.items.items) |item| {
+        if (std.mem.eql(u8, item.room_id, room_id)) return true;
+    }
+    return false;
 }
 
 pub fn get(self: *const Outbox, transaction_id: []const u8) ?Entry {
