@@ -11,6 +11,7 @@ name = "matrix_crypto"
 crate-type = ["cdylib"]
 
 [dependencies]
+matrix-sdk-common = { version = "=0.20.1", default-features = false }
 matrix-sdk-crypto = "=0.20.0"
 matrix-sdk-sqlite = { version = "=0.20.0", default-features = false, features = ["crypto-store", "bundled"] }
 ruma = { version = "0.18.0", features = ["client-api-c"] }

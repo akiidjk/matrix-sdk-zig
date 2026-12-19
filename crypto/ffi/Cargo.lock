@@ -983,6 +983,7 @@ dependencies = [
 name = "matrix-crypto-ffi"
 version = "0.1.0"
 dependencies = [
+ "matrix-sdk-common",
  "matrix-sdk-crypto",
  "matrix-sdk-sqlite",
  "ruma",

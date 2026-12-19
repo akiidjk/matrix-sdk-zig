@@ -18,9 +18,18 @@ use ruma::{
     serde::JsonObject,
 };
 use serde::Serialize;
-use serde_json::{Value, json};
+use serde_json::{Map, Value};
 
 use crate::{Code, Result, parse};
+
+fn to_value(value: impl Serialize) -> Result<Value> {
+    serde_json::to_value(value).map_err(|_| Code::Serialization)
+}
+
+fn timeout_ms(timeout: std::time::Duration) -> Result<Value> {
+    let millis = u64::try_from(timeout.as_millis()).map_err(|_| Code::Serialization)?;
+    Ok(Value::from(millis))
+}
 
 #[derive(Clone, Copy, Serialize)]
 #[repr(u32)]
@@ -60,64 +69,70 @@ impl<'a> Request<'a> {
         }
     }
 
-    pub(crate) fn outgoing(id: &'a TransactionId, request: &'a AnyOutgoingRequest) -> Self {
+    pub(crate) fn outgoing(id: &'a TransactionId, request: &'a AnyOutgoingRequest) -> Result<Self> {
         match request {
             AnyOutgoingRequest::KeysUpload(r) => {
-                let mut body = json!({});
+                let mut body = Map::new();
                 if let Some(keys) = &r.device_keys {
-                    body["device_keys"] = json!(keys);
+                    body.insert("device_keys".to_string(), to_value(keys)?);
                 }
                 if !r.one_time_keys.is_empty() {
-                    body["one_time_keys"] = json!(r.one_time_keys);
+                    body.insert("one_time_keys".to_string(), to_value(&r.one_time_keys)?);
                 }
                 if !r.fallback_keys.is_empty() {
-                    body["fallback_keys"] = json!(r.fallback_keys);
+                    body.insert("fallback_keys".to_string(), to_value(&r.fallback_keys)?);
                 }
-                Self::new(id, Kind::KeysUpload, body)
+                Ok(Self::new(id, Kind::KeysUpload, Value::Object(body)))
             }
             AnyOutgoingRequest::KeysQuery(r) => {
-                let mut body = json!({"device_keys": r.device_keys});
+                let mut body = Map::new();
+                body.insert("device_keys".to_string(), to_value(&r.device_keys)?);
                 if let Some(timeout) = r.timeout {
-                    body["timeout"] = json!(timeout.as_millis());
+                    body.insert("timeout".to_string(), timeout_ms(timeout)?);
                 }
-                Self::new(id, Kind::KeysQuery, body)
+                Ok(Self::new(id, Kind::KeysQuery, Value::Object(body)))
             }
             AnyOutgoingRequest::KeysClaim(r) => Self::claim(id, r),
             AnyOutgoingRequest::ToDeviceRequest(r) => Self::to_device(id, r),
             AnyOutgoingRequest::SignatureUpload(r) => {
-                Self::new(id, Kind::SignatureUpload, json!(r.signed_keys))
+                Ok(Self::new(id, Kind::SignatureUpload, to_value(&r.signed_keys)?))
             }
-            AnyOutgoingRequest::RoomMessage(r) => Self {
+            AnyOutgoingRequest::RoomMessage(r) => Ok(Self {
                 room_id: Some(r.room_id.as_str()),
                 event_type: Some(r.content.event_type().to_string()),
-                ..Self::new(id, Kind::RoomMessage, json!(r.content))
-            },
+                ..Self::new(id, Kind::RoomMessage, to_value(&r.content)?)
+            }),
         }
     }
 
-    pub(crate) fn to_device(id: &'a TransactionId, request: &ToDeviceRequest) -> Self {
-        Self {
+    pub(crate) fn to_device(id: &'a TransactionId, request: &ToDeviceRequest) -> Result<Self> {
+        let mut body = Map::new();
+        body.insert("messages".to_string(), to_value(&request.messages)?);
+        Ok(Self {
             event_type: Some(request.event_type.to_string()),
-            ..Self::new(id, Kind::ToDevice, json!({"messages": request.messages}))
-        }
+            ..Self::new(id, Kind::ToDevice, Value::Object(body))
+        })
     }
 
-    pub(crate) fn claim(id: &'a TransactionId, request: &claim_keys::v3::Request) -> Self {
-        let mut body = json!({"one_time_keys": request.one_time_keys});
+    pub(crate) fn claim(id: &'a TransactionId, request: &claim_keys::v3::Request) -> Result<Self> {
+        let mut body = Map::new();
+        body.insert("one_time_keys".to_string(), to_value(&request.one_time_keys)?);
         if let Some(timeout) = request.timeout {
-            body["timeout"] = json!(timeout.as_millis());
+            body.insert("timeout".to_string(), timeout_ms(timeout)?);
         }
-        Self::new(id, Kind::KeysClaim, body)
+        Ok(Self::new(id, Kind::KeysClaim, Value::Object(body)))
     }
 
     pub(crate) fn backup(
         id: &'a TransactionId,
         request: &'a matrix_sdk_crypto::types::requests::KeysBackupRequest,
-    ) -> Self {
-        Self {
+    ) -> Result<Self> {
+        let mut body = Map::new();
+        body.insert("rooms".to_string(), to_value(&request.rooms)?);
+        Ok(Self {
             version: Some(&request.version),
-            ..Self::new(id, Kind::KeysBackup, json!({"rooms": request.rooms}))
-        }
+            ..Self::new(id, Kind::KeysBackup, Value::Object(body))
+        })
     }
 }
 
@@ -143,6 +158,7 @@ pub(crate) async fn acknowledge(
         };
     }
 
+    // `SigningKeysUpload` is omitted until cross-signing bootstrap is exposed.
     match kind {
         n if n == Kind::KeysUpload as u32 => acknowledge!(KeysUpload, upload_keys),
         n if n == Kind::KeysQuery as u32 => acknowledge!(KeysQuery, get_keys),

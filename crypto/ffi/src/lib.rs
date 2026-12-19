@@ -1,10 +1,17 @@
 use std::{
     mem,
     panic::{self, AssertUnwindSafe},
+    path::Path,
     ptr, slice, str,
-    sync::Once,
+    sync::{
+        Once,
+        atomic::{AtomicBool, Ordering},
+    },
 };
 
+use matrix_sdk_common::deserialized_responses::{
+    EncryptionInfo, ProcessedToDeviceEvent, ToDeviceUnableToDecryptReason,
+};
 use matrix_sdk_crypto::{
     CryptoStoreError, DecryptionSettings, EncryptionSettings, EncryptionSyncChanges, MegolmError,
     OlmError, OlmMachine, OlmMachineBuilder, TrustRequirement,
@@ -12,10 +19,11 @@ use matrix_sdk_crypto::{
 use matrix_sdk_sqlite::SqliteCryptoStore;
 use ruma::{
     DeviceId, OwnedUserId, RoomId, TransactionId, UserId,
-    api::client::sync::sync_events::DeviceLists, serde::Raw,
+    api::client::sync::sync_events::DeviceLists,
+    events::AnyToDeviceEvent,
+    serde::Raw,
 };
 use serde::{Serialize, de::DeserializeOwned};
-use serde_json::json;
 use tokio::runtime::{Builder, Runtime};
 use zeroize::Zeroize;
 
@@ -161,6 +169,101 @@ pub struct Machine {
     // Drop the machine before the runtime, including on an error path.
     olm: OlmMachine,
     runtime: Runtime,
+    busy: AtomicBool,
+}
+
+struct BusyGuard<'a>(&'a AtomicBool);
+
+impl Drop for BusyGuard<'_> {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
+}
+
+#[derive(Serialize)]
+struct IdentityKeysOutput {
+    ed25519: String,
+    curve25519: String,
+}
+
+#[derive(Serialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+enum ProcessedToDeviceOutput<'a> {
+    Decrypted {
+        event: &'a Raw<AnyToDeviceEvent>,
+        encryption_info: &'a EncryptionInfo,
+    },
+    UnableToDecrypt {
+        event: &'a Raw<AnyToDeviceEvent>,
+        reason: &'static str,
+    },
+    PlainText {
+        event: &'a Raw<AnyToDeviceEvent>,
+    },
+    Invalid {
+        event: &'a Raw<AnyToDeviceEvent>,
+    },
+}
+
+fn utd_reason_name(reason: &ToDeviceUnableToDecryptReason) -> &'static str {
+    match reason {
+        ToDeviceUnableToDecryptReason::DecryptionFailure => "decryption_failure",
+        ToDeviceUnableToDecryptReason::UnverifiedSenderDevice => "unverified_sender_device",
+        ToDeviceUnableToDecryptReason::NoOlmMachine => "no_olm_machine",
+        ToDeviceUnableToDecryptReason::EncryptionIsDisabled => "encryption_is_disabled",
+    }
+}
+
+#[cfg(unix)]
+fn prepare_store_dir(path: &Path) -> Result<()> {
+    use std::{
+        fs::{self, DirBuilder},
+        os::unix::fs::{DirBuilderExt, PermissionsExt},
+    };
+    match fs::symlink_metadata(path) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.is_dir() {
+                return Err(Code::Store);
+            }
+            fs::set_permissions(path, fs::Permissions::from_mode(0o700)).map_err(|_| Code::Store)?;
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            DirBuilder::new()
+                .recursive(true)
+                .mode(0o700)
+                .create(path)
+                .map_err(|_| Code::Store)?;
+            fs::set_permissions(path, fs::Permissions::from_mode(0o700)).map_err(|_| Code::Store)?;
+        }
+        Err(_) => return Err(Code::Store),
+    }
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn prepare_store_dir(_path: &Path) -> Result<()> {
+    Ok(())
+}
+
+#[cfg(unix)]
+fn tighten_store_files(path: &Path) -> Result<()> {
+    use std::{fs, os::unix::fs::PermissionsExt};
+    let entries = fs::read_dir(path).map_err(|_| Code::Store)?;
+    for entry in entries {
+        let entry = entry.map_err(|_| Code::Store)?;
+        let entry_path = entry.path();
+        let meta = fs::symlink_metadata(&entry_path).map_err(|_| Code::Store)?;
+        if meta.file_type().is_file() {
+            fs::set_permissions(&entry_path, fs::Permissions::from_mode(0o600))
+                .map_err(|_| Code::Store)?;
+        }
+    }
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn tighten_store_files(_path: &Path) -> Result<()> {
+    Ok(())
 }
 
 fn span_valid(ptr: *const u8, len: usize) -> bool {
@@ -210,11 +313,11 @@ fn boundary(out_error: *mut Error, f: impl FnOnce() -> Result<()>) -> Code {
         }
     };
     if valid(out_error) {
-        unsafe {
-            out_error.write(Error {
-                detail: Bytes::owned(code.detail().as_bytes().to_vec()),
-            })
-        };
+        let detail = panic::catch_unwind(AssertUnwindSafe(|| {
+            Bytes::owned(code.detail().as_bytes().to_vec())
+        }))
+        .unwrap_or(Bytes::EMPTY);
+        unsafe { out_error.write(Error { detail }) };
     }
     code
 }
@@ -237,10 +340,27 @@ fn open(
             .as_ref()
             .map(|(path, passphrase)| {
                 let path = path.nonempty()?;
-                let text = passphrase.text()?;
-                Ok::<_, Code>((path, (!passphrase.ptr.is_null()).then_some(text)))
+                let secret = if passphrase.ptr.is_null() {
+                    if passphrase.len != 0 {
+                        return Err(Code::InvalidArgument);
+                    }
+                    None
+                } else {
+                    let text = passphrase.text()?;
+                    // Require a nonempty passphrase when a non-null slice is provided so "" cannot
+                    // silently derive a constant empty-string store key.
+                    if text.is_empty() {
+                        return Err(Code::InvalidArgument);
+                    }
+                    Some(text)
+                };
+                Ok::<_, Code>((path, secret))
             })
             .transpose()?;
+
+        if let Some((path, _)) = sqlite {
+            prepare_store_dir(Path::new(path))?;
+        }
 
         let runtime = Builder::new_current_thread()
             .enable_time()
@@ -254,11 +374,18 @@ fn open(
                 let store = SqliteCryptoStore::open(path, passphrase)
                     .await
                     .map_err(|_| Code::Store)?;
+                tighten_store_files(Path::new(path))?;
                 builder = builder.with_crypto_store(store);
             }
             builder.build().await.map_err(Code::from)
         })?;
-        unsafe { out.write(Box::into_raw(Box::new(Machine { olm, runtime }))) };
+        unsafe {
+            out.write(Box::into_raw(Box::new(Machine {
+                olm,
+                runtime,
+                busy: AtomicBool::new(false),
+            })))
+        };
         Ok(())
     })
 }
@@ -267,7 +394,12 @@ fn with_machine(machine: *mut Machine, f: impl FnOnce(&Machine) -> Result<()>) -
     if !valid(machine) {
         return Err(Code::InvalidArgument);
     }
-    f(unsafe { &*machine })
+    let machine = unsafe { &*machine };
+    if machine.busy.swap(true, Ordering::AcqRel) {
+        return Err(Code::InvalidArgument);
+    }
+    let _guard = BusyGuard(&machine.busy);
+    f(machine)
 }
 
 fn output(
@@ -362,10 +494,10 @@ pub unsafe extern "C" fn matrix_crypto_machine_identity_keys(
 ) -> Code {
     output(machine, out, out_error, |machine| {
         let keys = machine.olm.identity_keys();
-        encode(&json!({
-            "ed25519": keys.ed25519.to_base64(),
-            "curve25519": keys.curve25519.to_base64(),
-        }))
+        encode(&IdentityKeysOutput {
+            ed25519: keys.ed25519.to_base64(),
+            curve25519: keys.curve25519.to_base64(),
+        })
     })
 }
 
@@ -396,12 +528,32 @@ pub unsafe extern "C" fn matrix_crypto_machine_receive_sync_changes(
         let (events, _) = machine
             .runtime
             .block_on(machine.olm.receive_sync_changes(changes, &DECRYPTION))?;
-        encode(
-            &events
-                .iter()
-                .map(|event| event.as_raw())
-                .collect::<Vec<_>>(),
-        )
+        let tagged = events
+            .iter()
+            .map(|event| match event {
+                ProcessedToDeviceEvent::Decrypted {
+                    raw,
+                    encryption_info,
+                } => ProcessedToDeviceOutput::Decrypted {
+                    event: raw,
+                    encryption_info,
+                },
+                ProcessedToDeviceEvent::UnableToDecrypt {
+                    encrypted_event,
+                    utd_info,
+                } => ProcessedToDeviceOutput::UnableToDecrypt {
+                    event: encrypted_event,
+                    reason: utd_reason_name(&utd_info.reason),
+                },
+                ProcessedToDeviceEvent::PlainText(raw) => {
+                    ProcessedToDeviceOutput::PlainText { event: raw }
+                }
+                ProcessedToDeviceEvent::Invalid(raw) => {
+                    ProcessedToDeviceOutput::Invalid { event: raw }
+                }
+            })
+            .collect::<Vec<_>>();
+        encode(&tagged)
     })
 }
 
@@ -418,9 +570,9 @@ pub unsafe extern "C" fn matrix_crypto_machine_outgoing_requests(
             let mut requests = outgoing
                 .iter()
                 .map(|r| Request::outgoing(r.request_id(), r.request()))
-                .collect::<Vec<_>>();
+                .collect::<Result<Vec<_>>>()?;
             if let Some((id, request)) = &backup {
-                requests.push(Request::backup(id, request));
+                requests.push(Request::backup(id, request)?);
             }
             encode(&requests)
         })
@@ -441,12 +593,11 @@ pub unsafe extern "C" fn matrix_crypto_machine_get_missing_sessions(
                 .olm
                 .get_missing_sessions(users.iter().map(AsRef::as_ref)),
         )?;
-        encode(
-            &claim
-                .iter()
-                .map(|(id, request)| Request::claim(id, request))
-                .collect::<Vec<_>>(),
-        )
+        let requests = claim
+            .iter()
+            .map(|(id, request)| Request::claim(id, request))
+            .collect::<Result<Vec<_>>>()?;
+        encode(&requests)
     })
 }
 
@@ -506,12 +657,11 @@ pub unsafe extern "C" fn matrix_crypto_machine_share_room_key(
             users.iter().map(AsRef::as_ref),
             EncryptionSettings::default(),
         ))?;
-        encode(
-            &requests
-                .iter()
-                .map(|r| Request::to_device(&r.txn_id, r))
-                .collect::<Vec<_>>(),
-        )
+        let serialized = requests
+            .iter()
+            .map(|r| Request::to_device(&r.txn_id, r))
+            .collect::<Result<Vec<_>>>()?;
+        encode(&serialized)
     })
 }
 

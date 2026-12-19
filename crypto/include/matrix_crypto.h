@@ -52,10 +52,15 @@ typedef struct {
 /*
  * Input slices are UTF-8, at most 16 MiB each, borrowed through the call.
  * NULL with zero length denotes an empty slice (or an absent passphrase).
+ * A non-NULL passphrase must be nonempty UTF-8; an empty non-NULL passphrase
+ * is rejected with MATRIX_CRYPTO_ERR_INVALID_ARGUMENT.
  * All supplied pointers must refer to live, aligned, non-overlapping memory
  * valid for the indicated access and length. Handles and a store directory
  * must be used by at most one caller at a time. Open a store with the same
  * account, device and passphrase mode on each use.
+ *
+ * This shared library owns a private Rust runtime and replaces the process-wide
+ * Rust panic hook on first call to prevent upstream panics from writing to stderr.
  *
  * Output slots need no initialization. On failure required outputs are empty;
  * optional out_error may be NULL. Free owned outputs before reusing a slot.
@@ -82,8 +87,12 @@ MatrixCryptoErrorCode matrix_crypto_machine_identity_keys(
 /*
  * Inputs are /sync values: arrays for events, changed users and left users,
  * an object for one-time key counts and either an array or JSON null for
- * absent fallback key types. Output is an array of processed events. Upstream
- * blanks room session keys in returned events after storing them internally.
+ * absent fallback key types. Output is an array of tagged processed events:
+ *   {"status":"decrypted","event":{...},"encryption_info":{...}}
+ *   {"status":"unable_to_decrypt","event":{...},"reason":"..."}
+ *   {"status":"plain_text","event":{...}}
+ *   {"status":"invalid","event":{...}}
+ * Upstream blanks room session keys in returned events after storing them internally.
  */
 MatrixCryptoErrorCode matrix_crypto_machine_receive_sync_changes(
     MatrixCryptoMachine *machine, MatrixCryptoSlice to_device_json,
@@ -92,9 +101,9 @@ MatrixCryptoErrorCode matrix_crypto_machine_receive_sync_changes(
     MatrixCryptoBytes *out_json, MatrixCryptoError *out_error);
 
 /*
- * Request objects have id, kind (lowercase names above), and the HTTP body.
- * To-device and room sends add event_type, room sends add room_id, and
- * backups add version. Use id both for acknowledgement and URL transaction IDs.
+ * Request objects have "id", "kind" (lowercase snake_case request kind), and "body".
+ * To-device and room sends add "event_type", room sends add "room_id", and
+ * backups add "version". Use "id" both for acknowledgement and URL transaction IDs.
  */
 MatrixCryptoErrorCode matrix_crypto_machine_outgoing_requests(
     MatrixCryptoMachine *machine, MatrixCryptoBytes *out_json, MatrixCryptoError *out_error);

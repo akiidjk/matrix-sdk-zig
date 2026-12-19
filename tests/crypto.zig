@@ -48,6 +48,11 @@ test "SQLite restores the same identity and refuses a different passphrase" {
         break :blk try machine.identityKeys(allocator);
     };
     defer original.deinit(allocator);
+    if (@import("builtin").os.tag != .windows) {
+        const stat = try std.Io.Dir.cwd().statFile(std.testing.io, path, .{});
+        try std.testing.expectEqual(@as(u12, 0o700), @as(u12, @truncate(stat.permissions.toMode())) & 0o777);
+    }
+    try std.testing.expectError(error.InvalidArgument, crypto.Machine.openSqlite(path, "", alice, alice_device));
     try std.testing.expectError(error.StoreError, crypto.Machine.openSqlite(path, "wrong-synthetic-passphrase", alice, alice_device));
     try std.testing.expectError(error.StoreError, crypto.Machine.openSqlite(path, null, alice, alice_device));
     try std.testing.expectError(error.StoreError, crypto.Machine.openSqlite(path, passphrase, bob, bob_device));
@@ -150,22 +155,40 @@ test "two SQLite devices exchange an encrypted room event and resume duplicate d
     const sync: crypto.SyncChanges = .{ .to_device_json = batch };
     const received = try parseValue(alloc, try bob_machine.?.receiveSyncChanges(alloc, sync));
     try std.testing.expectEqual(@as(usize, 1), received.array.items.len);
-    const received_key = received.array.items[0];
+    const received_entry = received.array.items[0];
+    try std.testing.expectEqualStrings("decrypted", (try field(received_entry, "status")).string);
+    try std.testing.expect((try field(received_entry, "encryption_info")) == .object);
+    const received_key = try field(received_entry, "event");
     try std.testing.expectEqualStrings("m.room_key", (try field(received_key, "type")).string);
     try std.testing.expectEqualStrings("", (try field(try field(received_key, "content"), "session_key")).string);
     try alice_machine.markRequestAsSent(to_device.id, to_device.kind, "{}");
 
+    // Plaintext and malformed encrypted to-device events keep their distinct provenance tags.
+    const mixed_to_device =
+        \\[{"sender":"@alice:example.org","type":"m.dummy","content":{}},{"sender":"@alice:example.org","type":"m.room.encrypted","content":{"algorithm":"m.olm.v1.curve25519-aes-sha2","sender_key":"invalid","ciphertext":{}}}]
+    ;
+    const mixed = try parseValue(alloc, try bob_machine.?.receiveSyncChanges(alloc, .{ .to_device_json = mixed_to_device }));
+    try std.testing.expectEqual(@as(usize, 2), mixed.array.items.len);
+    try std.testing.expectEqualStrings("plain_text", (try field(mixed.array.items[0], "status")).string);
+    try std.testing.expectEqualStrings("invalid", (try field(mixed.array.items[1], "status")).string);
+
     const first = try encryptEvent(alloc, alice_machine, "$fixture-one", "first fixture");
     try expectMessage(alloc, bob_machine.?, first, "first fixture");
+    // Decryption fails cleanly for a wrong room or a missing Megolm session.
+    try std.testing.expectError(error.CryptoError, bob_machine.?.decryptRoomEvent(alloc, "!other:example.org", first));
+    var tampered_val = try parseValue(alloc, first);
+    try tampered_val.object.getPtr("content").?.object.put(alloc, "session_id", .{ .string = "missing-session" });
+    const tampered = try stringify(alloc, tampered_val);
+    try std.testing.expectError(error.CryptoError, bob_machine.?.decryptRoomEvent(alloc, room, tampered));
 
     const prior_bob = bob_machine.?;
     bob_machine = null;
     try prior_bob.deinit();
     bob_machine = try crypto.Machine.openSqlite(bob_path, passphrase, bob, bob_device);
     const replay = try parseValue(alloc, try bob_machine.?.receiveSyncChanges(alloc, sync));
-    for (replay.array.items) |event| {
-        try std.testing.expect(!std.mem.eql(u8, "m.room_key", (try field(event, "type")).string));
-    }
+    try std.testing.expectEqual(@as(usize, 1), replay.array.items.len);
+    try std.testing.expectEqualStrings("unable_to_decrypt", (try field(replay.array.items[0], "status")).string);
+    try std.testing.expectEqualStrings("decryption_failure", (try field(replay.array.items[0], "reason")).string);
     try expectMessage(alloc, bob_machine.?, first, "first fixture");
     const second = try encryptEvent(alloc, alice_machine, "$fixture-two", "second fixture");
     try expectMessage(alloc, bob_machine.?, second, "second fixture");

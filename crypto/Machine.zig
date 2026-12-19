@@ -53,11 +53,16 @@ pub const Machine = opaque {
         return @ptrCast(opened orelse return error.InvalidBackendOutput);
     }
 
-    /// Uses a directory dedicated to the given account and device. The backend
-    /// borrows passphrase for this call and zeroes its own passphrase copies.
+    /// Uses a directory dedicated to the given account and device (created with 0700 permissions
+    /// on Unix). Pass `null` for an unencrypted store or a nonempty UTF-8 passphrase; an empty
+    /// non-null passphrase is rejected with `error.InvalidArgument`. The backend borrows
+    /// passphrase for this call and zeroes its own passphrase copies.
     pub fn openSqlite(path: []const u8, passphrase: ?[]const u8, user_id: []const u8, device_id: []const u8) Error!*Machine {
         var opened: ?*c.Machine = undefined;
-        const secret: c.Input = if (passphrase) |value| input(value) else .{ .ptr = null, .len = 0 };
+        const secret: c.Input = if (passphrase) |value| blk: {
+            if (value.len == 0) return error.InvalidArgument;
+            break :blk input(value);
+        } else .{ .ptr = null, .len = 0 };
         try check(c.matrix_crypto_machine_open_sqlite(input(path), secret, input(user_id), input(device_id), &opened, null));
         return @ptrCast(opened orelse return error.InvalidBackendOutput);
     }
