@@ -1,0 +1,667 @@
+use std::{
+    mem,
+    panic::{self, AssertUnwindSafe},
+    ptr, slice, str,
+    sync::Once,
+};
+
+use matrix_sdk_crypto::{
+    CryptoStoreError, DecryptionSettings, EncryptionSettings, EncryptionSyncChanges, MegolmError,
+    OlmError, OlmMachine, OlmMachineBuilder, TrustRequirement,
+};
+use matrix_sdk_sqlite::SqliteCryptoStore;
+use ruma::{
+    DeviceId, OwnedUserId, RoomId, TransactionId, UserId,
+    api::client::sync::sync_events::DeviceLists, serde::Raw,
+};
+use serde::{Serialize, de::DeserializeOwned};
+use serde_json::json;
+use tokio::runtime::{Builder, Runtime};
+use zeroize::Zeroize;
+
+mod requests;
+use requests::Request;
+
+const MAX_INPUT: usize = 16 * 1024 * 1024;
+const DECRYPTION: DecryptionSettings = DecryptionSettings {
+    sender_device_trust_requirement: TrustRequirement::Untrusted,
+};
+
+#[repr(u32)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Code {
+    Ok = 0,
+    InvalidArgument = 1,
+    InvalidUtf8 = 2,
+    InvalidJson = 3,
+    Store = 4,
+    Runtime = 5,
+    Crypto = 6,
+    Panic = 7,
+    Serialization = 8,
+    RoomKeyRequired = 9,
+}
+
+impl Code {
+    fn detail(self) -> &'static str {
+        match self {
+            Self::Ok => "",
+            Self::InvalidArgument => "invalid crypto argument",
+            Self::InvalidUtf8 => "expected UTF-8",
+            Self::InvalidJson => "invalid crypto JSON input",
+            Self::Store => "crypto store operation failed",
+            Self::Runtime => "crypto runtime could not start",
+            Self::Crypto => "crypto operation failed",
+            Self::Panic => "crypto operation panicked",
+            Self::Serialization => "crypto output serialization failed",
+            Self::RoomKeyRequired => "share the room key before encrypting",
+        }
+    }
+}
+
+impl From<CryptoStoreError> for Code {
+    fn from(_: CryptoStoreError) -> Self {
+        Self::Store
+    }
+}
+
+impl From<OlmError> for Code {
+    fn from(error: OlmError) -> Self {
+        match error {
+            OlmError::Store(_) => Self::Store,
+            _ => Self::Crypto,
+        }
+    }
+}
+
+impl From<MegolmError> for Code {
+    fn from(error: MegolmError) -> Self {
+        match error {
+            MegolmError::Store(_) => Self::Store,
+            _ => Self::Crypto,
+        }
+    }
+}
+
+type Result<T> = std::result::Result<T, Code>;
+
+#[repr(C)]
+pub struct Input {
+    ptr: *const u8,
+    len: usize,
+}
+
+impl Input {
+    // The C caller supplies a readable span that lives at least as long as this call.
+    fn text(&self) -> Result<&str> {
+        if self.len > MAX_INPUT || !span_valid(self.ptr, self.len) {
+            return Err(Code::InvalidArgument);
+        }
+        let bytes = if self.len == 0 {
+            &[]
+        } else {
+            unsafe { slice::from_raw_parts(self.ptr, self.len) }
+        };
+        str::from_utf8(bytes).map_err(|_| Code::InvalidUtf8)
+    }
+
+    fn nonempty(&self) -> Result<&str> {
+        let text = self.text()?;
+        if text.is_empty() || text.contains('\0') {
+            return Err(Code::InvalidArgument);
+        }
+        Ok(text)
+    }
+}
+
+#[repr(C)]
+pub struct Bytes {
+    ptr: *mut u8,
+    len: usize,
+}
+
+impl Bytes {
+    const EMPTY: Self = Self {
+        ptr: ptr::null_mut(),
+        len: 0,
+    };
+
+    fn owned(bytes: Vec<u8>) -> Self {
+        let len = bytes.len();
+        if len == 0 {
+            return Self::EMPTY;
+        }
+        Self {
+            ptr: Box::into_raw(bytes.into_boxed_slice()).cast(),
+            len,
+        }
+    }
+
+    unsafe fn free(&mut self) -> Result<()> {
+        if self.len > isize::MAX as usize || !span_valid(self.ptr, self.len) {
+            return Err(Code::InvalidArgument);
+        }
+        let bytes = mem::replace(self, Self::EMPTY);
+        if bytes.len != 0 {
+            // The caller must pass the original library-owned pointer and length.
+            let mut allocation =
+                unsafe { Box::from_raw(ptr::slice_from_raw_parts_mut(bytes.ptr, bytes.len)) };
+            allocation.zeroize();
+        }
+        Ok(())
+    }
+}
+
+#[repr(C)]
+pub struct Error {
+    detail: Bytes,
+}
+
+pub struct Machine {
+    // Drop the machine before the runtime, including on an error path.
+    olm: OlmMachine,
+    runtime: Runtime,
+}
+
+fn span_valid(ptr: *const u8, len: usize) -> bool {
+    len == 0 || (!ptr.is_null() && ptr.addr().checked_add(len).is_some())
+}
+
+fn valid<T>(ptr: *const T) -> bool {
+    ptr.is_aligned() && span_valid(ptr.cast(), size_of::<T>())
+}
+
+fn parse<T: DeserializeOwned>(input: &str) -> Result<T> {
+    serde_json::from_str(input).map_err(|_| Code::InvalidJson)
+}
+
+fn encode(output: &impl Serialize) -> Result<Vec<u8>> {
+    serde_json::to_vec(output).map_err(|_| Code::Serialization)
+}
+
+fn boundary(out_error: *mut Error, f: impl FnOnce() -> Result<()>) -> Code {
+    static QUIET_PANICS: Once = Once::new();
+
+    let result = panic::catch_unwind(AssertUnwindSafe(|| {
+        // This cdylib owns its Rust runtime. The default hook would print
+        // upstream panic messages even when the unwind is caught here.
+        QUIET_PANICS.call_once(|| panic::set_hook(Box::new(|_| {})));
+        if !out_error.is_null() {
+            if !valid(out_error) {
+                return Err(Code::InvalidArgument);
+            }
+            unsafe {
+                out_error.write(Error {
+                    detail: Bytes::EMPTY,
+                })
+            };
+        }
+        f()
+    }));
+
+    let code = match result {
+        Ok(Ok(())) => return Code::Ok,
+        Ok(Err(code)) => code,
+        Err(payload) => {
+            if let Err(payload) = panic::catch_unwind(AssertUnwindSafe(|| drop(payload))) {
+                mem::forget(payload);
+            }
+            Code::Panic
+        }
+    };
+    if valid(out_error) {
+        unsafe {
+            out_error.write(Error {
+                detail: Bytes::owned(code.detail().as_bytes().to_vec()),
+            })
+        };
+    }
+    code
+}
+
+fn open(
+    out: *mut *mut Machine,
+    out_error: *mut Error,
+    user: Input,
+    device: Input,
+    sqlite: Option<(Input, Input)>,
+) -> Code {
+    boundary(out_error, || {
+        if !valid(out) {
+            return Err(Code::InvalidArgument);
+        }
+        unsafe { out.write(ptr::null_mut()) };
+        let user = UserId::parse(user.nonempty()?).map_err(|_| Code::InvalidArgument)?;
+        let device = <&DeviceId>::from(device.nonempty()?);
+        let sqlite = sqlite
+            .as_ref()
+            .map(|(path, passphrase)| {
+                let path = path.nonempty()?;
+                let text = passphrase.text()?;
+                Ok::<_, Code>((path, (!passphrase.ptr.is_null()).then_some(text)))
+            })
+            .transpose()?;
+
+        let runtime = Builder::new_current_thread()
+            .enable_time()
+            .max_blocking_threads(2)
+            .build()
+            .map_err(|_| Code::Runtime)?;
+        let olm = runtime.block_on(async {
+            let mut builder = OlmMachineBuilder::new(&user, device);
+            if let Some((path, passphrase)) = sqlite {
+                // SqliteCryptoStore makes its own Zeroizing passphrase copy.
+                let store = SqliteCryptoStore::open(path, passphrase)
+                    .await
+                    .map_err(|_| Code::Store)?;
+                builder = builder.with_crypto_store(store);
+            }
+            builder.build().await.map_err(Code::from)
+        })?;
+        unsafe { out.write(Box::into_raw(Box::new(Machine { olm, runtime }))) };
+        Ok(())
+    })
+}
+
+fn with_machine(machine: *mut Machine, f: impl FnOnce(&Machine) -> Result<()>) -> Result<()> {
+    if !valid(machine) {
+        return Err(Code::InvalidArgument);
+    }
+    f(unsafe { &*machine })
+}
+
+fn output(
+    machine: *mut Machine,
+    out: *mut Bytes,
+    out_error: *mut Error,
+    f: impl FnOnce(&Machine) -> Result<Vec<u8>>,
+) -> Code {
+    boundary(out_error, || {
+        if !valid(out) {
+            return Err(Code::InvalidArgument);
+        }
+        unsafe { out.write(Bytes::EMPTY) };
+        with_machine(machine, |machine| {
+            let bytes = Bytes::owned(f(machine)?);
+            unsafe { out.write(bytes) };
+            Ok(())
+        })
+    })
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn matrix_crypto_machine_open_memory(
+    user: Input,
+    device: Input,
+    out: *mut *mut Machine,
+    out_error: *mut Error,
+) -> Code {
+    open(out, out_error, user, device, None)
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn matrix_crypto_machine_open_sqlite(
+    path: Input,
+    passphrase: Input,
+    user: Input,
+    device: Input,
+    out: *mut *mut Machine,
+    out_error: *mut Error,
+) -> Code {
+    open(out, out_error, user, device, Some((path, passphrase)))
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn matrix_crypto_machine_free(machine: *mut Machine) -> Code {
+    boundary(ptr::null_mut(), || {
+        if machine.is_null() {
+            return Ok(());
+        }
+        if !valid(machine) {
+            return Err(Code::InvalidArgument);
+        }
+        let machine = unsafe { Box::from_raw(machine) };
+        machine
+            .runtime
+            .block_on(machine.olm.store().close())
+            .map_err(Code::from)
+    })
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn matrix_crypto_bytes_free(bytes: *mut Bytes) -> Code {
+    boundary(ptr::null_mut(), || {
+        if bytes.is_null() {
+            return Ok(());
+        }
+        if !valid(bytes) {
+            return Err(Code::InvalidArgument);
+        }
+        unsafe { (*bytes).free() }
+    })
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn matrix_crypto_error_free(error: *mut Error) -> Code {
+    boundary(ptr::null_mut(), || {
+        if error.is_null() {
+            return Ok(());
+        }
+        if !valid(error) {
+            return Err(Code::InvalidArgument);
+        }
+        unsafe { (*error).detail.free() }
+    })
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn matrix_crypto_machine_identity_keys(
+    machine: *mut Machine,
+    out: *mut Bytes,
+    out_error: *mut Error,
+) -> Code {
+    output(machine, out, out_error, |machine| {
+        let keys = machine.olm.identity_keys();
+        encode(&json!({
+            "ed25519": keys.ed25519.to_base64(),
+            "curve25519": keys.curve25519.to_base64(),
+        }))
+    })
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn matrix_crypto_machine_receive_sync_changes(
+    machine: *mut Machine,
+    to_device: Input,
+    changed: Input,
+    left: Input,
+    counts: Input,
+    fallback: Input,
+    out: *mut Bytes,
+    out_error: *mut Error,
+) -> Code {
+    output(machine, out, out_error, |machine| {
+        let mut devices = DeviceLists::new();
+        devices.changed = parse(changed.text()?)?;
+        devices.left = parse(left.text()?)?;
+        let counts = parse(counts.text()?)?;
+        let fallback: Option<Vec<_>> = parse(fallback.text()?)?;
+        let changes = EncryptionSyncChanges {
+            to_device_events: parse(to_device.text()?)?,
+            changed_devices: &devices,
+            one_time_keys_counts: &counts,
+            unused_fallback_keys: fallback.as_deref(),
+            next_batch_token: None,
+        };
+        let (events, _) = machine
+            .runtime
+            .block_on(machine.olm.receive_sync_changes(changes, &DECRYPTION))?;
+        encode(
+            &events
+                .iter()
+                .map(|event| event.as_raw())
+                .collect::<Vec<_>>(),
+        )
+    })
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn matrix_crypto_machine_outgoing_requests(
+    machine: *mut Machine,
+    out: *mut Bytes,
+    out_error: *mut Error,
+) -> Code {
+    output(machine, out, out_error, |machine| {
+        machine.runtime.block_on(async {
+            let outgoing = machine.olm.outgoing_requests().await?;
+            let backup = machine.olm.backup_machine().backup().await?;
+            let mut requests = outgoing
+                .iter()
+                .map(|r| Request::outgoing(r.request_id(), r.request()))
+                .collect::<Vec<_>>();
+            if let Some((id, request)) = &backup {
+                requests.push(Request::backup(id, request));
+            }
+            encode(&requests)
+        })
+    })
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn matrix_crypto_machine_get_missing_sessions(
+    machine: *mut Machine,
+    users: Input,
+    out: *mut Bytes,
+    out_error: *mut Error,
+) -> Code {
+    output(machine, out, out_error, |machine| {
+        let users: Vec<OwnedUserId> = parse(users.text()?)?;
+        let claim = machine.runtime.block_on(
+            machine
+                .olm
+                .get_missing_sessions(users.iter().map(AsRef::as_ref)),
+        )?;
+        encode(
+            &claim
+                .iter()
+                .map(|(id, request)| Request::claim(id, request))
+                .collect::<Vec<_>>(),
+        )
+    })
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn matrix_crypto_machine_mark_request_as_sent(
+    machine: *mut Machine,
+    id: Input,
+    kind: u32,
+    response: Input,
+    out_error: *mut Error,
+) -> Code {
+    boundary(out_error, || {
+        with_machine(machine, |machine| {
+            let id = <&TransactionId>::from(id.nonempty()?);
+            machine.runtime.block_on(requests::acknowledge(
+                &machine.olm,
+                id,
+                kind,
+                response.text()?,
+            ))
+        })
+    })
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn matrix_crypto_machine_update_tracked_users(
+    machine: *mut Machine,
+    users: Input,
+    out_error: *mut Error,
+) -> Code {
+    boundary(out_error, || {
+        with_machine(machine, |machine| {
+            let users: Vec<OwnedUserId> = parse(users.text()?)?;
+            machine.runtime.block_on(
+                machine
+                    .olm
+                    .update_tracked_users(users.iter().map(AsRef::as_ref)),
+            )?;
+            Ok(())
+        })
+    })
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn matrix_crypto_machine_share_room_key(
+    machine: *mut Machine,
+    room: Input,
+    users: Input,
+    out: *mut Bytes,
+    out_error: *mut Error,
+) -> Code {
+    output(machine, out, out_error, |machine| {
+        let room = RoomId::parse(room.nonempty()?).map_err(|_| Code::InvalidArgument)?;
+        let users: Vec<OwnedUserId> = parse(users.text()?)?;
+        let requests = machine.runtime.block_on(machine.olm.share_room_key(
+            &room,
+            users.iter().map(AsRef::as_ref),
+            EncryptionSettings::default(),
+        ))?;
+        encode(
+            &requests
+                .iter()
+                .map(|r| Request::to_device(&r.txn_id, r))
+                .collect::<Vec<_>>(),
+        )
+    })
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn matrix_crypto_machine_encrypt_room_event(
+    machine: *mut Machine,
+    room: Input,
+    event_type: Input,
+    content: Input,
+    out: *mut Bytes,
+    out_error: *mut Error,
+) -> Code {
+    output(machine, out, out_error, |machine| {
+        let room = RoomId::parse(room.nonempty()?).map_err(|_| Code::InvalidArgument)?;
+        let event_type = event_type.nonempty()?;
+        let content: Raw<_> = parse(content.text()?)?;
+        // Raw only checks JSON syntax. Require object content and preserve its raw form.
+        if !content.json().get().trim_start().starts_with('{') {
+            return Err(Code::InvalidJson);
+        }
+        machine.runtime.block_on(async {
+            let session = machine
+                .olm
+                .store()
+                .get_outbound_group_session(&room)
+                .await?;
+            if !session.is_some_and(|session| !session.expired()) {
+                return Err(Code::RoomKeyRequired);
+            }
+            let encrypted = machine
+                .olm
+                .encrypt_room_event_raw(&room, event_type, &content)
+                .await?;
+            encode(&encrypted.content)
+        })
+    })
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn matrix_crypto_machine_decrypt_room_event(
+    machine: *mut Machine,
+    room: Input,
+    event: Input,
+    out: *mut Bytes,
+    out_error: *mut Error,
+) -> Code {
+    output(machine, out, out_error, |machine| {
+        let room = RoomId::parse(room.nonempty()?).map_err(|_| Code::InvalidArgument)?;
+        let event: Raw<_> = parse(event.text()?)?;
+        event.deserialize().map_err(|_| Code::InvalidJson)?;
+        let decrypted =
+            machine
+                .runtime
+                .block_on(machine.olm.decrypt_room_event(&event, &room, &DECRYPTION))?;
+        encode(&decrypted)
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn input(text: &[u8]) -> Input {
+        Input {
+            ptr: text.as_ptr(),
+            len: text.len(),
+        }
+    }
+
+    #[test]
+    fn invalid_ffi_arguments_leave_outputs_empty() {
+        let user = b"@example:example.org";
+        let device = b"DEVICE";
+        let mut machine = ptr::dangling_mut();
+        let mut out_error = Error {
+            detail: Bytes::EMPTY,
+        };
+
+        for (invalid, expected) in [
+            (
+                Input {
+                    ptr: ptr::null(),
+                    len: 1,
+                },
+                Code::InvalidArgument,
+            ),
+            (
+                Input {
+                    ptr: user.as_ptr(),
+                    len: MAX_INPUT + 1,
+                },
+                Code::InvalidArgument,
+            ),
+            (input(b"\xff"), Code::InvalidUtf8),
+        ] {
+            let code = unsafe {
+                matrix_crypto_machine_open_memory(
+                    invalid,
+                    input(device),
+                    &mut machine,
+                    &mut out_error,
+                )
+            };
+            assert_eq!(code, expected);
+            assert!(machine.is_null());
+            assert!(!out_error.detail.ptr.is_null());
+            assert_eq!(
+                unsafe { matrix_crypto_error_free(&mut out_error) },
+                Code::Ok
+            );
+            assert!(out_error.detail.ptr.is_null());
+        }
+
+        let mut output = Bytes {
+            ptr: ptr::dangling_mut(),
+            len: 4,
+        };
+        assert_eq!(
+            unsafe {
+                matrix_crypto_machine_identity_keys(ptr::null_mut(), &mut output, ptr::null_mut())
+            },
+            Code::InvalidArgument
+        );
+        assert!(output.ptr.is_null());
+        assert_eq!(output.len, 0);
+        assert_eq!(unsafe { matrix_crypto_bytes_free(&mut output) }, Code::Ok);
+        assert_eq!(
+            unsafe {
+                matrix_crypto_machine_open_memory(
+                    input(user),
+                    input(device),
+                    ptr::null_mut(),
+                    ptr::null_mut(),
+                )
+            },
+            Code::InvalidArgument
+        );
+    }
+
+    #[test]
+    fn panics_become_owned_redacted_errors() {
+        let mut error = Error {
+            detail: Bytes::EMPTY,
+        };
+        let code = boundary(&mut error, || panic!("synthetic private data"));
+        assert_eq!(code, Code::Panic);
+        let detail = unsafe { slice::from_raw_parts(error.detail.ptr, error.detail.len) };
+        assert_eq!(detail, b"crypto operation panicked");
+        assert_eq!(unsafe { matrix_crypto_error_free(&mut error) }, Code::Ok);
+        assert!(error.detail.ptr.is_null());
+        assert_eq!(error.detail.len, 0);
+    }
+}
