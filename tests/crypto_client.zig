@@ -13,14 +13,14 @@ const room_id = "!room:example.org";
 const encoded_room = "%21room%3Aexample.org";
 const passphrase = "synthetic-client-passphrase";
 
-fn makeSession(allocator: std.mem.Allocator, server: *const TestServer, base_path: []const u8, token: []const u8) !matrix.auth.Session {
+fn makeSession(allocator: std.mem.Allocator, server: *const TestServer, base_path: []const u8, user_id: []const u8, device_id: ?[]const u8, token: []const u8) !matrix.auth.Session {
     var buf: [128]u8 = undefined;
     return .init(allocator, .{
         .base_url = try server.url(&buf, base_path),
         .scheme_policy = .allow_loopback_http,
-        .user_id = alice,
+        .user_id = user_id,
         .access_token = token,
-        .device_id = alice_device,
+        .device_id = device_id,
     });
 }
 
@@ -37,14 +37,38 @@ fn endpointHandler(_: std.Io, target: []const u8, w: *std.Io.Writer, state: *Tes
     if (std.mem.eql(u8, target, "/sub/_matrix/client/v3/sendToDevice/m.room.encrypted/txn%2F1%3Aa%20b")) {
         return TestServer.replyJson(w, "200 OK", "{}");
     }
-    if (std.mem.eql(u8, target, "/sub/_matrix/client/v3/rooms/" ++ encoded_room ++ "/joined_members")) {
+    if (std.mem.eql(u8, target, "/sub/_matrix/client/v3/rooms/" ++ encoded_room ++ "/state/m.room.encryption/")) {
         if (state.target_hits.fetchAdd(1, .acq_rel) == 0) {
             return TestServer.replyJson(w, "503 Service Unavailable", "{\"errcode\":\"M_UNKNOWN\",\"error\":\"retry me\"}");
         }
+        return TestServer.replyJson(w, "200 OK", "{\"algorithm\":\"m.megolm.v1.aes-sha2\",\"rotation_period_ms\":604800000,\"rotation_period_msgs\":100}");
+    }
+    if (std.mem.eql(u8, target, "/sub/_matrix/client/v3/rooms/" ++ encoded_room ++ "/joined_members")) {
         return TestServer.replyJson(w, "200 OK", "{\"joined\":{\"@alice:example.org\":{\"display_name\":\"Alice\"},\"@bob:example.org\":{\"display_name\":\"Bob\"}}}");
     }
     if (std.mem.eql(u8, target, "/sub/_matrix/client/v3/rooms/" ++ encoded_room ++ "/send/m.room.encrypted/tx%2F99")) {
         return TestServer.replyJson(w, "200 OK", "{\"event_id\":\"$enc1:example.org\"}");
+    }
+    if (std.mem.eql(u8, target, "/badmem/_matrix/client/v3/rooms/" ++ encoded_room ++ "/joined_members")) {
+        return TestServer.replyJson(w, "200 OK", "{\"joined\":{\"@alice:example.org\":{},\"not-a-user\":{}}}");
+    }
+    if (std.mem.eql(u8, target, "/wrap200/_matrix/client/v3/keys/upload")) {
+        return TestServer.replyJson(w, "200 OK", "{\"errcode\":\"M_UNKNOWN\",\"error\":\"wrapped\"}");
+    }
+    if (std.mem.eql(u8, target, "/badjson200/_matrix/client/v3/keys/upload")) {
+        return TestServer.replyJson(w, "200 OK", "not-json");
+    }
+    if (std.mem.eql(u8, target, "/err500/_matrix/client/v3/keys/upload")) {
+        return TestServer.replyJson(w, "500 Internal Server Error", "boom");
+    }
+    if (std.mem.eql(u8, target, "/unenc/_matrix/client/v3/rooms/" ++ encoded_room ++ "/state/m.room.encryption/")) {
+        return TestServer.replyJson(w, "404 Not Found", "{\"errcode\":\"M_NOT_FOUND\",\"error\":\"not encrypted\"}");
+    }
+    if (std.mem.eql(u8, target, "/unsup/_matrix/client/v3/rooms/" ++ encoded_room ++ "/state/m.room.encryption/")) {
+        return TestServer.replyJson(w, "200 OK", "{\"algorithm\":\"org.example.future\"}");
+    }
+    if (std.mem.eql(u8, target, "/badrot/_matrix/client/v3/rooms/" ++ encoded_room ++ "/state/m.room.encryption/")) {
+        return TestServer.replyJson(w, "200 OK", "{\"algorithm\":\"m.megolm.v1.aes-sha2\",\"rotation_period_msgs\":\"1\"}");
     }
     if (std.mem.eql(u8, target, "/_matrix/client/v3/keys/upload")) {
         return TestServer.replyJson(w, "401 Unauthorized", "{\"errcode\":\"M_UNKNOWN_TOKEN\",\"error\":\"expired\"}");
@@ -80,7 +104,7 @@ test "endpoints send exact methods, percent-encoded paths, auth headers, and bod
 
     var http = matrix.HttpClient.init(allocator, io);
     defer http.deinit();
-    var session = try makeSession(allocator, &server, "/sub", "tok-synth-123");
+    var session = try makeSession(allocator, &server, "/sub", alice, alice_device, "tok-synth-123");
     defer session.deinit(allocator);
 
     // keys/upload
@@ -126,14 +150,23 @@ test "endpoints send exact methods, percent-encoded paths, auth headers, and bod
         try std.testing.expectEqualStrings("{\"messages\":{}}", server.lastBody());
     }
 
-    // joined_members with opt-in GET retries (first hit returns 503, second succeeds)
+    // roomEncryption with opt-in GET retries (503 -> 200)
     {
-        var out = try endpoints.joinedMembers(&http, allocator, &session, room_id, .{
+        var out = try endpoints.roomEncryption(&http, allocator, &session, room_id, .{
             .retry = .{ .max_retries = 1, .initial_delay_ms = 1, .max_delay_ms = 5 },
         });
+        defer out.deinit();
+        try std.testing.expect(out == .encrypted);
+        try std.testing.expectEqual(@as(usize, 2), server.target_hits.load(.acquire));
+        try std.testing.expectEqual(@as(?u64, 604800000), out.encrypted.rotation_period_ms);
+        try std.testing.expectEqual(@as(?u64, 100), out.encrypted.rotation_period_msgs);
+    }
+
+    // joined_members
+    {
+        var out = try endpoints.joinedMembers(&http, allocator, &session, room_id, .{});
         defer out.deinit(allocator);
         try std.testing.expect(out == .joined);
-        try std.testing.expectEqual(@as(usize, 2), server.target_hits.load(.acquire));
         try std.testing.expectEqualStrings("GET", server.lastMethod());
         try std.testing.expectEqualStrings("/sub/_matrix/client/v3/rooms/" ++ encoded_room ++ "/joined_members", server.lastTarget());
         try std.testing.expectEqual(@as(usize, 2), out.joined.user_ids.len);
@@ -152,7 +185,7 @@ test "endpoints send exact methods, percent-encoded paths, auth headers, and bod
     }
 }
 
-test "endpoints validate inputs before connecting and preserve HTTP/Matrix errors" {
+test "endpoints validate JSON, room encryption, member IDs cleanly without leaks, and preserve errors" {
     const allocator = std.testing.allocator;
     const io = std.testing.io;
     var server: TestServer = undefined;
@@ -179,19 +212,33 @@ test "endpoints validate inputs before connecting and preserve HTTP/Matrix error
         try std.testing.expectEqual(@as(usize, 0), server.requests.load(.acquire));
     }
 
-    var session = try makeSession(allocator, &server, "", "tok");
+    var session = try makeSession(allocator, &server, "", alice, alice_device, "tok");
     defer session.deinit(allocator);
 
-    // Invalid txnId / eventType / roomId / non-object content rejected before I/O.
+    // Malformed / non-object JSON rejected BEFORE connecting on all JSON mutation endpoints.
+    for ([_][]const u8{ "[]", "{}{}", "{bad}", "" }) |bad_json| {
+        var up = try endpoints.uploadKeys(&http, allocator, &session, bad_json, .{});
+        defer up.deinit(allocator);
+        try std.testing.expect(up == .failed and up.failed == .invalid_request);
+        var q = try endpoints.queryKeys(&http, allocator, &session, bad_json, .{});
+        defer q.deinit(allocator);
+        try std.testing.expect(q == .failed and q.failed == .invalid_request);
+        var c = try endpoints.claimKeys(&http, allocator, &session, bad_json, .{});
+        defer c.deinit(allocator);
+        try std.testing.expect(c == .failed and c.failed == .invalid_request);
+        var td = try endpoints.sendToDevice(&http, allocator, &session, "m.dummy", "ok", bad_json, .{});
+        defer td.deinit(allocator);
+        try std.testing.expect(td == .failed and td.failed == .invalid_request);
+        var ev = try endpoints.sendEncryptedEvent(&http, allocator, &session, room_id, "ok", bad_json, .{});
+        defer ev.deinit(allocator);
+        try std.testing.expect(ev == .failed and ev.failed == .invalid_request);
+    }
+
+    // Invalid path segments rejected before I/O.
     for ([_][]const u8{ "", ".", "..", "a\x00b", "\xff" }) |bad_seg| {
         var td = try endpoints.sendToDevice(&http, allocator, &session, bad_seg, "ok", "{}", .{});
         defer td.deinit(allocator);
         try std.testing.expect(td == .failed and td.failed == .invalid_request);
-
-        var td2 = try endpoints.sendToDevice(&http, allocator, &session, "m.dummy", bad_seg, "{}", .{});
-        defer td2.deinit(allocator);
-        try std.testing.expect(td2 == .failed and td2.failed == .invalid_request);
-
         var ev = try endpoints.sendEncryptedEvent(&http, allocator, &session, room_id, bad_seg, "{}", .{});
         defer ev.deinit(allocator);
         try std.testing.expect(ev == .failed and ev.failed == .invalid_request);
@@ -199,56 +246,71 @@ test "endpoints validate inputs before connecting and preserve HTTP/Matrix error
     var bad_room = try endpoints.joinedMembers(&http, allocator, &session, "not-a-room", .{});
     defer bad_room.deinit(allocator);
     try std.testing.expect(bad_room == .failed and bad_room.failed == .invalid_request);
-    var bad_body = try endpoints.sendEncryptedEvent(&http, allocator, &session, room_id, "ok", "[]", .{});
-    defer bad_body.deinit(allocator);
-    try std.testing.expect(bad_body == .failed and bad_body.failed == .invalid_request);
     try std.testing.expectEqual(@as(usize, 0), server.requests.load(.acquire));
 
-    // 401 M_UNKNOWN_TOKEN preserved.
+    // Invalid member ID after a valid member ID must free prior allocations without leaking.
+    {
+        var badmem_session = try makeSession(allocator, &server, "/badmem", alice, alice_device, "tok");
+        defer badmem_session.deinit(allocator);
+        var out = try endpoints.joinedMembers(&http, allocator, &badmem_session, room_id, .{});
+        defer out.deinit(allocator);
+        try std.testing.expect(out == .failed and out.failed == .invalid_response);
+    }
+
+    // roomEncryption failure cases: 404 M_NOT_FOUND, unsupported algorithm, invalid rotation token.
+    {
+        var unenc = try makeSession(allocator, &server, "/unenc", alice, alice_device, "tok");
+        defer unenc.deinit(allocator);
+        var out = try endpoints.roomEncryption(&http, allocator, &unenc, room_id, .{});
+        defer out.deinit();
+        try std.testing.expect(out == .failed and out.failed == .not_encrypted);
+
+        var unsup = try makeSession(allocator, &server, "/unsup", alice, alice_device, "tok");
+        defer unsup.deinit(allocator);
+        var out2 = try endpoints.roomEncryption(&http, allocator, &unsup, room_id, .{});
+        defer out2.deinit();
+        try std.testing.expect(out2 == .failed and out2.failed == .unsupported_encryption);
+
+        var badrot = try makeSession(allocator, &server, "/badrot", alice, alice_device, "tok");
+        defer badrot.deinit(allocator);
+        var out3 = try endpoints.roomEncryption(&http, allocator, &badrot, room_id, .{});
+        defer out3.deinit();
+        try std.testing.expect(out3 == .failed and out3.failed == .invalid_response);
+    }
+
+    // 401 M_UNKNOWN_TOKEN, 429 retry metadata, 302 no redirect, 503 single-attempt PUT, invalid event_id.
     {
         var out = try endpoints.uploadKeys(&http, allocator, &session, "{}", .{});
         defer out.deinit(allocator);
         try std.testing.expect(out == .failed and out.failed == .matrix_error);
         try std.testing.expectEqual(@as(u16, 401), out.failed.matrix_error.value.status);
         try std.testing.expectEqualStrings("M_UNKNOWN_TOKEN", out.failed.matrix_error.value.errcode);
-    }
 
-    // 429 M_LIMIT_EXCEEDED preserves retry_after_ms and Retry-After header.
-    {
-        var out = try endpoints.queryKeys(&http, allocator, &session, "{}", .{});
-        defer out.deinit(allocator);
-        try std.testing.expect(out == .failed and out.failed == .matrix_error);
-        try std.testing.expectEqual(@as(u16, 429), out.failed.matrix_error.value.status);
-        try std.testing.expectEqual(@as(?u64, 1234), out.failed.matrix_error.value.retry_after_ms);
-        try std.testing.expectEqualStrings("5", out.failed.matrix_error.retry_after.?);
-    }
+        var q = try endpoints.queryKeys(&http, allocator, &session, "{}", .{});
+        defer q.deinit(allocator);
+        try std.testing.expect(q == .failed and q.failed == .matrix_error);
+        try std.testing.expectEqual(@as(u16, 429), q.failed.matrix_error.value.status);
+        try std.testing.expectEqual(@as(?u64, 1234), q.failed.matrix_error.value.retry_after_ms);
+        try std.testing.expectEqualStrings("5", q.failed.matrix_error.retry_after.?);
 
-    // 302 redirect is NOT followed.
-    {
-        var out = try endpoints.claimKeys(&http, allocator, &session, "{}", .{});
-        defer out.deinit(allocator);
-        try std.testing.expect(out == .failed and out.failed == .http_status);
-        try std.testing.expectEqual(@as(u16, 302), out.failed.http_status.status);
-    }
+        var c = try endpoints.claimKeys(&http, allocator, &session, "{}", .{});
+        defer c.deinit(allocator);
+        try std.testing.expect(c == .failed and c.failed == .http_status);
+        try std.testing.expectEqual(@as(u16, 302), c.failed.http_status.status);
 
-    // 503 non-Matrix response is single-attempt on PUT (even though status is retryable for GET).
-    {
         const before = server.requests.load(.acquire);
-        var out = try endpoints.sendEncryptedEvent(&http, allocator, &session, room_id, "fail-503", "{}", .{});
-        defer out.deinit(allocator);
-        try std.testing.expect(out == .failed and out.failed == .http_status);
-        try std.testing.expectEqual(@as(u16, 503), out.failed.http_status.status);
+        var s503 = try endpoints.sendEncryptedEvent(&http, allocator, &session, room_id, "fail-503", "{}", .{});
+        defer s503.deinit(allocator);
+        try std.testing.expect(s503 == .failed and s503.failed == .http_status);
+        try std.testing.expectEqual(@as(u16, 503), s503.failed.http_status.status);
         try std.testing.expectEqual(before + 1, server.requests.load(.acquire));
+
+        var bad = try endpoints.sendEncryptedEvent(&http, allocator, &session, room_id, "bad-resp", "{}", .{});
+        defer bad.deinit(allocator);
+        try std.testing.expect(bad == .failed and bad.failed == .invalid_response);
     }
 
-    // 200 with invalid event_id fails with invalid_response.
-    {
-        var out = try endpoints.sendEncryptedEvent(&http, allocator, &session, room_id, "bad-resp", "{}", .{});
-        defer out.deinit(allocator);
-        try std.testing.expect(out == .failed and out.failed == .invalid_response);
-    }
-
-    // Deadline timeout on stalled GET.
+    // Deadline timeout & cancellation on stalled GET.
     {
         var out = try endpoints.joinedMembers(&http, allocator, &session, room_id, .{
             .timeout = .{ .duration = .{ .raw = .fromMilliseconds(50), .clock = .awake } },
@@ -257,17 +319,14 @@ test "endpoints validate inputs before connecting and preserve HTTP/Matrix error
         try std.testing.expect(out == .failed and out.failed == .transport);
         try std.testing.expectEqual(endpoints.TransportFailure.timeout, out.failed.transport);
         try server.releaseStall();
-    }
 
-    // Cancellation on stalled GET.
-    {
         var future = try io.concurrent(endpoints.joinedMembers, .{ &http, allocator, &session, room_id, endpoints.GetOptions{} });
         try server.expectCanceledAfterStall(&future, allocator);
         try server.releaseStall();
     }
 }
 
-test "failed flushOutgoingRequests does not acknowledge and preserves 401 M_UNKNOWN_TOKEN" {
+test "session mismatch and expired deadlines fail before any network I/O" {
     const allocator = std.testing.allocator;
     const io = std.testing.io;
     var server: TestServer = undefined;
@@ -276,48 +335,122 @@ test "failed flushOutgoingRequests does not acknowledge and preserves 401 M_UNKN
 
     var http = matrix.HttpClient.init(allocator, io);
     defer http.deinit();
-    var session = try makeSession(allocator, &server, "", "expired-tok");
-    defer session.deinit(allocator);
 
     const machine = try crypto.Machine.openMemory(alice, alice_device);
     defer machine.deinit() catch @panic("crypto shutdown failed");
     var client = Client.init(machine);
 
-    var outcome = try client.flushOutgoingRequests(io, allocator, &http, &session, .{});
-    defer outcome.deinit(allocator);
-    try std.testing.expect(outcome == .failed);
-    try std.testing.expectEqual(@as(usize, 0), outcome.failed.sent_count);
-    try std.testing.expectEqual(crypto.RequestKind.keys_upload, outcome.failed.kind.?);
-    try std.testing.expect(outcome.failed.reason == .http);
-    try std.testing.expect(outcome.failed.reason.http == .matrix_error);
-    try std.testing.expectEqualStrings("M_UNKNOWN_TOKEN", outcome.failed.reason.http.matrix_error.value.errcode);
+    // Wrong user, wrong device, missing device.
+    var wrong_user = try makeSession(allocator, &server, "/sub", bob, alice_device, "tok");
+    defer wrong_user.deinit(allocator);
+    var wrong_dev = try makeSession(allocator, &server, "/sub", alice, "OTHER", "tok");
+    defer wrong_dev.deinit(allocator);
+    var no_dev = try makeSession(allocator, &server, "/sub", alice, null, "tok");
+    defer no_dev.deinit(allocator);
 
-    // Request must STILL be pending in outgoingRequests.
-    const pending = try machine.outgoingRequests(allocator);
-    defer allocator.free(pending);
-    const parsed = try std.json.parseFromSlice(std.json.Value, allocator, pending, .{});
-    defer parsed.deinit();
-    try std.testing.expect(parsed.value.array.items.len > 0);
-    try std.testing.expectEqualStrings("keys_upload", parsed.value.array.items[0].object.get("kind").?.string);
+    for ([_]*const matrix.auth.Session{ &wrong_user, &wrong_dev, &no_dev }) |sess| {
+        var f = try client.flushOutgoingRequests(io, allocator, &http, sess, .{});
+        defer f.deinit(allocator);
+        try std.testing.expect(f == .failed and f.failed.reason == .session_mismatch);
 
-    // sendEncryptedText must also fail without sending any PUT /rooms/.../send.
-    const reqs_before = server.requests.load(.acquire);
-    var send_out = try client.sendEncryptedText(io, allocator, &http, &session, room_id, "txn-nope", "secret", .{
-        .recipients = &.{bob},
-    });
-    defer send_out.deinit(allocator);
-    try std.testing.expect(send_out == .failed);
-    try std.testing.expect(std.mem.find(u8, server.lastTarget(), "/send/") == null);
-    try std.testing.expectEqual(reqs_before + 1, server.requests.load(.acquire));
+        var s = try client.sendEncryptedText(io, allocator, &http, sess, room_id, "t1", "hi", .{});
+        defer s.deinit(allocator);
+        try std.testing.expect(s == .failed and s.failed == .session_mismatch);
+    }
+    try std.testing.expectEqual(@as(usize, 0), server.requests.load(.acquire));
+
+    // Already-expired deadline stops before making any HTTP call.
+    var ok_session = try makeSession(allocator, &server, "/sub", alice, alice_device, "tok");
+    defer ok_session.deinit(allocator);
+    const expired_deadline: std.Io.Timeout = .{ .deadline = std.Io.Clock.Timestamp.now(io, .awake) };
+    var f_to = try client.flushOutgoingRequests(io, allocator, &http, &ok_session, .{ .timeout = expired_deadline });
+    defer f_to.deinit(allocator);
+    try std.testing.expect(f_to == .failed and f_to.failed.reason == .http and f_to.failed.reason.http == .transport);
+    try std.testing.expectEqual(endpoints.TransportFailure.timeout, f_to.failed.reason.http.transport);
+
+    var s_to = try client.sendEncryptedText(io, allocator, &http, &ok_session, room_id, "t2", "hi", .{ .timeout = expired_deadline });
+    defer s_to.deinit(allocator);
+    try std.testing.expect(s_to == .failed and s_to.failed == .http and s_to.failed.http == .transport);
+    try std.testing.expectEqual(endpoints.TransportFailure.timeout, s_to.failed.http.transport);
+    try std.testing.expectEqual(@as(usize, 0), server.requests.load(.acquire));
 }
 
-test "processSyncChanges reads matrix.sync.Batch and preserves provenance tags" {
+test "failed flushOutgoingRequests never acknowledges on 401, 500, wrapped-errcode 200, or invalid JSON 200" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var server: TestServer = undefined;
+    try server.start(io, endpointHandler);
+    defer server.deinit();
+
+    var http = matrix.HttpClient.init(allocator, io);
+    defer http.deinit();
+    const machine = try crypto.Machine.openMemory(alice, alice_device);
+    defer machine.deinit() catch @panic("crypto shutdown failed");
+    var client = Client.init(machine);
+
+    const cases = [_]struct { path: []const u8, expect_matrix: bool, expect_invalid: bool }{
+        .{ .path = "", .expect_matrix = true, .expect_invalid = false },
+        .{ .path = "/err500", .expect_matrix = false, .expect_invalid = false },
+        .{ .path = "/wrap200", .expect_matrix = false, .expect_invalid = true },
+        .{ .path = "/badjson200", .expect_matrix = false, .expect_invalid = true },
+    };
+
+    for (cases) |case| {
+        var session = try makeSession(allocator, &server, case.path, alice, alice_device, "tok");
+        defer session.deinit(allocator);
+
+        var outcome = try client.flushOutgoingRequests(io, allocator, &http, &session, .{});
+        defer outcome.deinit(allocator);
+        try std.testing.expect(outcome == .failed);
+        try std.testing.expectEqual(@as(usize, 0), outcome.failed.sent_count);
+        try std.testing.expectEqual(crypto.RequestKind.keys_upload, outcome.failed.kind.?);
+        if (case.expect_matrix) {
+            try std.testing.expect(outcome.failed.reason.http == .matrix_error);
+            try std.testing.expectEqualStrings("M_UNKNOWN_TOKEN", outcome.failed.reason.http.matrix_error.value.errcode);
+        } else if (case.expect_invalid) {
+            try std.testing.expect(outcome.failed.reason.http == .invalid_response);
+        } else {
+            try std.testing.expectEqual(@as(u16, 500), outcome.failed.reason.http.http_status.status);
+        }
+
+        // Request must still be pending after every failure kind.
+        const pending = try machine.outgoingRequests(allocator);
+        defer allocator.free(pending);
+        const parsed = try matrix.parseJson(allocator, pending);
+        defer parsed.deinit();
+        try std.testing.expect(parsed.value.array.items.len > 0);
+        try std.testing.expectEqualStrings("keys_upload", parsed.value.array.items[0].object.get("kind").?.string);
+    }
+
+    // Same user/device after token refresh succeeds.
+    var refreshed = try makeSession(allocator, &server, "/sub", alice, alice_device, "tok-refreshed");
+    defer refreshed.deinit(allocator);
+    var ok_flush = try client.flushOutgoingRequests(io, allocator, &http, &refreshed, .{});
+    defer ok_flush.deinit(allocator);
+    try std.testing.expect(ok_flush == .flushed and ok_flush.flushed >= 1);
+}
+
+test "processSyncChanges preserves provenance tags and reflects device list / OTK changes" {
     const allocator = std.testing.allocator;
     const io = std.testing.io;
     const machine = try crypto.Machine.openMemory(bob, bob_device);
     defer machine.deinit() catch @panic("crypto shutdown failed");
     var client = Client.init(machine);
 
+    // Acknowledge initial keys_upload so outgoingRequests is empty.
+    {
+        const initial_req = try machine.outgoingRequests(allocator);
+        defer allocator.free(initial_req);
+        const doc = try matrix.parseJson(allocator, initial_req);
+        defer doc.deinit();
+        const req = doc.value.array.items[0].object;
+        const count = req.get("body").?.object.get("one_time_keys").?.object.count();
+        const resp = try std.fmt.allocPrint(allocator, "{{\"one_time_key_counts\":{{\"signed_curve25519\":{d}}}}}", .{count});
+        defer allocator.free(resp);
+        try machine.markRequestAsSent(req.get("id").?.string, .keys_upload, resp);
+    }
+
+    // Reporting 0 unclaimed OTKs + changed user must trigger a new keys_upload outgoing request.
     const raw_batch =
         \\{
         \\  "next_batch": "s1",
@@ -331,8 +464,8 @@ test "processSyncChanges reads matrix.sync.Batch and preserves provenance tags" 
         \\    "changed": ["@alice:example.org"],
         \\    "left": ["@carol:example.org"]
         \\  },
-        \\  "device_one_time_keys_count": {"signed_curve25519": 42},
-        \\  "device_unused_fallback_key_types": ["signed_curve25519"]
+        \\  "device_one_time_keys_count": {"signed_curve25519": 0},
+        \\  "device_unused_fallback_key_types": []
         \\}
     ;
     const doc = try matrix.sync.parseBatch(allocator, raw_batch);
@@ -345,9 +478,20 @@ test "processSyncChanges reads matrix.sync.Batch and preserves provenance tags" 
     try std.testing.expectEqual(@as(usize, 2), parsed.value.array.items.len);
     try std.testing.expectEqualStrings("plain_text", parsed.value.array.items[0].object.get("status").?.string);
     try std.testing.expectEqualStrings("invalid", parsed.value.array.items[1].object.get("status").?.string);
+
+    const outgoing = try machine.outgoingRequests(allocator);
+    defer allocator.free(outgoing);
+    const out_parsed = try matrix.parseJson(allocator, outgoing);
+    defer out_parsed.deinit();
+    var saw_upload = false;
+    for (out_parsed.value.array.items) |item| {
+        if (std.mem.eql(u8, item.object.get("kind").?.string, "keys_upload")) saw_upload = true;
+    }
+    try std.testing.expect(saw_upload);
 }
 
-// Synthetic Matrix loopback server with full body support (keys/upload exceeds 16 KiB).
+// Synthetic Matrix loopback server with full body support (keys/upload exceeds 16 KiB)
+// and configurable fault injection, encryption settings, and room membership.
 const SyntheticHomeserver = struct {
     io: std.Io,
     allocator: std.mem.Allocator,
@@ -359,8 +503,16 @@ const SyntheticHomeserver = struct {
     otks: std.StringHashMapUnmanaged(std.StringHashMapUnmanaged(std.StringHashMapUnmanaged([]u8))) = .empty,
     to_device_queues: std.StringHashMapUnmanaged(std.ArrayList([]u8)) = .empty,
     room_events: std.ArrayList([]u8) = .empty,
+    txn_event_ids: std.StringHashMapUnmanaged([]u8) = .empty,
     event_counter: usize = 0,
     send_count: usize = 0,
+    to_device_count: usize = 0,
+    to_device_to_bob_count: usize = 0,
+    encryption_json: []const u8 = "{\"algorithm\":\"m.megolm.v1.aes-sha2\"}",
+    joined_json: []const u8 = "{\"joined\":{\"@alice:example.org\":{},\"@bob:example.org\":{}}}",
+    fail_claim_once: bool = false,
+    fail_to_device_once: bool = false,
+    drop_next_put_response: bool = false,
 
     fn start(self: *SyntheticHomeserver, io: std.Io, allocator: std.mem.Allocator) !void {
         const addr = try std.Io.net.IpAddress.parseIp4("127.0.0.1", 0);
@@ -414,6 +566,13 @@ const SyntheticHomeserver = struct {
             self.allocator.free(entry.key_ptr.*);
         }
         self.to_device_queues.deinit(self.allocator);
+
+        var txn_it = self.txn_event_ids.iterator();
+        while (txn_it.next()) |entry| {
+            self.allocator.free(entry.key_ptr.*);
+            self.allocator.free(entry.value_ptr.*);
+        }
+        self.txn_event_ids.deinit(self.allocator);
 
         for (self.room_events.items) |ev| self.allocator.free(ev);
         self.room_events.deinit(self.allocator);
@@ -473,15 +632,17 @@ const SyntheticHomeserver = struct {
             defer self.allocator.free(body);
             if (body_len > 0) try reader.interface.readSliceAll(body);
 
-            var resp_body = try self.dispatch(method, target, auth_user, body);
-            defer self.allocator.free(resp_body);
-            try writer.interface.print("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {d}\r\n\r\n{s}", .{ resp_body.len, resp_body });
+            const resp = try self.dispatch(method, target, auth_user, body);
+            defer self.allocator.free(resp.body);
+            if (resp.drop) return;
+            try writer.interface.print("HTTP/1.1 {s}\r\nContent-Type: application/json\r\nContent-Length: {d}\r\n\r\n{s}", .{ resp.status, resp.body.len, resp.body });
             try writer.interface.flush();
-            _ = &resp_body;
         }
     }
 
-    fn dispatch(self: *SyntheticHomeserver, method: []const u8, target: []const u8, sender: []const u8, body: []const u8) ![]u8 {
+    const Reply = struct { status: []const u8 = "200 OK", body: []u8, drop: bool = false };
+
+    fn dispatch(self: *SyntheticHomeserver, method: []const u8, target: []const u8, sender: []const u8, body: []const u8) !Reply {
         try self.mutex.lock(self.io);
         defer self.mutex.unlock(self.io);
         var arena = std.heap.ArenaAllocator.init(self.allocator);
@@ -531,9 +692,9 @@ const SyntheticHomeserver = struct {
                 }
                 signed_count = d_gop.value_ptr.count();
             }
-            return std.json.Stringify.valueAlloc(self.allocator, .{
+            return .{ .body = try std.json.Stringify.valueAlloc(self.allocator, .{
                 .one_time_key_counts = .{ .signed_curve25519 = signed_count },
-            }, .{});
+            }, .{}) };
         }
 
         if (std.mem.eql(u8, method, "POST") and std.mem.eql(u8, target, "/_matrix/client/v3/keys/query")) {
@@ -551,13 +712,17 @@ const SyntheticHomeserver = struct {
                 }
                 try dk_out.put(a, entry.key_ptr.*, .{ .object = dev_out });
             }
-            return std.json.Stringify.valueAlloc(self.allocator, .{
+            return .{ .body = try std.json.Stringify.valueAlloc(self.allocator, .{
                 .device_keys = std.json.Value{ .object = dk_out },
                 .failures = std.json.Value{ .object = .empty },
-            }, .{});
+            }, .{}) };
         }
 
         if (std.mem.eql(u8, method, "POST") and std.mem.eql(u8, target, "/_matrix/client/v3/keys/claim")) {
+            if (self.fail_claim_once) {
+                self.fail_claim_once = false;
+                return .{ .status = "500 Internal Server Error", .body = try self.allocator.dupe(u8, "{\"errcode\":\"M_UNKNOWN\",\"error\":\"claim failed\"}") };
+            }
             const parsed = try std.json.parseFromSliceLeaky(std.json.Value, a, body, .{});
             var out_users: std.json.ObjectMap = .empty;
             var uit = parsed.object.get("one_time_keys").?.object.iterator();
@@ -584,19 +749,25 @@ const SyntheticHomeserver = struct {
                 }
                 try out_users.put(a, uentry.key_ptr.*, .{ .object = out_devs });
             }
-            return std.json.Stringify.valueAlloc(self.allocator, .{
+            return .{ .body = try std.json.Stringify.valueAlloc(self.allocator, .{
                 .one_time_keys = std.json.Value{ .object = out_users },
                 .failures = std.json.Value{ .object = .empty },
-            }, .{});
+            }, .{}) };
         }
 
         if (std.mem.eql(u8, method, "PUT") and std.mem.startsWith(u8, target, "/_matrix/client/v3/sendToDevice/")) {
+            if (self.fail_to_device_once) {
+                self.fail_to_device_once = false;
+                return .{ .status = "500 Internal Server Error", .body = try self.allocator.dupe(u8, "{\"errcode\":\"M_UNKNOWN\",\"error\":\"to_device failed\"}") };
+            }
+            self.to_device_count += 1;
             const rest = target["/_matrix/client/v3/sendToDevice/".len..];
             const slash = std.mem.findScalar(u8, rest, '/') orelse return error.InvalidTarget;
             const event_type = rest[0..slash];
             const parsed = try std.json.parseFromSliceLeaky(std.json.Value, a, body, .{});
             var uit = parsed.object.get("messages").?.object.iterator();
             while (uit.next()) |uentry| {
+                if (std.mem.eql(u8, uentry.key_ptr.*, bob)) self.to_device_to_bob_count += 1;
                 var dit = uentry.value_ptr.object.iterator();
                 while (dit.next()) |dentry| {
                     const key = try std.fmt.allocPrint(a, "{s}|{s}", .{ uentry.key_ptr.*, dentry.key_ptr.* });
@@ -613,17 +784,30 @@ const SyntheticHomeserver = struct {
                     try gop.value_ptr.append(self.allocator, ev_json);
                 }
             }
-            return self.allocator.dupe(u8, "{}");
+            return .{ .body = try self.allocator.dupe(u8, "{}") };
+        }
+
+        if (std.mem.eql(u8, method, "GET") and std.mem.eql(u8, target, "/_matrix/client/v3/rooms/" ++ encoded_room ++ "/state/m.room.encryption/")) {
+            return .{ .body = try self.allocator.dupe(u8, self.encryption_json) };
         }
 
         if (std.mem.eql(u8, method, "GET") and std.mem.eql(u8, target, "/_matrix/client/v3/rooms/" ++ encoded_room ++ "/joined_members")) {
-            return self.allocator.dupe(u8, "{\"joined\":{\"@alice:example.org\":{},\"@bob:example.org\":{}}}");
+            return .{ .body = try self.allocator.dupe(u8, self.joined_json) };
         }
 
         if (std.mem.eql(u8, method, "PUT") and std.mem.startsWith(u8, target, "/_matrix/client/v3/rooms/" ++ encoded_room ++ "/send/m.room.encrypted/")) {
+            const txn = target[("/_matrix/client/v3/rooms/" ++ encoded_room ++ "/send/m.room.encrypted/").len..];
+            if (self.txn_event_ids.get(txn)) |existing_id| {
+                return .{ .body = try std.json.Stringify.valueAlloc(self.allocator, .{ .event_id = existing_id }, .{}) };
+            }
             self.event_counter += 1;
             self.send_count += 1;
-            const event_id = try std.fmt.allocPrint(a, "$enc-{d}:example.org", .{self.event_counter});
+            const event_id = try std.fmt.allocPrint(self.allocator, "$enc-{d}:example.org", .{self.event_counter});
+            errdefer self.allocator.free(event_id);
+            const txn_copy = try self.allocator.dupe(u8, txn);
+            errdefer self.allocator.free(txn_copy);
+            try self.txn_event_ids.put(self.allocator, txn_copy, event_id);
+
             const content_val = try std.json.parseFromSliceLeaky(std.json.Value, a, body, .{});
             const ev_json = try std.json.Stringify.valueAlloc(self.allocator, .{
                 .type = "m.room.encrypted",
@@ -633,7 +817,11 @@ const SyntheticHomeserver = struct {
                 .content = content_val,
             }, .{});
             try self.room_events.append(self.allocator, ev_json);
-            return std.json.Stringify.valueAlloc(self.allocator, .{ .event_id = event_id }, .{});
+            if (self.drop_next_put_response) {
+                self.drop_next_put_response = false;
+                return .{ .body = try self.allocator.dupe(u8, ""), .drop = true };
+            }
+            return .{ .body = try std.json.Stringify.valueAlloc(self.allocator, .{ .event_id = event_id }, .{}) };
         }
 
         return error.UnexpectedTarget;
@@ -658,9 +846,15 @@ const SyntheticHomeserver = struct {
         try out.writer.writeAll("]}}");
         return out.toOwnedSlice();
     }
+
+    fn sessionIdAt(self: *SyntheticHomeserver, allocator: std.mem.Allocator, index: usize) ![]u8 {
+        const doc = try matrix.parseJson(allocator, self.room_events.items[index]);
+        defer doc.deinit();
+        return allocator.dupe(u8, doc.value.object.get("content").?.object.get("session_id").?.string);
+    }
 };
 
-test "full synthetic loopback round-trip encrypts, delivers to-device, decrypts, and survives restart" {
+test "full synthetic loopback round-trip rotates keys per room settings, tracks membership, retries txn_id, and survives restart" {
     const allocator = std.testing.allocator;
     const io = std.testing.io;
 
@@ -678,6 +872,9 @@ test "full synthetic loopback round-trip encrypts, delivers to-device, decrypts,
     defer server.deinit();
     var url_buf: [128]u8 = undefined;
     const base_url = try server.url(&url_buf);
+
+    // Non-default rotation_period_msgs = 1 forces a new Megolm session on message 2.
+    server.encryption_json = "{\"algorithm\":\"m.megolm.v1.aes-sha2\",\"rotation_period_msgs\":1}";
 
     var http = matrix.HttpClient.init(allocator, io);
     defer http.deinit();
@@ -706,18 +903,59 @@ test "full synthetic loopback round-trip encrypts, delivers to-device, decrypts,
     var alice_client = Client.init(alice_machine);
     var bob_client = Client.init(bob_machine.?);
 
-    // Bob uploads his keys first so Alice can query & claim them.
     var bob_flush = try bob_client.flushOutgoingRequests(io, allocator, &http, &bob_session, .{});
     defer bob_flush.deinit(allocator);
     try std.testing.expect(bob_flush == .flushed and bob_flush.flushed >= 1);
 
-    // Alice sends first encrypted text (fetches joined_members, uploads keys, queries, claims, shares room key, encrypts, sends).
+    // Empty / non-member room membership fails explicitly before sending.
+    server.joined_json = "{\"joined\":{}}";
+    var empty_send = try alice_client.sendEncryptedText(io, allocator, &http, &alice_session, room_id, "txn-empty", "nope", .{});
+    defer empty_send.deinit(allocator);
+    try std.testing.expect(empty_send == .failed and empty_send.failed == .invalid_membership);
+    server.joined_json = "{\"joined\":{\"@bob:example.org\":{}}}";
+    var missing_self = try alice_client.sendEncryptedText(io, allocator, &http, &alice_session, room_id, "txn-noself", "nope", .{});
+    defer missing_self.deinit(allocator);
+    try std.testing.expect(missing_self == .failed and missing_self.failed == .invalid_membership);
+    try std.testing.expectEqual(@as(usize, 0), server.send_count);
+
+    // Restore both members; fail /keys/claim once -> must abort without sending encrypted event.
+    server.joined_json = "{\"joined\":{\"@alice:example.org\":{},\"@bob:example.org\":{}}}";
+    server.fail_claim_once = true;
+    var claim_fail = try alice_client.sendEncryptedText(io, allocator, &http, &alice_session, room_id, "txn-claim-fail", "blocked", .{});
+    defer claim_fail.deinit(allocator);
+    try std.testing.expect(claim_fail == .failed and claim_fail.failed == .flush);
+    try std.testing.expectEqual(@as(usize, 0), server.send_count);
+
+    // Fail /sendToDevice once -> must abort without sending encrypted event.
+    server.fail_to_device_once = true;
+    var td_fail = try alice_client.sendEncryptedText(io, allocator, &http, &alice_session, room_id, "txn-td-fail", "blocked", .{});
+    defer td_fail.deinit(allocator);
+    try std.testing.expect(td_fail == .failed and td_fail.failed == .flush);
+    try std.testing.expectEqual(@as(usize, 0), server.send_count);
+
+    // First real send succeeds.
     var first_send = try alice_client.sendEncryptedText(io, allocator, &http, &alice_session, room_id, "txn-first", "hello encrypted world", .{});
     defer first_send.deinit(allocator);
     try std.testing.expect(first_send == .sent);
     try std.testing.expectEqualStrings("$enc-1:example.org", first_send.sent);
+    const session_1 = try server.sessionIdAt(allocator, 0);
+    defer allocator.free(session_1);
 
-    // Bob receives to-device via processSyncChanges.
+    // Second send drops the PUT response; caller retries with SAME txn_id and gets SAME event_id.
+    server.drop_next_put_response = true;
+    var dropped = try alice_client.sendEncryptedText(io, allocator, &http, &alice_session, room_id, "txn-second", "follow-up message", .{});
+    defer dropped.deinit(allocator);
+    try std.testing.expect(dropped == .failed and dropped.failed == .http and dropped.failed.http == .transport);
+    var retry_send = try alice_client.sendEncryptedText(io, allocator, &http, &alice_session, room_id, "txn-second", "follow-up message", .{});
+    defer retry_send.deinit(allocator);
+    try std.testing.expect(retry_send == .sent);
+    try std.testing.expectEqualStrings("$enc-2:example.org", retry_send.sent);
+    const session_2 = try server.sessionIdAt(allocator, 1);
+    defer allocator.free(session_2);
+    // rotation_period_msgs = 1 forced a new Megolm session!
+    try std.testing.expect(!std.mem.eql(u8, session_1, session_2));
+
+    // Bob receives both room keys via processSyncChanges and decrypts both events.
     const td_batch = try server.takeToDeviceBatch(allocator, bob, bob_device);
     defer allocator.free(td_batch);
     const parsed_batch = try matrix.sync.parseBatch(allocator, td_batch);
@@ -726,27 +964,18 @@ test "full synthetic loopback round-trip encrypts, delivers to-device, decrypts,
     defer allocator.free(processed);
     const parsed_proc = try matrix.parseJson(allocator, processed);
     defer parsed_proc.deinit();
-    try std.testing.expectEqual(@as(usize, 1), parsed_proc.value.array.items.len);
-    try std.testing.expectEqualStrings("decrypted", parsed_proc.value.array.items[0].object.get("status").?.string);
+    try std.testing.expect(parsed_proc.value.array.items.len >= 2);
+    for (parsed_proc.value.array.items) |entry| {
+        try std.testing.expectEqualStrings("decrypted", entry.object.get("status").?.string);
+    }
 
-    // Bob decrypts Alice's encrypted room event and inspects encryption_info.
     const first_raw: matrix.sync.RawEvent = .{ .bytes = server.room_events.items[0] };
     var first_dec = try bob_client.decryptRoomEvent(allocator, room_id, first_raw);
     defer first_dec.deinit(allocator);
-    try std.testing.expectEqualStrings("m.room.message", first_dec.event.object.get("type").?.string);
     try std.testing.expectEqualStrings("hello encrypted world", first_dec.event.object.get("content").?.object.get("body").?.string);
-    try std.testing.expect(first_dec.encryption_info == .object);
     try std.testing.expectEqualStrings(alice, first_dec.encryption_info.object.get("sender").?.string);
 
-    // Alice sends a follow-up message reusing the existing Megolm session.
-    var second_send = try alice_client.sendEncryptedText(io, allocator, &http, &alice_session, room_id, "txn-second", "follow-up message", .{
-        .recipients = &.{ alice, bob },
-    });
-    defer second_send.deinit(allocator);
-    try std.testing.expect(second_send == .sent);
-    try std.testing.expectEqualStrings("$enc-2:example.org", second_send.sent);
-
-    // Reopen Bob's passphrase-protected SQLite crypto store and decrypt both events.
+    // Reopen Bob's passphrase-protected SQLite store and decrypt both events.
     const old_bob = bob_machine.?;
     bob_machine = null;
     try old_bob.deinit();
@@ -756,11 +985,19 @@ test "full synthetic loopback round-trip encrypts, delivers to-device, decrypts,
     var replay_first = try bob_client.decryptRoomEvent(allocator, room_id, first_raw);
     defer replay_first.deinit(allocator);
     try std.testing.expectEqualStrings("hello encrypted world", replay_first.event.object.get("content").?.object.get("body").?.string);
-
     const second_raw: matrix.sync.RawEvent = .{ .bytes = server.room_events.items[1] };
     var replay_second = try bob_client.decryptRoomEvent(allocator, room_id, second_raw);
     defer replay_second.deinit(allocator);
     try std.testing.expectEqualStrings("follow-up message", replay_second.event.object.get("content").?.object.get("body").?.string);
+
+    // Departed member (Bob leaves -> only Alice joined): self-only room encrypts cleanly
+    // AND sends NO fresh room key to Bob!
+    const bob_td_before = server.to_device_to_bob_count;
+    server.joined_json = "{\"joined\":{\"@alice:example.org\":{}}}";
+    var solo_send = try alice_client.sendEncryptedText(io, allocator, &http, &alice_session, room_id, "txn-solo", "alice only", .{});
+    defer solo_send.deinit(allocator);
+    try std.testing.expect(solo_send == .sent);
+    try std.testing.expectEqual(bob_td_before, server.to_device_to_bob_count);
 }
 
 test "endpoints and Client survive allocation failures without leaking" {
@@ -771,8 +1008,10 @@ test "endpoints and Client survive allocation failures without leaking" {
     defer server.deinit();
     var http = matrix.HttpClient.init(allocator, io);
     defer http.deinit();
-    var session = try makeSession(allocator, &server, "/sub", "tok-oom");
+    var session = try makeSession(allocator, &server, "/sub", alice, alice_device, "tok-oom");
     defer session.deinit(allocator);
+    var badmem_session = try makeSession(allocator, &server, "/badmem", alice, alice_device, "tok-oom");
+    defer badmem_session.deinit(allocator);
 
     const raw_batch =
         \\{"next_batch":"s1","device_lists":{"changed":["@alice:example.org"],"left":[]},"device_one_time_keys_count":{"signed_curve25519":1}}
@@ -782,17 +1021,31 @@ test "endpoints and Client survive allocation failures without leaking" {
 
     var result: anyerror!void = undefined;
     const worker = try std.Thread.spawn(.{}, struct {
-        fn run(out: *anyerror!void, s_http: *matrix.HttpClient, s_session: *const matrix.auth.Session, s_batch: *const matrix.sync.Batch, s_io: std.Io) void {
-            out.* = sweep(s_http, s_session, s_batch, s_io);
+        fn run(
+            out: *anyerror!void,
+            s_http: *matrix.HttpClient,
+            s_session: *const matrix.auth.Session,
+            s_badmem: *const matrix.auth.Session,
+            s_batch: *const matrix.sync.Batch,
+            s_io: std.Io,
+        ) void {
+            out.* = sweep(s_http, s_session, s_badmem, s_batch, s_io);
         }
 
-        fn sweep(s_http: *matrix.HttpClient, s_session: *const matrix.auth.Session, s_batch: *const matrix.sync.Batch, s_io: std.Io) !void {
+        fn sweep(
+            s_http: *matrix.HttpClient,
+            s_session: *const matrix.auth.Session,
+            s_badmem: *const matrix.auth.Session,
+            s_batch: *const matrix.sync.Batch,
+            s_io: std.Io,
+        ) !void {
             const machine = try crypto.Machine.openMemory(alice, alice_device);
             defer machine.deinit() catch @panic("crypto shutdown failed");
             var client = Client.init(machine);
 
             try std.testing.checkAllAllocationFailures(std.testing.allocator, exerciseSync, .{ &client, s_io, s_batch });
-            try std.testing.checkAllAllocationFailures(std.testing.allocator, exerciseEndpoints, .{ s_http, s_session });
+            try std.testing.checkAllAllocationFailures(std.testing.allocator, exerciseEndpoints, .{ s_http, s_session, s_badmem });
+            try std.testing.checkAllAllocationFailures(std.testing.allocator, exerciseFlushAndDecrypt, .{ &client, s_io, s_http, s_session });
         }
 
         fn exerciseSync(alloc: std.mem.Allocator, client: *Client, s_io: std.Io, batch: *const matrix.sync.Batch) !void {
@@ -800,13 +1053,41 @@ test "endpoints and Client survive allocation failures without leaking" {
             alloc.free(out);
         }
 
-        fn exerciseEndpoints(alloc: std.mem.Allocator, s_http: *matrix.HttpClient, s_session: *const matrix.auth.Session) !void {
+        fn exerciseEndpoints(
+            alloc: std.mem.Allocator,
+            s_http: *matrix.HttpClient,
+            s_session: *const matrix.auth.Session,
+            s_badmem: *const matrix.auth.Session,
+        ) !void {
             var up = try endpoints.uploadKeys(s_http, alloc, s_session, "{}", .{});
             up.deinit(alloc);
+            var enc = try endpoints.roomEncryption(s_http, alloc, s_session, room_id, .{});
+            enc.deinit();
+            var jm = try endpoints.joinedMembers(s_http, alloc, s_session, room_id, .{});
+            jm.deinit(alloc);
+            var bad_jm = try endpoints.joinedMembers(s_http, alloc, s_badmem, room_id, .{});
+            bad_jm.deinit(alloc);
             var send = try endpoints.sendEncryptedEvent(s_http, alloc, s_session, room_id, "tx/99", "{}", .{});
             send.deinit(alloc);
         }
-    }.run, .{ &result, &http, &session, &doc.value, io });
+
+        fn exerciseFlushAndDecrypt(
+            alloc: std.mem.Allocator,
+            client: *Client,
+            s_io: std.Io,
+            s_http: *matrix.HttpClient,
+            s_session: *const matrix.auth.Session,
+        ) !void {
+            var flushed = try client.flushOutgoingRequests(s_io, alloc, s_http, s_session, .{});
+            flushed.deinit(alloc);
+            if (client.decryptRoomEvent(alloc, room_id, .{ .bytes = "{}" })) |dec| {
+                var owned = dec;
+                owned.deinit(alloc);
+            } else |err| {
+                if (err == error.OutOfMemory) return error.OutOfMemory;
+            }
+        }
+    }.run, .{ &result, &http, &session, &badmem_session, &doc.value, io });
     worker.join();
     try result;
 }

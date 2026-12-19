@@ -112,7 +112,7 @@ const Account = struct {
     syncer: matrix.SyncClient,
     sync_db: Store,
     crypto_path: []u8,
-    machine: *crypto.Machine,
+    machine: ?*crypto.Machine,
     crypto_client: crypto.Client,
 
     fn init(self: *Account, io: std.Io, gpa: std.mem.Allocator, http: *matrix.HttpClient, base_url: []const u8, user: []const u8, password: []const u8, work_dir: []const u8) !void {
@@ -156,16 +156,23 @@ const Account = struct {
     fn deinit(self: *Account) void {
         self.syncer.deinit();
         self.sync_db.close();
-        self.machine.deinit() catch @panic("crypto shutdown failed");
+        if (self.machine) |machine| {
+            self.machine = null;
+            machine.deinit() catch @panic("crypto shutdown failed");
+        }
         self.gpa.free(self.crypto_path);
         self.session.deinit(self.gpa);
     }
 
     fn reopenCrypto(self: *Account) !void {
         const device_id = self.session.device_id orelse return error.MissingDeviceId;
-        try self.machine.deinit();
-        self.machine = try crypto.Machine.openSqlite(self.crypto_path, crypto_passphrase, self.session.user_id, device_id);
-        self.crypto_client = .init(self.machine);
+        if (self.machine) |machine| {
+            self.machine = null;
+            try machine.deinit();
+        }
+        const reopened = try crypto.Machine.openSqlite(self.crypto_path, crypto_passphrase, self.session.user_id, device_id);
+        self.machine = reopened;
+        self.crypto_client = .init(reopened);
     }
 
     fn flushCrypto(self: *Account, io: std.Io) !void {
