@@ -1,7 +1,7 @@
 //! Caller-driven E2EE session driver built on `matrix_crypto.Machine`,
 //! `matrix.HttpClient`, and `matrix.auth.Session`.
 //! No SDK threads, callbacks, or hidden queues. Operations taking `io` are
-//! serialized per `Client` with an internal mutex. Synchronous C ABI calls
+//! serialized per `Client` with a bounded condition-guarded lock. Synchronous C ABI calls
 //! into the crypto backend cannot be interrupted mid-call.
 const std = @import("std");
 const Client = @This();
