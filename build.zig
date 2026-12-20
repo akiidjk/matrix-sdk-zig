@@ -219,6 +219,7 @@ fn addCrypto(
         "crypto/ffi/rust-toolchain.toml",
         "crypto/ffi/src/lib.rs",
         "crypto/ffi/src/requests.rs",
+        "crypto/ffi/src/verification.rs",
     }) |path| cargo.addFileInput(b.path(path));
 
     const matrix_crypto = b.addModule("matrix_crypto", .{
@@ -249,36 +250,46 @@ fn addCrypto(
     test_crypto.dependOn(&run.step);
     test_step.dependOn(&run.step);
 
-    const client_tests = b.addTest(.{ .root_module = b.createModule(.{
-        .root_source_file = b.path("tests/crypto_client.zig"),
-        .target = target,
-        .optimize = optimize,
-        .imports = &.{
-            .{ .name = "matrix", .module = matrix },
-            .{ .name = "matrix_crypto", .module = matrix_crypto },
-        },
-    }) });
-    check.dependOn(&client_tests.step);
-    const run_client = b.addRunFile(test_files.addCopyFile(client_tests.getEmittedBin(), "test-crypto-client"));
-    run_client.enableTestRunnerMode();
-    test_crypto.dependOn(&run_client.step);
-    test_step.dependOn(&run_client.step);
-
-    if (sqlite_module) |sqlite| {
-        const synapse_crypto = b.addExecutable(.{ .name = "synapse-crypto", .root_module = b.createModule(.{
-            .root_source_file = b.path("tests/synapse_crypto.zig"),
+    for ([_][2][]const u8{
+        .{ "test-crypto-client", "tests/crypto_client.zig" },
+        .{ "test-crypto-verification", "tests/crypto_verification.zig" },
+    }) |suite| {
+        const client_tests = b.addTest(.{ .root_module = b.createModule(.{
+            .root_source_file = b.path(suite[1]),
             .target = target,
             .optimize = optimize,
             .imports = &.{
                 .{ .name = "matrix", .module = matrix },
-                .{ .name = "matrix_sqlite", .module = sqlite },
                 .{ .name = "matrix_crypto", .module = matrix_crypto },
             },
         }) });
-        check.dependOn(&synapse_crypto.step);
+        check.dependOn(&client_tests.step);
+        const run_client = b.addRunFile(test_files.addCopyFile(client_tests.getEmittedBin(), suite[0]));
+        run_client.enableTestRunnerMode();
+        test_crypto.dependOn(&run_client.step);
+        test_step.dependOn(&run_client.step);
+    }
+
+    if (sqlite_module) |sqlite| {
         const integration = b.addSystemCommand(&.{"sh"});
         integration.addFileArg(b.path("infra/synapse/check_crypto.sh"));
-        integration.addFileArg(test_files.addCopyFile(synapse_crypto.getEmittedBin(), "synapse-crypto"));
+        for ([_][2][]const u8{
+            .{ "synapse-crypto", "tests/synapse_crypto.zig" },
+            .{ "synapse-crypto-verification", "tests/synapse_crypto_verification.zig" },
+        }) |probe| {
+            const exe = b.addExecutable(.{ .name = probe[0], .root_module = b.createModule(.{
+                .root_source_file = b.path(probe[1]),
+                .target = target,
+                .optimize = optimize,
+                .imports = &.{
+                    .{ .name = "matrix", .module = matrix },
+                    .{ .name = "matrix_sqlite", .module = sqlite },
+                    .{ .name = "matrix_crypto", .module = matrix_crypto },
+                },
+            }) });
+            check.dependOn(&exe.step);
+            integration.addFileArg(test_files.addCopyFile(exe.getEmittedBin(), probe[0]));
+        }
         b.step("test-integration-crypto", "Check E2EE exchange against disposable Synapse and PostgreSQL").dependOn(&integration.step);
     }
 }

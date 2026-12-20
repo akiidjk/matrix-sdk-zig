@@ -1,6 +1,7 @@
 #!/bin/sh
 set -eu
-probe=$(realpath "$1")
+# The build passes absolute or cache-relative probe paths, so resolve them before leaving the directory.
+root=$PWD
 cd "$(dirname "$0")"
 run_id=$(openssl rand -hex 8)
 export COMPOSE_PROJECT_NAME="matrix-crypto-test-$run_id"
@@ -17,4 +18,7 @@ alice_password=$(openssl rand -hex 32)
 printf '%s\n' "$alice_password" | register alice
 bob_password=$(openssl rand -hex 32)
 printf '%s\n' "$bob_password" | register bob
-printf '%s\n' "$alice_password" "$bob_password" | "$probe" "http://$address"
+for probe in "$@"; do
+    case $probe in /*) ;; *) probe=$root/$probe ;; esac
+    printf '%s\n' "$alice_password" "$bob_password" | "$probe" "http://$address"
+done

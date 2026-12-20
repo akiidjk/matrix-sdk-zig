@@ -8,6 +8,7 @@ const Client = @This();
 const matrix = @import("matrix");
 const Machine = @import("Machine.zig").Machine;
 const endpoints = @import("endpoints.zig");
+const verification = @import("verification.zig");
 
 machine: *Machine,
 mutex: std.Io.Mutex = .init,
@@ -43,11 +44,14 @@ pub const FlushFailure = struct {
         invalid_request,
         /// `session.user_id` or `session.device_id` does not match the open `Machine`.
         session_mismatch,
+        /// The server answered 200 but listed rejected signatures. Owned response JSON. The
+        /// request is acknowledged, because repeating it cannot succeed.
+        signatures_rejected: []u8,
 
         pub fn deinit(self: *Reason, allocator: std.mem.Allocator) void {
             switch (self.*) {
                 .http => |*failure| failure.deinit(),
-                .unsupported_request => |name| allocator.free(name),
+                .unsupported_request, .signatures_rejected => |text| allocator.free(text),
                 .invalid_request, .session_mismatch => {},
             }
             self.* = undefined;
@@ -130,7 +134,7 @@ pub const FlushError = error{ Canceled, ConcurrencyUnavailable, OutOfMemory } ||
 pub const SendError = error{ Canceled, ConcurrencyUnavailable, OutOfMemory } || Machine.Error;
 pub const DecryptError = error{OutOfMemory} || Machine.Error;
 
-const OutgoingRequest = struct {
+pub const OutgoingRequest = struct {
     id: []const u8,
     kind: []const u8,
     body: std.json.Value,
@@ -138,6 +142,15 @@ const OutgoingRequest = struct {
     room_id: ?[]const u8 = null,
     version: ?[]const u8 = null,
 };
+
+pub const bootstrapCrossSigning = verification.bootstrapCrossSigning;
+pub const setDeviceTrust = verification.setDeviceTrustLocked;
+pub const setUserTrust = verification.setUserTrustLocked;
+pub const requestVerification = verification.requestVerificationLocked;
+pub const sendRoomVerificationRequest = verification.sendRoomVerificationRequest;
+pub const receiveRoomVerificationEvent = verification.receiveRoomVerificationEventLocked;
+pub const verificationState = verification.verificationStateLocked;
+pub const verificationAction = verification.verificationActionLocked;
 
 /// Borrows `machine`; caller owns its lifetime and shutdown.
 pub fn init(machine: *Machine) Client {
@@ -188,6 +201,8 @@ pub fn processSyncChanges(
 /// Validates that `session` matches the open `Machine`'s user ID and device ID before any network I/O.
 /// A request is acknowledged via `markRequestAsSent` only after a valid HTTP 200 JSON object response.
 /// Failed requests remain pending in the machine for retry after caller action (e.g. token refresh).
+/// Room messages (in-room verification) go out encrypted unless the server confirms that the room
+/// is not encrypted.
 /// Unsupported request kinds return `.failed` with `.unsupported_request` without acknowledging.
 pub fn flushOutgoingRequests(
     self: *Client,
@@ -198,22 +213,33 @@ pub fn flushOutgoingRequests(
     options: RequestOptions,
 ) FlushError!FlushOutcome {
     const deadline = options.timeout.toDeadline(io);
-    self.acquire(io, deadline) catch |err| switch (err) {
-        error.Canceled => return error.Canceled,
-        error.Timeout => return .{ .failed = try timeoutFlushFailure(allocator, 0) },
-    };
+    if (try self.begin(io, allocator, session, deadline)) |failure| return .{ .failed = failure };
     defer self.release(io);
+    return self.flushOutgoingRequestsLocked(io, allocator, http, session, deadline, options.max_body_bytes, .send);
+}
 
-    if (isDeadlineExpired(io, deadline)) return .{ .failed = try timeoutFlushFailure(allocator, 0) };
-    if (!try self.sessionMatchesMachine(allocator, session)) {
-        return .{ .failed = .{
-            .sent_count = 0,
-            .request_id = try allocator.dupe(u8, ""),
-            .kind = null,
-            .reason = .session_mismatch,
-        } };
-    }
-    return self.flushOutgoingRequestsLocked(io, allocator, http, session, deadline, options.max_body_bytes);
+/// Sends a request array from `setDeviceTrust`, `setUserTrust`, `requestVerification`,
+/// `verificationAction` or a `Machine` function, like `flushOutgoingRequests`. The machine hands
+/// such requests out once, so keep `requests_json` and repeat this call until it returns
+/// `.flushed`. Transaction IDs make repeated sends idempotent.
+pub fn sendRequests(
+    self: *Client,
+    io: std.Io,
+    allocator: std.mem.Allocator,
+    http: *matrix.HttpClient,
+    session: *const matrix.auth.Session,
+    requests_json: []const u8,
+    options: RequestOptions,
+) FlushError!FlushOutcome {
+    const deadline = options.timeout.toDeadline(io);
+    if (try self.begin(io, allocator, session, deadline)) |failure| return .{ .failed = failure };
+    defer self.release(io);
+    var sent_count: usize = 0;
+    if (try self.dispatchRequestListWithCount(io, allocator, http, session, requests_json, .{
+        .max_body_bytes = options.max_body_bytes,
+        .timeout = deadline,
+    }, .send, &sent_count)) |failure| return .{ .failed = failure };
+    return .{ .flushed = sent_count };
 }
 
 /// Encrypts and sends an `m.room.message` (`msgtype: m.text`) event without ever falling back to plaintext.
@@ -284,27 +310,65 @@ pub fn sendEncryptedEvent(
         return .{ .failed = .session_mismatch };
     }
 
+    const locked_options: SendOptions = .{ .max_body_bytes = options.max_body_bytes, .timeout = deadline, .retry = options.retry };
+    return switch (try endpoints.roomEncryption(http, allocator, session, room_id, getOptions(locked_options))) {
+        .failed => |reason| .{ .failed = .{ .http = reason } },
+        .encrypted => |settings| self.sendEncryptedLocked(io, allocator, http, session, room_id, event_type, txn_id, content_json, settings, locked_options),
+    };
+}
+
+/// Sends an event the backend asked for: encrypted if the room is, as is only after the server
+/// confirms that it is not. Requires the lock; `options.timeout` is the deadline.
+pub fn sendRoomEventLocked(
+    self: *Client,
+    io: std.Io,
+    allocator: std.mem.Allocator,
+    http: *matrix.HttpClient,
+    session: *const matrix.auth.Session,
+    room_id: []const u8,
+    event_type: []const u8,
+    txn_id: []const u8,
+    content_json: []const u8,
+    options: SendOptions,
+) SendError!SendOutcome {
+    switch (try endpoints.roomEncryption(http, allocator, session, room_id, getOptions(options))) {
+        .encrypted => |settings| return self.sendEncryptedLocked(io, allocator, http, session, room_id, event_type, txn_id, content_json, settings, options),
+        .failed => |reason| if (reason != .not_encrypted) return .{ .failed = .{ .http = reason } },
+    }
+    return switch (try endpoints.sendRoomEvent(http, allocator, session, room_id, event_type, txn_id, content_json, .{
+        .max_body_bytes = options.max_body_bytes,
+        .timeout = options.timeout,
+    })) {
+        .sent => |event_id| .{ .sent = event_id },
+        .failed => |reason| .{ .failed = .{ .http = reason } },
+    };
+}
+
+fn getOptions(options: SendOptions) endpoints.GetOptions {
+    return .{ .max_body_bytes = options.max_body_bytes, .timeout = options.timeout, .retry = options.retry };
+}
+
+fn sendEncryptedLocked(
+    self: *Client,
+    io: std.Io,
+    allocator: std.mem.Allocator,
+    http: *matrix.HttpClient,
+    session: *const matrix.auth.Session,
+    room_id: []const u8,
+    event_type: []const u8,
+    txn_id: []const u8,
+    content_json: []const u8,
+    encryption: endpoints.RoomEncryption,
+    options: SendOptions,
+) SendError!SendOutcome {
+    const deadline = options.timeout;
     const http_opts: endpoints.Options = .{
         .max_body_bytes = options.max_body_bytes,
         .timeout = deadline,
     };
-    const get_opts: endpoints.GetOptions = .{
-        .max_body_bytes = options.max_body_bytes,
-        .timeout = deadline,
-        .retry = options.retry,
-    };
-
-    const enc_out = try endpoints.roomEncryption(http, allocator, session, room_id, get_opts);
-    const enc_settings: Machine.EncryptionSettings = switch (enc_out) {
-        .failed => |reason| return .{ .failed = .{ .http = reason } },
-        .encrypted => |settings| .{
-            .rotation_period_ms = settings.rotation_period_ms,
-            .rotation_period_msgs = settings.rotation_period_msgs,
-        },
-    };
     if (isDeadlineExpired(io, deadline)) return .{ .failed = .{ .http = .{ .transport = .timeout } } };
 
-    const joined_out = try endpoints.joinedMembers(http, allocator, session, room_id, get_opts);
+    const joined_out = try endpoints.joinedMembers(http, allocator, session, room_id, getOptions(options));
     var members = switch (joined_out) {
         .failed => |reason| return .{ .failed = .{ .http = reason } },
         .joined => |m| m,
@@ -320,7 +384,8 @@ pub fn sendEncryptedEvent(
 
     try self.machine.updateTrackedUsers(users_json);
 
-    const flush_out = try self.flushOutgoingRequestsLocked(io, allocator, http, session, deadline, options.max_body_bytes);
+    // Queued room messages wait for the next flush: sending one here could recurse.
+    const flush_out = try self.flushOutgoingRequestsLocked(io, allocator, http, session, deadline, options.max_body_bytes, .skip);
     switch (flush_out) {
         .flushed => {},
         .failed => |failure| return .{ .failed = .{ .flush = failure } },
@@ -334,7 +399,10 @@ pub fn sendEncryptedEvent(
     }
     if (isDeadlineExpired(io, deadline)) return .{ .failed = .{ .http = .{ .transport = .timeout } } };
 
-    const share_json = try self.machine.shareRoomKeyWithSettings(allocator, room_id, users_json, enc_settings);
+    const share_json = try self.machine.shareRoomKeyWithSettings(allocator, room_id, users_json, .{
+        .rotation_period_ms = encryption.rotation_period_ms,
+        .rotation_period_msgs = encryption.rotation_period_msgs,
+    });
     defer allocator.free(share_json);
     if (try self.dispatchRequestList(io, allocator, http, session, share_json, http_opts)) |failure| {
         return .{ .failed = .{ .flush = failure } };
@@ -383,7 +451,33 @@ pub fn decryptRoomEvent(
     };
 }
 
-fn acquire(self: *Client, io: std.Io, deadline: std.Io.Timeout) (std.Io.Cancelable || std.Io.Timeout.Error)!void {
+/// Takes the lock for a network operation. Returns null with the lock held, or the failure
+/// without it.
+pub fn begin(
+    self: *Client,
+    io: std.Io,
+    allocator: std.mem.Allocator,
+    session: *const matrix.auth.Session,
+    deadline: std.Io.Timeout,
+) (error{ Canceled, OutOfMemory } || Machine.Error)!?FlushFailure {
+    self.acquire(io, deadline) catch |err| switch (err) {
+        error.Canceled => return error.Canceled,
+        error.Timeout => return try timeoutFlushFailure(allocator, 0),
+    };
+    var keep = false;
+    defer if (!keep) self.release(io);
+    if (isDeadlineExpired(io, deadline)) return try timeoutFlushFailure(allocator, 0);
+    if (!try self.sessionMatchesMachine(allocator, session)) return .{
+        .sent_count = 0,
+        .request_id = try allocator.dupe(u8, ""),
+        .kind = null,
+        .reason = .session_mismatch,
+    };
+    keep = true;
+    return null;
+}
+
+pub fn acquire(self: *Client, io: std.Io, deadline: std.Io.Timeout) (std.Io.Cancelable || std.Io.Timeout.Error)!void {
     try self.mutex.lock(io);
     defer self.mutex.unlock(io);
     while (self.busy) {
@@ -392,7 +486,7 @@ fn acquire(self: *Client, io: std.Io, deadline: std.Io.Timeout) (std.Io.Cancelab
     self.busy = true;
 }
 
-fn release(self: *Client, io: std.Io) void {
+pub fn release(self: *Client, io: std.Io) void {
     self.mutex.lockUncancelable(io);
     self.busy = false;
     self.cond.signal(io);
@@ -427,7 +521,10 @@ fn containsString(haystack: []const []u8, needle: []const u8) bool {
     return false;
 }
 
-fn flushOutgoingRequestsLocked(
+const RoomMessages = enum { send, skip };
+
+/// Requires the lock.
+pub fn flushOutgoingRequestsLocked(
     self: *Client,
     io: std.Io,
     allocator: std.mem.Allocator,
@@ -435,6 +532,7 @@ fn flushOutgoingRequestsLocked(
     session: *const matrix.auth.Session,
     deadline: std.Io.Timeout,
     max_body_bytes: usize,
+    room_messages: RoomMessages,
 ) FlushError!FlushOutcome {
     const requests_json = try self.machine.outgoingRequests(allocator);
     defer allocator.free(requests_json);
@@ -443,7 +541,7 @@ fn flushOutgoingRequestsLocked(
     if (try self.dispatchRequestListWithCount(io, allocator, http, session, requests_json, .{
         .max_body_bytes = max_body_bytes,
         .timeout = deadline,
-    }, &sent_count)) |failure| {
+    }, room_messages, &sent_count)) |failure| {
         return .{ .failed = failure };
     }
     return .{ .flushed = sent_count };
@@ -459,7 +557,7 @@ fn dispatchRequestList(
     http_opts: endpoints.Options,
 ) FlushError!?FlushFailure {
     var sent_count: usize = 0;
-    return self.dispatchRequestListWithCount(io, allocator, http, session, requests_json, http_opts, &sent_count);
+    return self.dispatchRequestListWithCount(io, allocator, http, session, requests_json, http_opts, .skip, &sent_count);
 }
 
 fn dispatchRequestListWithCount(
@@ -470,6 +568,7 @@ fn dispatchRequestListWithCount(
     session: *const matrix.auth.Session,
     requests_json: []const u8,
     http_opts: endpoints.Options,
+    room_messages: RoomMessages,
     sent_count: *usize,
 ) FlushError!?FlushFailure {
     const parsed = std.json.parseFromSlice([]const OutgoingRequest, allocator, requests_json, .{
@@ -481,71 +580,108 @@ fn dispatchRequestListWithCount(
     defer parsed.deinit();
 
     for (parsed.value) |req| {
-        if (isDeadlineExpired(io, http_opts.timeout)) {
-            return try timeoutFlushFailure(allocator, sent_count.*);
-        }
-        const kind = std.meta.stringToEnum(Machine.RequestKind, req.kind) orelse {
-            const id_copy = try allocator.dupe(u8, req.id);
-            errdefer allocator.free(id_copy);
-            const kind_copy = try allocator.dupe(u8, req.kind);
-            return .{
-                .sent_count = sent_count.*,
-                .request_id = id_copy,
-                .kind = null,
-                .reason = .{ .unsupported_request = kind_copy },
-            };
-        };
-
-        const body_json = try std.json.Stringify.valueAlloc(allocator, req.body, .{});
-        defer allocator.free(body_json);
-
-        var outcome: endpoints.JsonOutcome = switch (kind) {
-            .keys_upload => try endpoints.uploadKeys(http, allocator, session, body_json, http_opts),
-            .keys_query => try endpoints.queryKeys(http, allocator, session, body_json, http_opts),
-            .keys_claim => try endpoints.claimKeys(http, allocator, session, body_json, http_opts),
-            .to_device => blk: {
-                const event_type = req.event_type orelse {
-                    return .{
-                        .sent_count = sent_count.*,
-                        .request_id = try allocator.dupe(u8, req.id),
-                        .kind = kind,
-                        .reason = .invalid_request,
-                    };
-                };
-                break :blk try endpoints.sendToDevice(http, allocator, session, event_type, req.id, body_json, http_opts);
-            },
-            .signature_upload, .room_message, .keys_backup => {
-                const id_copy = try allocator.dupe(u8, req.id);
-                errdefer allocator.free(id_copy);
-                const kind_copy = try allocator.dupe(u8, req.kind);
-                return .{
-                    .sent_count = sent_count.*,
-                    .request_id = id_copy,
-                    .kind = kind,
-                    .reason = .{ .unsupported_request = kind_copy },
-                };
-            },
-        };
-        defer outcome.deinit(allocator);
-
-        switch (outcome) {
-            .failed => |reason| {
-                const id_copy = try allocator.dupe(u8, req.id);
-                outcome = .{ .ok = &.{} }; // Ownership moved to returned failure.
-                return .{
-                    .sent_count = sent_count.*,
-                    .request_id = id_copy,
-                    .kind = kind,
-                    .reason = .{ .http = reason },
-                };
-            },
-            .ok => |resp_json| {
-                try self.machine.markRequestAsSent(req.id, kind, resp_json);
-                sent_count.* += 1;
-            },
-        }
+        if (room_messages == .skip and std.mem.eql(u8, req.kind, @tagName(Machine.RequestKind.room_message))) continue;
+        if (try self.dispatchRequest(io, allocator, http, session, req, http_opts, sent_count)) |failure| return failure;
     }
     return null;
+}
+
+/// Sends one request and acknowledges it. Requires the lock; `http_opts.timeout` is the deadline.
+pub fn dispatchRequest(
+    self: *Client,
+    io: std.Io,
+    allocator: std.mem.Allocator,
+    http: *matrix.HttpClient,
+    session: *const matrix.auth.Session,
+    req: OutgoingRequest,
+    http_opts: endpoints.Options,
+    sent_count: *usize,
+) FlushError!?FlushFailure {
+    if (isDeadlineExpired(io, http_opts.timeout)) return try timeoutFlushFailure(allocator, sent_count.*);
+
+    const request_id = try allocator.dupe(u8, req.id);
+    var failed = false;
+    defer if (!failed) allocator.free(request_id);
+    var failure: FlushFailure = .{
+        .sent_count = sent_count.*,
+        .request_id = request_id,
+        .kind = std.meta.stringToEnum(Machine.RequestKind, req.kind),
+        .reason = .invalid_request,
+    };
+    const kind = failure.kind orelse {
+        failure.reason = .{ .unsupported_request = try allocator.dupe(u8, req.kind) };
+        failed = true;
+        return failure;
+    };
+
+    const body_json = try std.json.Stringify.valueAlloc(allocator, req.body, .{});
+    defer allocator.free(body_json);
+
+    var outcome: endpoints.JsonOutcome = switch (kind) {
+        .keys_upload => try endpoints.uploadKeys(http, allocator, session, body_json, http_opts),
+        .keys_query => try endpoints.queryKeys(http, allocator, session, body_json, http_opts),
+        .keys_claim => try endpoints.claimKeys(http, allocator, session, body_json, http_opts),
+        .signature_upload => try endpoints.uploadSignatures(http, allocator, session, body_json, http_opts),
+        .to_device => blk: {
+            const event_type = req.event_type orelse {
+                failed = true;
+                return failure;
+            };
+            break :blk try endpoints.sendToDevice(http, allocator, session, event_type, req.id, body_json, http_opts);
+        },
+        .room_message => blk: {
+            const event_type = req.event_type orelse "";
+            const room_id = req.room_id orelse "";
+            const sent = try self.sendRoomEventLocked(io, allocator, http, session, room_id, event_type, req.id, body_json, .{
+                .max_body_bytes = http_opts.max_body_bytes,
+                .timeout = http_opts.timeout,
+            });
+            switch (sent) {
+                .sent => |event_id| {
+                    defer allocator.free(event_id);
+                    break :blk .{ .ok = try std.json.Stringify.valueAlloc(allocator, .{ .event_id = event_id }, .{}) };
+                },
+                .failed => |reason| switch (reason) {
+                    .http => |http_failure| break :blk .{ .failed = http_failure },
+                    // A key request needed to encrypt this message failed.
+                    .flush => |prerequisite| {
+                        var owned = prerequisite;
+                        owned.sent_count = sent_count.*;
+                        return owned;
+                    },
+                    .invalid_request, .session_mismatch, .invalid_membership => {
+                        failed = true;
+                        return failure;
+                    },
+                },
+            }
+        },
+        .keys_backup, .signing_keys_upload => {
+            failure.reason = .{ .unsupported_request = try allocator.dupe(u8, req.kind) };
+            failed = true;
+            return failure;
+        },
+    };
+    defer outcome.deinit(allocator);
+
+    const response_json = switch (outcome) {
+        .ok => |body| body,
+        .failed => |reason| {
+            failure.reason = .{ .http = reason };
+            failed = true;
+            outcome = .{ .ok = &.{} }; // Ownership moved to returned failure.
+            return failure;
+        },
+    };
+    const rejected = kind == .signature_upload and try endpoints.hasSignatureFailures(allocator, response_json);
+    try self.machine.markRequestAsSent(req.id, kind, response_json);
+    sent_count.* += 1;
+    if (!rejected) return null;
+    failure.sent_count = sent_count.*;
+    failure.reason = .{ .signatures_rejected = response_json };
+    failed = true;
+    outcome = .{ .ok = &.{} }; // Ownership moved to returned failure.
+    return failure;
 }
 
 fn encodeRawEvents(allocator: std.mem.Allocator, events: []const matrix.sync.RawEvent) std.mem.Allocator.Error![]u8 {

@@ -1,0 +1,1044 @@
+const std = @import("std");
+const matrix = @import("matrix");
+const crypto = @import("matrix_crypto");
+const TestServer = @import("support/TestServer.zig");
+const oom = @import("support/oom.zig");
+const Value = std.json.Value;
+const Phase = crypto.verification.State.Phase;
+const allocator = std.testing.allocator;
+
+const alice = "@alice:example.org";
+const bob = "@bob:example.org";
+const room_id = "!room:example.org";
+const room_path = "/_matrix/client/v3/rooms/%21room%3Aexample.org";
+const password = "synthetic-uia-password";
+
+/// A loopback homeserver that stores device keys, cross-signing keys and signatures.
+const Hub = struct {
+    server: TestServer = undefined,
+    arena: std.heap.ArenaAllocator,
+    devices: std.ArrayList(DeviceEntry) = .empty,
+    identities: std.StringArrayHashMapUnmanaged(std.json.ObjectMap) = .empty,
+    to_device: std.ArrayList(struct { device: []const u8, event: Value }) = .empty,
+    room_events: std.ArrayList(Value) = .empty,
+    room_encrypted: bool = false,
+    reject_signatures: bool = false,
+    fail_signatures: bool = false,
+    signature_uploads: usize = 0,
+    signing_uploads: usize = 0,
+
+    const DeviceEntry = struct { user: []const u8, device: []const u8, keys: Value, one_time_keys: std.json.ObjectMap = .empty };
+
+    fn start(self: *Hub) !void {
+        self.* = .{ .arena = .init(allocator) };
+        try self.server.start(std.testing.io, handle);
+    }
+
+    fn deinit(self: *Hub) void {
+        self.server.deinit();
+        self.arena.deinit();
+    }
+
+    fn handle(_: std.Io, target: []const u8, w: *std.Io.Writer, server: *TestServer) !bool {
+        const self: *Hub = @fieldParentPtr("server", server);
+        const a = self.arena.allocator();
+        const token = server.lastHeader("authorization") orelse return error.MissingToken;
+        const device = try a.dupe(u8, token["Bearer tok-".len..]);
+        const user = if (std.mem.startsWith(u8, device, "ALICE")) alice else bob;
+        const body: Value = if (server.lastBody().len == 0) .null else try parse(a, server.lastBody());
+
+        const client = "/_matrix/client/v3/";
+        if (!std.mem.startsWith(u8, target, client)) return error.UnexpectedTarget;
+        const path = target[client.len..];
+        if (std.mem.eql(u8, path, "keys/upload")) return self.upload(w, user, device, body);
+        if (std.mem.eql(u8, path, "keys/query")) return self.query(w, body);
+        if (std.mem.eql(u8, path, "keys/claim")) return self.claim(w, body);
+        if (std.mem.eql(u8, path, "keys/device_signing/upload")) return self.uploadIdentity(w, user, body);
+        if (std.mem.eql(u8, path, "keys/signatures/upload")) return self.uploadSignatures(w, body);
+        if (std.mem.startsWith(u8, path, "sendToDevice/")) {
+            var parts = std.mem.splitScalar(u8, path, '/');
+            _ = parts.next();
+            const event_type = try a.dupe(u8, parts.next().?);
+            var users = body.object.get("messages").?.object.iterator();
+            while (users.next()) |recipient| {
+                var contents = recipient.value_ptr.object.iterator();
+                while (contents.next()) |content| try self.to_device.append(a, .{
+                    .device = content.key_ptr.*,
+                    .event = try toValue(a, .{ .sender = user, .type = event_type, .content = content.value_ptr.* }),
+                });
+            }
+            return TestServer.replyJson(w, "200 OK", "{}");
+        }
+        if (std.mem.eql(u8, target, room_path ++ "/state/m.room.encryption/")) {
+            return if (self.room_encrypted)
+                TestServer.replyJson(w, "200 OK", "{\"algorithm\":\"m.megolm.v1.aes-sha2\"}")
+            else
+                TestServer.replyJson(w, "404 Not Found", "{\"errcode\":\"M_NOT_FOUND\",\"error\":\"none\"}");
+        }
+        if (std.mem.eql(u8, target, room_path ++ "/joined_members")) {
+            return TestServer.replyJson(w, "200 OK", "{\"joined\":{\"" ++ alice ++ "\":{},\"" ++ bob ++ "\":{}}}");
+        }
+        if (std.mem.startsWith(u8, target, room_path ++ "/send/")) {
+            var parts = std.mem.splitScalar(u8, target[room_path.len + "/send/".len ..], '/');
+            const event_id = try std.fmt.allocPrint(a, "$event-{d}:example.org", .{self.room_events.items.len});
+            try self.room_events.append(a, try toValue(a, .{
+                .type = try a.dupe(u8, parts.next().?),
+                .sender = user,
+                .event_id = event_id,
+                .origin_server_ts = std.Io.Clock.real.now(std.testing.io).toMilliseconds(),
+                .content = body,
+            }));
+            return reply(a, w, .{ .event_id = event_id });
+        }
+        return error.UnexpectedTarget;
+    }
+
+    fn upload(self: *Hub, w: *std.Io.Writer, user: []const u8, device: []const u8, body: Value) !bool {
+        const a = self.arena.allocator();
+        if (body.object.get("device_keys")) |keys| try self.devices.append(a, .{ .user = user, .device = device, .keys = keys });
+        const entry = self.find(device).?;
+        if (body.object.get("one_time_keys")) |keys| {
+            var it = keys.object.iterator();
+            while (it.next()) |key| try entry.one_time_keys.put(a, key.key_ptr.*, key.value_ptr.*);
+        }
+        return reply(a, w, .{ .one_time_key_counts = .{ .signed_curve25519 = entry.one_time_keys.count() } });
+    }
+
+    fn query(self: *Hub, w: *std.Io.Writer, body: Value) !bool {
+        const a = self.arena.allocator();
+        var device_keys: std.json.ObjectMap = .empty;
+        var out: std.json.ObjectMap = .empty;
+        for (body.object.get("device_keys").?.object.keys()) |user| {
+            var devices: std.json.ObjectMap = .empty;
+            for (self.devices.items) |entry| {
+                if (std.mem.eql(u8, entry.user, user)) try devices.put(a, entry.device, entry.keys);
+            }
+            try device_keys.put(a, user, .{ .object = devices });
+            const identity = self.identities.get(user) orelse continue;
+            for ([_][2][]const u8{ .{ "master_key", "master_keys" }, .{ "self_signing_key", "self_signing_keys" }, .{ "user_signing_key", "user_signing_keys" } }) |names| {
+                const gop = try out.getOrPut(a, names[1]);
+                if (!gop.found_existing) gop.value_ptr.* = .{ .object = .empty };
+                try gop.value_ptr.object.put(a, user, identity.get(names[0]).?);
+            }
+        }
+        try out.put(a, "device_keys", .{ .object = device_keys });
+        return reply(a, w, Value{ .object = out });
+    }
+
+    fn claim(self: *Hub, w: *std.Io.Writer, body: Value) !bool {
+        const a = self.arena.allocator();
+        var out: std.json.ObjectMap = .empty;
+        var users = body.object.get("one_time_keys").?.object.iterator();
+        while (users.next()) |user| {
+            var devices: std.json.ObjectMap = .empty;
+            for (user.value_ptr.object.keys()) |device| {
+                const entry = self.find(device) orelse continue;
+                const key = entry.one_time_keys.pop() orelse continue;
+                var claimed: std.json.ObjectMap = .empty;
+                try claimed.put(a, key.key, key.value);
+                try devices.put(a, device, .{ .object = claimed });
+            }
+            try out.put(a, user.key_ptr.*, .{ .object = devices });
+        }
+        return reply(a, w, .{ .one_time_keys = Value{ .object = out } });
+    }
+
+    /// Like MSC3967: asks for the password only when the upload replaces an identity.
+    fn uploadIdentity(self: *Hub, w: *std.Io.Writer, user: []const u8, body: Value) !bool {
+        const a = self.arena.allocator();
+        self.signing_uploads += 1;
+        if (self.identities.get(user)) |current| {
+            const same = std.mem.eql(u8, try firstKey(current.get("master_key").?), try firstKey(body.object.get("master_key").?));
+            if (same) return TestServer.replyJson(w, "200 OK", "{}");
+            const challenge = "\"flows\":[{\"stages\":[\"m.login.password\"]}],\"params\":{},\"session\":\"uia-1\"}";
+            const auth = body.object.get("auth") orelse return TestServer.replyJson(w, "401 Unauthorized", "{" ++ challenge);
+            try std.testing.expectEqualStrings("m.login.password", auth.object.get("type").?.string);
+            try std.testing.expectEqualStrings("uia-1", auth.object.get("session").?.string);
+            try std.testing.expectEqualStrings(user, auth.object.get("identifier").?.object.get("user").?.string);
+            if (!std.mem.eql(u8, password, auth.object.get("password").?.string)) {
+                return TestServer.replyJson(w, "401 Unauthorized", "{\"errcode\":\"M_FORBIDDEN\",\"error\":\"Invalid password\"," ++ challenge);
+            }
+        }
+        var identity = body.object;
+        _ = identity.orderedRemove("auth");
+        try self.identities.put(a, user, identity);
+        return TestServer.replyJson(w, "200 OK", "{}");
+    }
+
+    fn uploadSignatures(self: *Hub, w: *std.Io.Writer, body: Value) !bool {
+        if (self.fail_signatures) return TestServer.replyJson(w, "500 Internal Server Error", "{\"errcode\":\"M_UNKNOWN\",\"error\":\"synthetic\"}");
+        if (self.reject_signatures) return TestServer.replyJson(w, "200 OK", "{\"failures\":{\"" ++ alice ++ "\":{\"ALICE\":{\"errcode\":\"M_INVALID_SIGNATURE\",\"error\":\"synthetic\"}}}}");
+        self.signature_uploads += 1;
+        var users = body.object.iterator();
+        while (users.next()) |user| {
+            var objects = user.value_ptr.object.iterator();
+            while (objects.next()) |object| {
+                const target: *Value = if (self.find(object.key_ptr.*)) |entry|
+                    &entry.keys
+                else
+                    self.identities.getPtr(user.key_ptr.*).?.getPtr("master_key").?;
+                try self.merge(target, object.value_ptr.*);
+            }
+        }
+        return TestServer.replyJson(w, "200 OK", "{\"failures\":{}}");
+    }
+
+    fn merge(self: *Hub, target: *Value, source: Value) !void {
+        const a = self.arena.allocator();
+        const gop = try target.object.getOrPut(a, "signatures");
+        if (!gop.found_existing) gop.value_ptr.* = .{ .object = .empty };
+        var signers = source.object.get("signatures").?.object.iterator();
+        while (signers.next()) |signer| {
+            const merged = try gop.value_ptr.object.getOrPut(a, signer.key_ptr.*);
+            if (!merged.found_existing) merged.value_ptr.* = .{ .object = .empty };
+            var signatures = signer.value_ptr.object.iterator();
+            while (signatures.next()) |s| try merged.value_ptr.object.put(a, s.key_ptr.*, s.value_ptr.*);
+        }
+    }
+
+    fn find(self: *Hub, device: []const u8) ?*DeviceEntry {
+        for (self.devices.items) |*entry| if (std.mem.eql(u8, entry.device, device)) return entry;
+        return null;
+    }
+};
+
+const Party = struct {
+    hub: *Hub,
+    http: *matrix.HttpClient,
+    machine: *crypto.Machine,
+    client: crypto.Client,
+    session: matrix.auth.Session,
+    room_position: usize = 0,
+
+    fn init(hub: *Hub, http: *matrix.HttpClient, user: []const u8, device: []const u8) !Party {
+        var url: [64]u8 = undefined;
+        var token: [32]u8 = undefined;
+        var session = try matrix.auth.Session.init(allocator, .{
+            .base_url = try hub.server.url(&url, ""),
+            .scheme_policy = .allow_loopback_http,
+            .user_id = user,
+            .access_token = try std.fmt.bufPrint(&token, "tok-{s}", .{device}),
+            .device_id = device,
+        });
+        errdefer session.deinit(allocator);
+        const machine = try crypto.Machine.openMemory(user, device);
+        return .{ .hub = hub, .http = http, .machine = machine, .client = .init(machine), .session = session };
+    }
+
+    fn deinit(self: *Party) void {
+        self.machine.deinit() catch @panic("crypto shutdown failed");
+        self.session.deinit(allocator);
+    }
+
+    fn bootstrap(self: *Party, options: crypto.verification.BootstrapOptions) !crypto.verification.BootstrapOutcome {
+        return self.client.bootstrapCrossSigning(std.testing.io, allocator, self.http, &self.session, options);
+    }
+
+    fn expectBootstrapped(self: *Party) !void {
+        var outcome = try self.bootstrap(.{});
+        defer outcome.deinit(allocator);
+        try std.testing.expect(outcome == .uploaded);
+    }
+
+    fn send(self: *Party, requests_json: []u8) !void {
+        defer allocator.free(requests_json);
+        var outcome = try self.client.sendRequests(std.testing.io, allocator, self.http, &self.session, requests_json, .{});
+        defer outcome.deinit(allocator);
+        try std.testing.expect(outcome == .flushed);
+    }
+
+    /// Receives to-device messages, marks both users' devices as changed, and flushes.
+    fn sync(self: *Party) !void {
+        var arena = std.heap.ArenaAllocator.init(allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        var events: std.ArrayList(Value) = .empty;
+        var index: usize = 0;
+        while (index < self.hub.to_device.items.len) {
+            if (std.mem.eql(u8, self.hub.to_device.items[index].device, self.session.device_id.?)) {
+                try events.append(a, self.hub.to_device.orderedRemove(index).event);
+            } else index += 1;
+        }
+        const batch = try stringify(a, .{
+            .next_batch = "s1",
+            .to_device = .{ .events = events.items },
+            .device_lists = .{ .changed = [_][]const u8{ alice, bob }, .left = [_][]const u8{} },
+            .device_one_time_keys_count = .{ .signed_curve25519 = 50 },
+        });
+        const doc = try matrix.sync.parseBatch(allocator, batch);
+        defer doc.deinit();
+        allocator.free(try self.client.processSyncChanges(std.testing.io, allocator, &doc.value));
+        try self.flush();
+    }
+
+    /// Passes new room events, decrypted if needed, to the verification machine, and flushes.
+    fn syncRoom(self: *Party) !void {
+        var arena = std.heap.ArenaAllocator.init(allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        while (self.room_position < self.hub.room_events.items.len) : (self.room_position += 1) {
+            const event = self.hub.room_events.items[self.room_position];
+            const json = try stringify(a, event);
+            if (std.mem.eql(u8, event.object.get("type").?.string, "m.room.encrypted")) {
+                // A sender has no key to decrypt its own event in this setup.
+                if (std.mem.eql(u8, event.object.get("sender").?.string, self.session.user_id)) continue;
+                var decrypted = try self.client.decryptRoomEvent(allocator, room_id, .{ .bytes = json });
+                defer decrypted.deinit(allocator);
+                try self.client.receiveRoomVerificationEvent(std.testing.io, room_id, try stringify(a, decrypted.event));
+            } else try self.client.receiveRoomVerificationEvent(std.testing.io, room_id, json);
+        }
+        try self.flush();
+    }
+
+    fn flush(self: *Party) !void {
+        var outcome = try self.client.flushOutgoingRequests(std.testing.io, allocator, self.http, &self.session, .{});
+        defer outcome.deinit(allocator);
+        try std.testing.expect(outcome == .flushed);
+    }
+
+    fn act(self: *Party, user: []const u8, flow: []const u8, action: crypto.verification.Action) !void {
+        try self.send(try self.client.verificationAction(std.testing.io, allocator, user, flow, action));
+    }
+
+    fn expectPhase(self: *Party, user: []const u8, flow: []const u8, phase: Phase) !void {
+        const state = try self.client.verificationState(std.testing.io, allocator, user, flow);
+        defer state.deinit();
+        try std.testing.expectEqual(phase, (state.value orelse return error.UnknownFlow).phase);
+    }
+
+    fn masterKey(self: *Party, a: std.mem.Allocator, user: []const u8) ![]const u8 {
+        const identity = try self.machine.userIdentity(allocator, user);
+        defer identity.deinit();
+        return a.dupe(u8, (identity.value orelse return error.UnknownIdentity).master_key.?);
+    }
+
+    fn trustOf(self: *Party, devices: *?std.json.Parsed([]const crypto.verification.Device), user: []const u8, id: []const u8) !crypto.verification.Device {
+        if (devices.*) |old| old.deinit();
+        devices.* = null;
+        devices.* = try self.machine.userDevices(allocator, user);
+        for (devices.*.?.value) |entry| if (std.mem.eql(u8, entry.device_id, id)) return entry;
+        return error.UnknownDevice;
+    }
+};
+
+fn parse(a: std.mem.Allocator, bytes: []const u8) !Value {
+    return std.json.parseFromSliceLeaky(Value, a, bytes, .{ .allocate = .alloc_always });
+}
+
+fn stringify(a: std.mem.Allocator, value: anytype) ![]u8 {
+    return std.json.Stringify.valueAlloc(a, value, .{});
+}
+
+fn toValue(a: std.mem.Allocator, value: anytype) !Value {
+    return parse(a, try stringify(a, value));
+}
+
+fn reply(a: std.mem.Allocator, w: *std.Io.Writer, value: anytype) !bool {
+    return TestServer.replyJson(w, "200 OK", try stringify(a, value));
+}
+
+fn firstKey(key: Value) ![]const u8 {
+    return key.object.get("keys").?.object.keys()[0];
+}
+
+test "cross-signing bootstrap uploads an identity once and resets it only after UIA" {
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var hub: Hub = undefined;
+    try hub.start();
+    defer hub.deinit();
+    var http = matrix.HttpClient.init(allocator, std.testing.io);
+    defer http.deinit();
+    var first = try Party.init(&hub, &http, alice, "ALICE");
+    defer first.deinit();
+
+    const empty = try first.machine.crossSigningStatus();
+    try std.testing.expect(!empty.has_master and !empty.has_self_signing and !empty.has_user_signing and !empty.is_complete);
+    const unknown = try first.machine.userIdentity(allocator, alice);
+    defer unknown.deinit();
+    try std.testing.expect(unknown.value == null);
+
+    // A rejected signature must not look like success, and a repeated call repairs it.
+    hub.reject_signatures = true;
+    {
+        var outcome = try first.bootstrap(.{});
+        defer outcome.deinit(allocator);
+        try std.testing.expect(outcome == .failed and outcome.failed.reason == .signatures_rejected);
+        try std.testing.expectEqual(crypto.RequestKind.signature_upload, outcome.failed.kind.?);
+    }
+    hub.reject_signatures = false;
+    try first.expectBootstrapped();
+    try std.testing.expect((try first.machine.crossSigningStatus()).is_complete);
+    try first.sync();
+    const original = try first.masterKey(a, alice);
+    var devices: ?std.json.Parsed([]const crypto.verification.Device) = null;
+    defer if (devices) |list| list.deinit();
+    const own = try first.trustOf(&devices, alice, "ALICE");
+    try std.testing.expect(own.is_verified and own.is_cross_signing_trusted and own.is_cross_signed_by_owner and !own.is_deleted);
+
+    // Uploading the current identity again needs no UIA and keeps it.
+    try first.expectBootstrapped();
+    try first.sync();
+    try std.testing.expectEqualStrings(original, try first.masterKey(a, alice));
+
+    // Another device must not replace the identity without being asked to.
+    var second = try Party.init(&hub, &http, alice, "ALICE2");
+    defer second.deinit();
+    const signing_uploads = hub.signing_uploads;
+    try std.testing.expectError(error.InvalidState, second.bootstrap(.{}));
+    try std.testing.expectEqual(signing_uploads, hub.signing_uploads);
+    try std.testing.expect(!(try second.machine.crossSigningStatus()).has_master);
+
+    // An abandoned reset keeps the old private keys, even across syncs.
+    var challenge = try first.bootstrap(.{ .reset = true });
+    defer challenge.deinit(allocator);
+    try std.testing.expect(challenge == .uia_required);
+    try std.testing.expect(challenge.uia_required.supportsFlow(&.{"m.login.password"}));
+    try first.sync();
+    try std.testing.expect((try first.machine.crossSigningStatus()).is_complete);
+    try std.testing.expectEqualStrings(original, try first.masterKey(a, alice));
+    {
+        var wrong = try first.bootstrap(.{ .reset = true, .auth = .{ .password = .{
+            .user = alice,
+            .password = "synthetic-wrong",
+            .session = challenge.uia_required.session,
+        } } });
+        defer wrong.deinit(allocator);
+        try std.testing.expect(wrong == .uia_required);
+        try std.testing.expectEqualStrings("M_FORBIDDEN", wrong.uia_required.errcode.?);
+    }
+
+    // The completed retry uploads the keys that the challenge was about.
+    const prepared = try first.machine.prepareCrossSigning(allocator, true);
+    defer prepared.deinit();
+    const offered = try firstKey(prepared.value.signing_keys_upload.body.object.get("master_key").?);
+    var completed = try first.bootstrap(.{ .reset = true, .auth = .{ .password = .{
+        .user = alice,
+        .password = password,
+        .session = challenge.uia_required.session,
+    } } });
+    defer completed.deinit(allocator);
+    try std.testing.expect(completed == .uploaded);
+    try first.sync();
+    const replaced = try first.masterKey(a, alice);
+    try std.testing.expect(!std.mem.eql(u8, original, replaced));
+    try std.testing.expectEqualStrings(offered["ed25519:".len..], replaced);
+    try std.testing.expect((try first.machine.crossSigningStatus()).is_complete);
+    try std.testing.expect((try first.trustOf(&devices, alice, "ALICE")).is_cross_signing_trusted);
+}
+
+test "a failed signature upload after a reset is completed without another reset" {
+    var hub: Hub = undefined;
+    try hub.start();
+    defer hub.deinit();
+    var http = matrix.HttpClient.init(allocator, std.testing.io);
+    defer http.deinit();
+    var party = try Party.init(&hub, &http, alice, "ALICE");
+    defer party.deinit();
+
+    hub.fail_signatures = true;
+    {
+        var outcome = try party.bootstrap(.{ .reset = true });
+        defer outcome.deinit(allocator);
+        try std.testing.expect(outcome == .failed and outcome.failed.reason == .http);
+        try std.testing.expectEqual(crypto.RequestKind.signature_upload, outcome.failed.kind.?);
+    }
+    hub.fail_signatures = false;
+    try party.expectBootstrapped();
+    try std.testing.expectEqual(2, hub.signing_uploads);
+    try std.testing.expectEqual(1, hub.signature_uploads);
+}
+
+test "device and user trust changes are explicit, persistent and signed" {
+    var hub: Hub = undefined;
+    try hub.start();
+    defer hub.deinit();
+    var http = matrix.HttpClient.init(allocator, std.testing.io);
+    defer http.deinit();
+    var a1 = try Party.init(&hub, &http, alice, "ALICE");
+    defer a1.deinit();
+    var a2 = try Party.init(&hub, &http, alice, "ALICE2");
+    defer a2.deinit();
+    var b = try Party.init(&hub, &http, bob, "BOB");
+    defer b.deinit();
+    const io = std.testing.io;
+
+    try a1.machine.updateTrackedUsers("[\"" ++ bob ++ "\"]");
+    try a2.flush();
+    try b.expectBootstrapped();
+    try a1.flush();
+
+    var devices: ?std.json.Parsed([]const crypto.verification.Device) = null;
+    defer if (devices) |list| list.deinit();
+    const before = try a1.trustOf(&devices, bob, "BOB");
+    try std.testing.expect(before.local_trust == .unset and !before.is_verified and before.is_cross_signed_by_owner);
+
+    for ([_]crypto.verification.LocalTrust{ .verified, .blacklisted, .ignored, .unset }) |trust| {
+        const requests = try a1.client.setDeviceTrust(io, allocator, bob, "BOB", trust);
+        defer allocator.free(requests);
+        try std.testing.expectEqualStrings("[]", requests);
+        const device = try a1.trustOf(&devices, bob, "BOB");
+        try std.testing.expectEqual(trust, device.local_trust);
+        try std.testing.expectEqual(trust == .verified, device.is_verified);
+        try std.testing.expect(!device.is_cross_signing_trusted);
+    }
+
+    // Without our own user-signing key an identity cannot be verified.
+    try std.testing.expectError(error.InvalidState, a1.client.setUserTrust(io, allocator, bob, .verify));
+    try a1.expectBootstrapped();
+    try a1.send(try a1.client.setUserTrust(io, allocator, bob, .verify));
+    try a1.sync();
+    {
+        const identity = try a1.machine.userIdentity(allocator, bob);
+        defer identity.deinit();
+        try std.testing.expect(identity.value.?.is_verified and !identity.value.?.is_own and !identity.value.?.needs_approval);
+        try std.testing.expect((try a1.trustOf(&devices, bob, "BOB")).is_cross_signing_trusted);
+    }
+
+    // Verifying our own second device publishes a signature that the device itself sees.
+    try a1.send(try a1.client.setDeviceTrust(io, allocator, alice, "ALICE2", .verified));
+    try a2.sync();
+    try std.testing.expect((try a2.trustOf(&devices, alice, "ALICE2")).is_cross_signed_by_owner);
+
+    // A replaced identity is reported until the user withdraws the verification.
+    {
+        var challenge = try b.bootstrap(.{ .reset = true });
+        defer challenge.deinit(allocator);
+        var outcome = try b.bootstrap(.{ .reset = true, .auth = .{ .password = .{ .user = bob, .password = password, .session = challenge.uia_required.session } } });
+        defer outcome.deinit(allocator);
+        try std.testing.expect(outcome == .uploaded);
+    }
+    try a1.sync();
+    {
+        const identity = try a1.machine.userIdentity(allocator, bob);
+        defer identity.deinit();
+        try std.testing.expect(!identity.value.?.is_verified and identity.value.?.was_previously_verified);
+        try std.testing.expect(identity.value.?.has_verification_violation and identity.value.?.needs_approval);
+    }
+    try a1.send(try a1.client.setUserTrust(io, allocator, bob, .pin));
+    try a1.send(try a1.client.setUserTrust(io, allocator, bob, .withdraw));
+    {
+        const identity = try a1.machine.userIdentity(allocator, bob);
+        defer identity.deinit();
+        try std.testing.expect(!identity.value.?.has_verification_violation and !identity.value.?.needs_approval);
+    }
+}
+
+fn expectMatchingAuthStrings(left: *Party, right: *Party, flow: []const u8) !void {
+    const l = try left.machine.verificationState(allocator, right.session.user_id, flow);
+    defer l.deinit();
+    const r = try right.machine.verificationState(allocator, left.session.user_id, flow);
+    defer r.deinit();
+    try std.testing.expectEqual(Phase.keys_exchanged, l.value.?.phase);
+    try std.testing.expectEqual(Phase.keys_exchanged, r.value.?.phase);
+    try std.testing.expectEqual(l.value.?.decimals.?, r.value.?.decimals.?);
+    for (l.value.?.decimals.?) |number| try std.testing.expect(number >= 1000 and number <= 9191);
+    for (l.value.?.emojis.?, r.value.?.emojis.?) |x, y| {
+        try std.testing.expect(x.index < 64 and x.symbol.len != 0);
+        try std.testing.expectEqual(x.index, y.index);
+        try std.testing.expectEqualStrings(x.description, y.description);
+    }
+}
+
+const Transport = enum { to_device, room };
+
+/// Runs a flow from `received` on `right` to exchanged keys on both sides.
+fn exchangeKeys(left: *Party, right: *Party, flow: []const u8, comptime transport: Transport) !void {
+    const sync = switch (transport) {
+        .to_device => Party.sync,
+        .room => Party.syncRoom,
+    };
+    const l = left.session.user_id;
+    const r = right.session.user_id;
+    try left.expectPhase(r, flow, .requested);
+    try right.expectPhase(l, flow, .received);
+    // Out-of-order actions fail instead of returning nothing to send.
+    for ([_]crypto.verification.Action{ .start_sas, .accept_sas, .confirm, .mismatch }) |action| {
+        try std.testing.expectError(error.InvalidState, right.machine.verificationAction(allocator, l, flow, action));
+    }
+    try right.act(l, flow, .accept_request);
+    try sync(left);
+    try left.expectPhase(r, flow, .ready);
+    try left.act(r, flow, .start_sas);
+    try left.expectPhase(r, flow, .started);
+    try std.testing.expectError(error.InvalidState, left.machine.verificationAction(allocator, r, flow, .start_sas));
+    try sync(right);
+    try right.expectPhase(l, flow, .start_received);
+    try right.act(l, flow, .accept_sas);
+    try right.expectPhase(l, flow, .accepted);
+    for (0..2) |_| {
+        try sync(left);
+        try sync(right);
+    }
+    try expectMatchingAuthStrings(left, right, flow);
+}
+
+test "two users verify each other with SAS over to-device messages" {
+    var hub: Hub = undefined;
+    try hub.start();
+    defer hub.deinit();
+    var http = matrix.HttpClient.init(allocator, std.testing.io);
+    defer http.deinit();
+    var a = try Party.init(&hub, &http, alice, "ALICE");
+    defer a.deinit();
+    var b = try Party.init(&hub, &http, bob, "BOB");
+    defer b.deinit();
+    try a.machine.updateTrackedUsers("[\"" ++ bob ++ "\"]");
+    try b.machine.updateTrackedUsers("[\"" ++ alice ++ "\"]");
+    try a.expectBootstrapped();
+    try b.expectBootstrapped();
+    try a.sync();
+    try b.sync();
+
+    var request = try a.client.requestVerification(std.testing.io, allocator, bob, "BOB");
+    defer request.deinit(allocator);
+    {
+        // The server is unreachable once; the caller still holds the request and repeats it.
+        var offline = try matrix.auth.Session.init(allocator, .{
+            .base_url = "http://127.0.0.1:1",
+            .scheme_policy = .allow_loopback_http,
+            .user_id = alice,
+            .access_token = "tok-ALICE",
+            .device_id = "ALICE",
+        });
+        defer offline.deinit(allocator);
+        var outcome = try a.client.sendRequests(std.testing.io, allocator, &http, &offline, request.requests_json, .{});
+        defer outcome.deinit(allocator);
+        try std.testing.expect(outcome == .failed and outcome.failed.reason == .http and outcome.failed.reason.http == .transport);
+    }
+    try a.send(try allocator.dupe(u8, request.requests_json));
+    try b.sync();
+    const flow = request.flow_id;
+    try exchangeKeys(&a, &b, flow, .to_device);
+
+    const signatures = hub.signature_uploads;
+    try a.act(bob, flow, .confirm);
+    try a.expectPhase(bob, flow, .confirmed);
+    try b.act(alice, flow, .confirm);
+    try a.sync();
+    try b.sync();
+    try b.expectPhase(alice, flow, .done);
+    try a.sync();
+    try a.expectPhase(bob, flow, .done);
+    {
+        const state = try a.machine.verificationState(allocator, bob, flow);
+        defer state.deinit();
+        try std.testing.expect(state.value.?.isDone() and !state.value.?.isCancelled() and state.value.?.we_started);
+        try std.testing.expect(!state.value.?.is_self_verification and state.value.?.room_id == null);
+        try std.testing.expectEqualStrings("BOB", state.value.?.other_device_id.?);
+    }
+    try std.testing.expectEqual(signatures + 2, hub.signature_uploads);
+    try a.sync();
+    try b.sync();
+
+    var devices: ?std.json.Parsed([]const crypto.verification.Device) = null;
+    defer if (devices) |list| list.deinit();
+    for ([_]struct { *Party, []const u8, []const u8 }{ .{ &a, bob, "BOB" }, .{ &b, alice, "ALICE" } }) |side| {
+        const identity = try side[0].machine.userIdentity(allocator, side[1]);
+        defer identity.deinit();
+        try std.testing.expect(identity.value.?.is_verified);
+        const device = try side[0].trustOf(&devices, side[1], side[2]);
+        try std.testing.expect(device.local_trust == .verified and device.is_cross_signing_trusted);
+        // The finished flow is gone.
+        const state = try side[0].machine.verificationState(allocator, side[1], flow);
+        defer state.deinit();
+        try std.testing.expect(state.value == null);
+    }
+}
+
+test "a mismatch and a cancellation reach the other side and verify nothing" {
+    var hub: Hub = undefined;
+    try hub.start();
+    defer hub.deinit();
+    var http = matrix.HttpClient.init(allocator, std.testing.io);
+    defer http.deinit();
+    var a = try Party.init(&hub, &http, alice, "ALICE");
+    defer a.deinit();
+    var b = try Party.init(&hub, &http, bob, "BOB");
+    defer b.deinit();
+    try a.machine.updateTrackedUsers("[\"" ++ bob ++ "\"]");
+    try b.machine.updateTrackedUsers("[\"" ++ alice ++ "\"]");
+    try a.flush();
+    try b.flush();
+    try a.sync();
+    try b.sync();
+
+    for ([_]struct { action: crypto.verification.Action, code: []const u8 }{
+        .{ .action = .mismatch, .code = "m.mismatched_sas" },
+        .{ .action = .cancel, .code = "m.user" },
+    }) |case| {
+        var request = try a.machine.requestVerification(allocator, bob, "BOB");
+        defer request.deinit(allocator);
+        try a.send(try allocator.dupe(u8, request.requests_json));
+        try b.sync();
+        try exchangeKeys(&a, &b, request.flow_id, .to_device);
+        try b.act(alice, request.flow_id, case.action);
+        try std.testing.expectError(error.InvalidState, b.machine.verificationAction(allocator, alice, request.flow_id, .cancel));
+        try a.sync();
+        for ([_]*Party{ &a, &b }, [_][]const u8{ bob, alice }, [_]bool{ false, true }) |side, other, by_us| {
+            const state = try side.machine.verificationState(allocator, other, request.flow_id);
+            defer state.deinit();
+            try std.testing.expect(state.value.?.isCancelled());
+            try std.testing.expectEqualStrings(case.code, state.value.?.cancel_info.?.code);
+            try std.testing.expectEqual(by_us, state.value.?.cancel_info.?.cancelled_by_us);
+        }
+        try std.testing.expectError(error.InvalidState, a.machine.verificationAction(allocator, bob, request.flow_id, .confirm));
+        var devices: ?std.json.Parsed([]const crypto.verification.Device) = null;
+        defer if (devices) |list| list.deinit();
+        try std.testing.expect(!(try a.trustOf(&devices, bob, "BOB")).is_verified);
+        try std.testing.expect(!(try b.trustOf(&devices, alice, "ALICE")).is_verified);
+        try a.sync();
+        try b.sync();
+    }
+}
+
+test "a new device verifies itself against the identity of an existing device" {
+    var hub: Hub = undefined;
+    try hub.start();
+    defer hub.deinit();
+    var http = matrix.HttpClient.init(allocator, std.testing.io);
+    defer http.deinit();
+    var old = try Party.init(&hub, &http, alice, "ALICE");
+    defer old.deinit();
+    var new = try Party.init(&hub, &http, alice, "ALICE2");
+    defer new.deinit();
+    try old.expectBootstrapped();
+    try std.testing.expectError(error.InvalidState, new.bootstrap(.{}));
+    try old.sync();
+    try new.sync();
+
+    var request = try new.client.requestVerification(std.testing.io, allocator, alice, null);
+    defer request.deinit(allocator);
+    try new.send(try allocator.dupe(u8, request.requests_json));
+    try old.sync();
+    try exchangeKeys(&new, &old, request.flow_id, .to_device);
+    try old.act(alice, request.flow_id, .confirm);
+    try new.act(alice, request.flow_id, .confirm);
+    for (0..3) |_| {
+        try old.sync();
+        try new.sync();
+    }
+    const identity = try new.machine.userIdentity(allocator, alice);
+    defer identity.deinit();
+    try std.testing.expect(identity.value.?.is_own and identity.value.?.is_verified);
+    var devices: ?std.json.Parsed([]const crypto.verification.Device) = null;
+    defer if (devices) |list| list.deinit();
+    try std.testing.expect((try old.trustOf(&devices, alice, "ALICE2")).is_cross_signing_trusted);
+    try std.testing.expect((try new.trustOf(&devices, alice, "ALICE2")).is_cross_signed_by_owner);
+}
+
+test "in-room verification follows the room's encryption" {
+    for ([_]bool{ false, true }) |encrypted| {
+        var hub: Hub = undefined;
+        try hub.start();
+        defer hub.deinit();
+        hub.room_encrypted = encrypted;
+        var http = matrix.HttpClient.init(allocator, std.testing.io);
+        defer http.deinit();
+        var a = try Party.init(&hub, &http, alice, "ALICE");
+        defer a.deinit();
+        var b = try Party.init(&hub, &http, bob, "BOB");
+        defer b.deinit();
+        try a.machine.updateTrackedUsers("[\"" ++ bob ++ "\"]");
+        try b.machine.updateTrackedUsers("[\"" ++ alice ++ "\"]");
+        try a.expectBootstrapped();
+        try b.expectBootstrapped();
+        try a.sync();
+        try b.sync();
+
+        var sent = try a.client.sendRoomVerificationRequest(std.testing.io, allocator, &http, &a.session, bob, room_id, "request-1", .{});
+        defer sent.deinit(allocator);
+        try std.testing.expect(sent == .sent);
+        const flow = sent.sent;
+        // Room keys travel over to-device messages.
+        try b.sync();
+        try b.syncRoom();
+        try std.testing.expectError(error.InvalidState, a.machine.verificationAction(allocator, bob, flow, .accept_request));
+        try b.act(alice, flow, .accept_request);
+        try a.sync();
+        try a.syncRoom();
+        try a.act(bob, flow, .start_sas);
+        try b.syncRoom();
+        try b.act(alice, flow, .accept_sas);
+        for (0..2) |_| {
+            try a.syncRoom();
+            try b.syncRoom();
+        }
+        try expectMatchingAuthStrings(&a, &b, flow);
+        try a.act(bob, flow, .confirm);
+        try b.act(alice, flow, .confirm);
+        for (0..2) |_| {
+            try a.syncRoom();
+            try b.syncRoom();
+        }
+        try a.expectPhase(bob, flow, .done);
+        try b.expectPhase(alice, flow, .done);
+        try a.sync();
+        const identity = try a.machine.userIdentity(allocator, bob);
+        defer identity.deinit();
+        try std.testing.expect(identity.value.?.is_verified);
+        for (hub.room_events.items) |event| {
+            try std.testing.expectEqual(encrypted, std.mem.eql(u8, "m.room.encrypted", event.object.get("type").?.string));
+        }
+    }
+}
+
+test "verification calls reject invalid and unknown input" {
+    const machine = try crypto.Machine.openMemory(alice, "ALICE");
+    defer machine.deinit() catch @panic("crypto shutdown failed");
+    for ([_]struct { []const u8, anyerror }{
+        .{ "", error.InvalidArgument },
+        .{ "not-a-user", error.InvalidArgument },
+        .{ "@a\x00:example.org", error.InvalidArgument },
+        .{ "\xff", error.InvalidUtf8 },
+    }) |case| {
+        const bad, const expected = case;
+        try std.testing.expectError(expected, machine.userIdentity(allocator, bad));
+        try std.testing.expectError(expected, machine.userDevices(allocator, bad));
+        try std.testing.expectError(expected, machine.setDeviceTrust(allocator, bad, "D", .verified));
+        try std.testing.expectError(expected, machine.setUserTrust(allocator, bad, .verify));
+        try std.testing.expectError(expected, machine.requestVerification(allocator, bad, "D"));
+        try std.testing.expectError(expected, machine.roomVerificationContent(allocator, bad));
+        try std.testing.expectError(expected, machine.requestRoomVerification(bad, room_id, "$e:example.org"));
+        try std.testing.expectError(expected, machine.verificationState(allocator, bad, "flow"));
+        try std.testing.expectError(expected, machine.verificationAction(allocator, bad, "flow", .cancel));
+    }
+    try std.testing.expectError(error.InvalidArgument, machine.verificationState(allocator, bob, ""));
+    try std.testing.expectError(error.InvalidArgument, machine.requestVerification(allocator, bob, ""));
+    try std.testing.expectError(error.InvalidArgument, machine.requestVerification(allocator, bob, null));
+    try std.testing.expectError(error.InvalidArgument, machine.requestVerification(allocator, alice, "ALICE"));
+    try std.testing.expectError(error.InvalidArgument, machine.requestRoomVerification(bob, "room", "$e:example.org"));
+    try std.testing.expectError(error.InvalidArgument, machine.requestRoomVerification(bob, room_id, "e"));
+    try std.testing.expectError(error.InvalidArgument, machine.receiveRoomVerificationEvent("room", "{}"));
+    for ([_][]const u8{ "", "[]", "{}", "{\"type\":1}" }) |bad| {
+        try std.testing.expectError(error.InvalidJson, machine.receiveRoomVerificationEvent(room_id, bad));
+    }
+
+    try std.testing.expectError(error.InvalidState, machine.setDeviceTrust(allocator, bob, "UNKNOWN", .blacklisted));
+    try std.testing.expectError(error.InvalidState, machine.setUserTrust(allocator, bob, .pin));
+    try std.testing.expectError(error.InvalidState, machine.requestVerification(allocator, bob, "UNKNOWN"));
+    try std.testing.expectError(error.InvalidState, machine.requestVerification(allocator, alice, null));
+    try std.testing.expectError(error.InvalidState, machine.verificationAction(allocator, bob, "flow", .confirm));
+    const unknown = try machine.verificationState(allocator, bob, "flow");
+    defer unknown.deinit();
+    try std.testing.expect(unknown.value == null);
+}
+
+fn endpointHandler(_: std.Io, target: []const u8, w: *std.Io.Writer, state: *TestServer) !bool {
+    const prefix = target[0 .. std.mem.findScalarPos(u8, target, 1, '/') orelse return error.UnexpectedTarget];
+    if (std.mem.eql(u8, prefix, "/ok")) return TestServer.replyJson(w, "200 OK", "{}");
+    if (std.mem.eql(u8, prefix, "/list")) return TestServer.replyJson(w, "200 OK", "[]");
+    if (std.mem.eql(u8, prefix, "/errcode")) return TestServer.replyJson(w, "200 OK", "{\"errcode\":\"M_UNKNOWN\"}");
+    if (std.mem.eql(u8, prefix, "/uia")) return TestServer.replyJson(w, "401 Unauthorized", "{\"flows\":[{\"stages\":[\"m.login.password\"]}],\"session\":\"s\"}");
+    if (std.mem.eql(u8, prefix, "/token")) return TestServer.replyJson(w, "401 Unauthorized", "{\"errcode\":\"M_UNKNOWN_TOKEN\",\"error\":\"expired\"}");
+    if (std.mem.eql(u8, prefix, "/broken")) return TestServer.replyJson(w, "502 Bad Gateway", "<html>");
+    if (std.mem.eql(u8, prefix, "/event")) return TestServer.replyJson(w, "200 OK", "{\"event_id\":\"$sent:example.org\"}");
+    if (std.mem.eql(u8, prefix, "/redirect")) {
+        try w.writeAll("HTTP/1.1 307 Temporary Redirect\r\nLocation: /ok/elsewhere\r\nContent-Length: 0\r\n\r\n");
+        return true;
+    }
+    if (std.mem.eql(u8, prefix, "/stall")) {
+        state.stall();
+        return false;
+    }
+    return error.UnexpectedTarget;
+}
+
+fn endpointSession(server: *const TestServer, path: []const u8) !matrix.auth.Session {
+    var url: [64]u8 = undefined;
+    return .init(allocator, .{
+        .base_url = try server.url(&url, path),
+        .scheme_policy = .allow_loopback_http,
+        .user_id = alice,
+        .access_token = "synthetic-token",
+        .device_id = "ALICE",
+    });
+}
+
+test "device_signing, signatures and room send endpoints make one exact request" {
+    const endpoints = crypto.endpoints;
+    var server: TestServer = undefined;
+    try server.start(std.testing.io, endpointHandler);
+    defer server.deinit();
+    var http = matrix.HttpClient.init(allocator, std.testing.io);
+    defer http.deinit();
+    const auth: matrix.uia.UiaAuth = .{ .password = .{ .user = alice, .password = "p\"w", .session = "s" } };
+
+    var ok = try endpointSession(&server, "/ok");
+    defer ok.deinit(allocator);
+    {
+        var outcome = try endpoints.uploadSigningKeys(&http, allocator, &ok, "{\"master_key\":{\"n\":1}}", auth, .{});
+        defer outcome.deinit(allocator);
+        try std.testing.expect(outcome == .uploaded);
+        try std.testing.expectEqualStrings("POST", server.lastMethod());
+        try std.testing.expectEqualStrings("/ok/_matrix/client/v3/keys/device_signing/upload", server.lastTarget());
+        try std.testing.expectEqualStrings("Bearer synthetic-token", server.lastHeader("authorization").?);
+        try std.testing.expectEqualStrings(
+            \\{"master_key":{"n":1},"auth":{"type":"m.login.password","identifier":{"type":"m.id.user","user":"@alice:example.org"},"password":"p\"w","session":"s"}}
+        , server.lastBody());
+
+        var signatures = try endpoints.uploadSignatures(&http, allocator, &ok, "{\"" ++ alice ++ "\":{}}", .{});
+        defer signatures.deinit(allocator);
+        try std.testing.expect(signatures == .ok);
+        try std.testing.expectEqualStrings("/ok/_matrix/client/v3/keys/signatures/upload", server.lastTarget());
+
+        var event = try endpointSession(&server, "/event");
+        defer event.deinit(allocator);
+        var sent = try endpoints.sendRoomEvent(&http, allocator, &event, room_id, "m.key/a b", "tx/1", "{}", .{});
+        defer sent.deinit(allocator);
+        try std.testing.expectEqualStrings("$sent:example.org", sent.sent);
+        try std.testing.expectEqualStrings("PUT", server.lastMethod());
+        try std.testing.expectEqualStrings("/event" ++ room_path ++ "/send/m.key%2Fa%20b/tx%2F1", server.lastTarget());
+    }
+
+    // Invalid input never reaches the server.
+    const requests = server.requests.load(.acquire);
+    for ([_][]const u8{ "", "[]", "{", "{\"auth\":{}}", "\xff" }) |bad| {
+        var outcome = try endpoints.uploadSigningKeys(&http, allocator, &ok, bad, null, .{});
+        defer outcome.deinit(allocator);
+        try std.testing.expect(outcome == .failed and outcome.failed == .invalid_request);
+    }
+    {
+        var outcome = try endpoints.uploadSigningKeys(&http, allocator, &ok, "{}", .{ .password = .{ .user = alice, .password = "" } }, .{});
+        defer outcome.deinit(allocator);
+        try std.testing.expect(outcome == .failed and outcome.failed == .invalid_request);
+        for ([_][4][]const u8{
+            .{ "room", "m.t", "tx", "{}" },
+            .{ room_id, "", "tx", "{}" },
+            .{ room_id, "..", "tx", "{}" },
+            .{ room_id, "a\x00", "tx", "{}" },
+            .{ room_id, "m.t", "", "{}" },
+            .{ room_id, "m.t", "tx", "[]" },
+        }) |bad| {
+            var sent = try endpoints.sendRoomEvent(&http, allocator, &ok, bad[0], bad[1], bad[2], bad[3], .{});
+            defer sent.deinit(allocator);
+            try std.testing.expect(sent == .failed and sent.failed == .invalid_request);
+        }
+    }
+    try std.testing.expectEqual(requests, server.requests.load(.acquire));
+
+    const Failure = std.meta.Tag(endpoints.Failure);
+    for ([_]struct { []const u8, ?Failure }{
+        .{ "/uia", null },
+        .{ "/token", .matrix_error },
+        .{ "/broken", .http_status },
+        .{ "/redirect", .http_status },
+        .{ "/errcode", .invalid_response },
+        .{ "/list", .invalid_response },
+        .{ "/stall", .transport },
+    }) |case| {
+        var session = try endpointSession(&server, case[0]);
+        defer session.deinit(allocator);
+        const before = server.requests.load(.acquire);
+        var outcome = try endpoints.uploadSigningKeys(&http, allocator, &session, "{}", null, .{
+            .timeout = .{ .duration = .{ .raw = .fromMilliseconds(if (case[1] == .transport) 100 else 5000), .clock = .awake } },
+        });
+        defer outcome.deinit(allocator);
+        if (case[1]) |expected| {
+            try std.testing.expectEqual(expected, std.meta.activeTag(outcome.failed));
+        } else {
+            try std.testing.expectEqualStrings("s", outcome.uia_required.session.?);
+        }
+        try std.testing.expectEqual(before + 1, server.requests.load(.acquire));
+        if (case[1] == .transport) try server.releaseStall();
+    }
+
+    try std.testing.expect(!try endpoints.hasSignatureFailures(allocator, "{}"));
+    try std.testing.expect(!try endpoints.hasSignatureFailures(allocator, "{\"failures\":{\"@a:b\":{}}}"));
+    try std.testing.expect(try endpoints.hasSignatureFailures(allocator, "{\"failures\":{\"@a:b\":{\"D\":{}}}}"));
+}
+
+test "bootstrap and request delivery check the session and deadline before any change" {
+    var hub: Hub = undefined;
+    try hub.start();
+    defer hub.deinit();
+    var http = matrix.HttpClient.init(allocator, std.testing.io);
+    defer http.deinit();
+    var party = try Party.init(&hub, &http, alice, "ALICE");
+    defer party.deinit();
+    var other = try Party.init(&hub, &http, alice, "ALICE2");
+    defer other.deinit();
+    const io = std.testing.io;
+    const expired: std.Io.Timeout = .{ .deadline = std.Io.Clock.Timestamp.now(io, .awake) };
+
+    var mismatch = try party.client.bootstrapCrossSigning(io, allocator, &http, &other.session, .{});
+    defer mismatch.deinit(allocator);
+    try std.testing.expect(mismatch == .failed and mismatch.failed.reason == .session_mismatch);
+    var late = try party.bootstrap(.{ .timeout = expired });
+    defer late.deinit(allocator);
+    try std.testing.expect(late == .failed and late.failed.reason == .http and late.failed.reason.http.transport == .timeout);
+    var unsent = try party.client.sendRequests(io, allocator, &http, &party.session, "[{\"id\":\"t\",\"kind\":\"signature_upload\",\"body\":{}}]", .{ .timeout = expired });
+    defer unsent.deinit(allocator);
+    try std.testing.expect(unsent == .failed and unsent.failed.sent_count == 0);
+    try std.testing.expectError(error.InvalidBackendOutput, party.client.sendRequests(io, allocator, &http, &party.session, "{}", .{}));
+    var room = try party.client.sendRoomVerificationRequest(io, allocator, &http, &other.session, bob, room_id, "t", .{});
+    defer room.deinit(allocator);
+    try std.testing.expect(room == .failed and room.failed.flush.reason == .session_mismatch);
+
+    try std.testing.expectEqual(0, hub.server.requests.load(.acquire));
+    try std.testing.expect(!(try party.machine.crossSigningStatus()).has_master);
+}
+
+test "verification and bootstrap survive allocation failures without leaking" {
+    var hub: Hub = undefined;
+    try hub.start();
+    defer hub.deinit();
+    var http = matrix.HttpClient.init(allocator, std.testing.io);
+    defer http.deinit();
+    var result: anyerror!void = undefined;
+    // Join the caller thread so leak checkers observe Rust's TLS destructors.
+    const worker = try std.Thread.spawn(.{}, struct {
+        fn run(out: *anyerror!void, h: *Hub, client: *matrix.HttpClient) void {
+            out.* = sweep(h, client);
+        }
+
+        fn sweep(h: *Hub, client: *matrix.HttpClient) !void {
+            var a = try Party.init(h, client, alice, "ALICE");
+            defer a.deinit();
+            var b = try Party.init(h, client, bob, "BOB");
+            defer b.deinit();
+            try a.machine.updateTrackedUsers("[\"" ++ bob ++ "\"]");
+            try a.expectBootstrapped();
+            try b.expectBootstrapped();
+            try a.sync();
+            try oom.sweep(inspect, .{&a});
+            try oom.sweep(upload, .{ &a, client });
+            h.room_encrypted = false;
+            try oom.sweep(deliver, .{ &a, client });
+        }
+
+        fn inspect(alloc: std.mem.Allocator, party: *Party) !void {
+            (try party.machine.userIdentity(alloc, bob)).deinit();
+            (try party.machine.userDevices(alloc, bob)).deinit();
+            alloc.free(try party.machine.setDeviceTrust(alloc, bob, "BOB", .verified));
+            alloc.free(try party.machine.setUserTrust(alloc, bob, .verify));
+            alloc.free(try party.machine.roomVerificationContent(alloc, bob));
+            var request = try party.machine.requestVerification(alloc, bob, "BOB");
+            defer request.deinit(alloc);
+            (try party.machine.verificationState(alloc, bob, request.flow_id)).deinit();
+            // The next request would cancel this flow and queue cancellations.
+            if (party.machine.verificationAction(alloc, bob, request.flow_id, .cancel)) |requests| {
+                alloc.free(requests);
+            } else |err| if (err != error.InvalidState) return err;
+        }
+
+        fn upload(alloc: std.mem.Allocator, party: *Party, client: *matrix.HttpClient) !void {
+            var outcome = try party.client.bootstrapCrossSigning(std.testing.io, alloc, client, &party.session, .{});
+            defer outcome.deinit(alloc);
+            try std.testing.expect(outcome == .uploaded);
+            var challenge = try party.client.bootstrapCrossSigning(std.testing.io, alloc, client, &party.session, .{ .reset = true });
+            defer challenge.deinit(alloc);
+            try std.testing.expect(challenge == .uia_required);
+        }
+
+        fn deliver(alloc: std.mem.Allocator, party: *Party, client: *matrix.HttpClient) !void {
+            const requests = "[{\"id\":\"t1\",\"kind\":\"signature_upload\",\"body\":{}},{\"id\":\"t2\",\"kind\":\"room_message\",\"room_id\":\"" ++ room_id ++ "\",\"event_type\":\"m.key.verification.done\",\"body\":{}}]";
+            var outcome = try party.client.sendRequests(std.testing.io, alloc, client, &party.session, requests, .{});
+            defer outcome.deinit(alloc);
+            try std.testing.expectEqual(2, outcome.flushed);
+        }
+    }.run, .{ &result, &hub, &http });
+    worker.join();
+    try result;
+}
