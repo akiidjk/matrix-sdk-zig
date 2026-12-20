@@ -11,6 +11,7 @@ pub const Code = enum(u32) {
     panic = 7,
     serialization = 8,
     room_key_required = 9,
+    invalid_state = 10,
     _,
 };
 
@@ -49,3 +50,15 @@ pub extern fn matrix_crypto_machine_share_room_key(machine: *Machine, room: Inpu
 pub extern fn matrix_crypto_machine_share_room_key_with_settings(machine: *Machine, room: Input, users: Input, settings: ?*const EncryptionSettings, out: *Bytes, err: ?*Error) Code;
 pub extern fn matrix_crypto_machine_encrypt_room_event(machine: *Machine, room: Input, event_type: Input, content: Input, out: *Bytes, err: ?*Error) Code;
 pub extern fn matrix_crypto_machine_decrypt_room_event(machine: *Machine, room: Input, event: Input, out: *Bytes, err: ?*Error) Code;
+pub extern fn matrix_crypto_machine_cross_signing_status(machine: *Machine, out: *Bytes, err: ?*Error) Code;
+pub extern fn matrix_crypto_machine_bootstrap_cross_signing(machine: *Machine, reset: u8, out: *Bytes, err: ?*Error) Code;
+pub extern fn matrix_crypto_machine_user_identity(machine: *Machine, user_id: Input, out: *Bytes, err: ?*Error) Code;
+pub extern fn matrix_crypto_machine_user_devices(machine: *Machine, user_id: Input, out: *Bytes, err: ?*Error) Code;
+pub extern fn matrix_crypto_machine_set_device_trust(machine: *Machine, user_id: Input, device_id: Input, trust: u32, out: *Bytes, err: ?*Error) Code;
+pub extern fn matrix_crypto_machine_set_user_trust(machine: *Machine, user_id: Input, trust: u32, out: *Bytes, err: ?*Error) Code;
+pub extern fn matrix_crypto_machine_request_verification(machine: *Machine, user_id: Input, device_id: Input, out: *Bytes, err: ?*Error) Code;
+pub extern fn matrix_crypto_machine_room_verification_content(machine: *Machine, user_id: Input, out: *Bytes, err: ?*Error) Code;
+pub extern fn matrix_crypto_machine_request_room_verification(machine: *Machine, user_id: Input, room_id: Input, event_id: Input, err: ?*Error) Code;
+pub extern fn matrix_crypto_machine_receive_room_verification_event(machine: *Machine, room_id: Input, event: Input, err: ?*Error) Code;
+pub extern fn matrix_crypto_machine_verification(machine: *Machine, user_id: Input, flow_id: Input, out: *Bytes, err: ?*Error) Code;
+pub extern fn matrix_crypto_machine_verification_action(machine: *Machine, user_id: Input, flow_id: Input, action: u32, out: *Bytes, err: ?*Error) Code;

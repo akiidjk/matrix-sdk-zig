@@ -158,6 +158,23 @@ pub const SendOutcome = union(enum) {
     }
 };
 
+pub const SigningKeysOutcome = union(enum) {
+    uploaded,
+    /// Repeat the request with `auth` set. `auth.session` can borrow from this challenge, so keep
+    /// this outcome alive until that call returns.
+    uia_required: matrix.uia.UiaChallenge,
+    failed: Failure,
+
+    pub fn deinit(self: *SigningKeysOutcome, allocator: std.mem.Allocator) void {
+        switch (self.*) {
+            .uploaded => {},
+            .uia_required => |*challenge| challenge.deinit(allocator),
+            .failed => |*reason| reason.deinit(),
+        }
+        self.* = undefined;
+    }
+};
+
 pub const Error = error{ Canceled, ConcurrencyUnavailable, OutOfMemory };
 
 /// `POST /_matrix/client/v3/keys/upload`. Single-attempt; never follows redirects.
@@ -191,6 +208,110 @@ pub fn claimKeys(
     options: Options,
 ) Error!JsonOutcome {
     return postJson(http, allocator, session, "/_matrix/client/v3/keys/claim", body_json, options);
+}
+
+/// `POST /_matrix/client/v3/keys/signatures/upload`. Single-attempt; never follows redirects.
+/// A 200 response can still list rejected signatures in `failures`: see `hasSignatureFailures`.
+pub fn uploadSignatures(
+    http: *HttpClient,
+    allocator: std.mem.Allocator,
+    session: *const Session,
+    body_json: []const u8,
+    options: Options,
+) Error!JsonOutcome {
+    return postJson(http, allocator, session, "/_matrix/client/v3/keys/signatures/upload", body_json, options);
+}
+
+/// `POST /_matrix/client/v3/keys/device_signing/upload`. `keys_json` is the object with the public
+/// keys and must not contain `auth`. HTTP 401 with a UIA challenge is `.uia_required`.
+/// Single-attempt; never follows redirects. Zeroes the serialized request and the Bearer header.
+pub fn uploadSigningKeys(
+    http: *HttpClient,
+    allocator: std.mem.Allocator,
+    session: *const Session,
+    keys_json: []const u8,
+    auth_data: ?matrix.uia.UiaAuth,
+    options: Options,
+) Error!SigningKeysOutcome {
+    if (auth_data) |value| if (!value.isValid()) return .{ .failed = .invalid_request };
+    const keys = matrix.parseJson(allocator, keys_json) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return .{ .failed = .invalid_request },
+    };
+    defer keys.deinit();
+    if (keys.value != .object or keys.value.object.contains("auth")) return .{ .failed = .invalid_request };
+
+    const auth = prepareAuth(allocator, session) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.InvalidBaseUrl => return .{ .failed = .invalid_base_url },
+        error.InsecureBaseUrl => return .{ .failed = .insecure_base_url },
+        error.InvalidAccessToken => return .{ .failed = .invalid_access_token },
+    };
+    defer auth.deinit(allocator);
+
+    const target = try std.mem.concat(allocator, u8, &.{ auth.base_url, "/_matrix/client/v3/keys/device_signing/upload" });
+    defer allocator.free(target);
+
+    // Sized first so no reallocation leaves a copy of the password behind.
+    var counter: std.Io.Writer.Discarding = .init(&.{});
+    writeSigningKeys(&counter.writer, keys.value.object, auth_data) catch unreachable;
+    const body = try allocator.alloc(u8, @intCast(counter.fullCount()));
+    defer {
+        std.crypto.secureZero(u8, body);
+        allocator.free(body);
+    }
+    var fixed: std.Io.Writer = .fixed(body);
+    writeSigningKeys(&fixed, keys.value.object, auth_data) catch unreachable;
+
+    var response = switch (try exchange(.POST, http, allocator, target, body, auth, options)) {
+        .failed => |reason| return .{ .failed = reason },
+        .response => |response| response,
+    };
+    defer response.deinit(allocator);
+
+    if (response.status == 401) {
+        if (matrix.uia.parseUiaChallenge(allocator, response.body, options.max_body_bytes)) |challenge| {
+            return .{ .uia_required = challenge };
+        } else |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            // An ordinary 401 error: classified below.
+            error.InvalidUiaChallenge, error.ResponseTooLarge => {},
+        }
+    }
+    if (response.status != 200) return .{ .failed = try statusFailure(allocator, response) };
+    if (!try isSuccessObject(allocator, response.body)) return .{ .failed = .invalid_response };
+    return .uploaded;
+}
+
+fn writeSigningKeys(writer: *std.Io.Writer, keys: std.json.ObjectMap, auth_data: ?matrix.uia.UiaAuth) std.json.Stringify.Error!void {
+    var w: std.json.Stringify = .{ .writer = writer };
+    try w.beginObject();
+    var it = keys.iterator();
+    while (it.next()) |entry| {
+        try w.objectField(entry.key_ptr.*);
+        try w.write(entry.value_ptr.*);
+    }
+    if (auth_data) |value| {
+        try w.objectField("auth");
+        try value.writeJson(&w);
+    }
+    try w.endObject();
+}
+
+/// True when a `keys/signatures/upload` response reports at least one rejected signature.
+pub fn hasSignatureFailures(allocator: std.mem.Allocator, response_json: []const u8) std.mem.Allocator.Error!bool {
+    const doc = matrix.parseJson(allocator, response_json) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return true,
+    };
+    defer doc.deinit();
+    if (doc.value != .object) return true;
+    const failures = doc.value.object.get("failures") orelse return false;
+    if (failures != .object) return true;
+    for (failures.object.values()) |user| {
+        if (user != .object or user.object.count() != 0) return true;
+    }
+    return false;
 }
 
 /// `PUT /_matrix/client/v3/sendToDevice/{eventType}/{txnId}`. Percent-encodes path segments.
@@ -227,7 +348,7 @@ pub fn sendToDevice(
     );
     defer allocator.free(target);
 
-    return sendJsonBody(.PUT, http, allocator, target, body_json, auth, options, true);
+    return sendJsonBody(.PUT, http, allocator, target, body_json, auth, options);
 }
 
 /// `GET /_matrix/client/v3/rooms/{roomId}/state/m.room.encryption/`.
@@ -380,6 +501,23 @@ pub fn sendEncryptedEvent(
     content_json: []const u8,
     options: Options,
 ) Error!SendOutcome {
+    return sendRoomEvent(http, allocator, session, room_id, "m.room.encrypted", txn_id, content_json, options);
+}
+
+/// `PUT /_matrix/client/v3/rooms/{roomId}/send/{eventType}/{txnId}`, sending `content_json` as is.
+/// Check the room's encryption first: `Client` does so for every request it sends.
+/// Validates its input before connecting. Single-attempt; never follows redirects.
+pub fn sendRoomEvent(
+    http: *HttpClient,
+    allocator: std.mem.Allocator,
+    session: *const Session,
+    room_id: []const u8,
+    event_type: []const u8,
+    txn_id: []const u8,
+    content_json: []const u8,
+    options: Options,
+) Error!SendOutcome {
+    if (!isValidPathSegment(event_type)) return .{ .failed = .invalid_request };
     if (!matrix.send.isValid(.{ .room_id = room_id, .transaction_id = txn_id, .body = "" })) {
         return .{ .failed = .invalid_request };
     }
@@ -393,10 +531,12 @@ pub fn sendEncryptedEvent(
     };
     defer auth.deinit(allocator);
 
-    const target = try buildRoomUrl(allocator, auth.base_url, room_id, "/send/m.room.encrypted/", txn_id);
+    const send_url = try buildTwoSegmentUrl(allocator, auth.base_url, "/_matrix/client/v3/rooms/", room_id, "/send/", event_type);
+    defer allocator.free(send_url);
+    const target = try buildTwoSegmentUrl(allocator, send_url, "/", txn_id, "", "");
     defer allocator.free(target);
 
-    var outcome = try sendJsonBody(.PUT, http, allocator, target, content_json, auth, options, true);
+    var outcome = try sendJsonBody(.PUT, http, allocator, target, content_json, auth, options);
     defer outcome.deinit(allocator);
     switch (outcome) {
         .failed => |reason| {
@@ -469,7 +609,7 @@ fn postJson(
     const target = try std.mem.concat(allocator, u8, &.{ auth.base_url, path });
     defer allocator.free(target);
 
-    return sendJsonBody(.POST, http, allocator, target, body_json, auth, options, true);
+    return sendJsonBody(.POST, http, allocator, target, body_json, auth, options);
 }
 
 const AuthContext = struct {
@@ -513,7 +653,10 @@ fn isValidToken(bytes: []const u8) bool {
 
 const BodyMethod = enum { POST, PUT };
 
-fn sendJsonBody(
+const Exchange = union(enum) { response: HttpClient.Response, failed: Failure };
+
+/// Sends one request and returns any HTTP status. Never retries or follows redirects.
+fn exchange(
     method: BodyMethod,
     http: *HttpClient,
     allocator: std.mem.Allocator,
@@ -521,8 +664,7 @@ fn sendJsonBody(
     body_json: []const u8,
     auth: AuthContext,
     options: Options,
-    reject_errcode: bool,
-) Error!JsonOutcome {
+) Error!Exchange {
     const post_options: HttpClient.PostOptions = .{
         .content_type = HttpClient.json_content_type,
         .max_body_bytes = options.max_body_bytes,
@@ -530,7 +672,7 @@ fn sendJsonBody(
         .headers = &.{.{ .name = "authorization", .value = auth.header }},
         .credential_policy = auth.credential_policy,
     };
-    var response = (switch (method) {
+    const response = (switch (method) {
         .POST => http.post(allocator, target, body_json, post_options),
         .PUT => http.put(allocator, target, body_json, post_options),
     }) catch |err| switch (err) {
@@ -540,21 +682,35 @@ fn sendJsonBody(
         error.ResponseTooLarge => return .{ .failed = .response_too_large },
         else => return .{ .failed = .{ .transport = mapTransport(err) } },
     };
+    return .{ .response = response };
+}
+
+fn isSuccessObject(allocator: std.mem.Allocator, body: []const u8) std.mem.Allocator.Error!bool {
+    const doc = matrix.parseJson(allocator, body) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return false,
+    };
+    defer doc.deinit();
+    return doc.value == .object and !hasErrcodeKey(doc.value.object);
+}
+
+fn sendJsonBody(
+    method: BodyMethod,
+    http: *HttpClient,
+    allocator: std.mem.Allocator,
+    target: []const u8,
+    body_json: []const u8,
+    auth: AuthContext,
+    options: Options,
+) Error!JsonOutcome {
+    var response = switch (try exchange(method, http, allocator, target, body_json, auth, options)) {
+        .failed => |reason| return .{ .failed = reason },
+        .response => |response| response,
+    };
     defer response.deinit(allocator);
 
-    if (response.status != 200) {
-        return .{ .failed = try statusFailure(allocator, response) };
-    }
-    if (reject_errcode) {
-        const doc = matrix.parseJson(allocator, response.body) catch |err| switch (err) {
-            error.OutOfMemory => return error.OutOfMemory,
-            else => return .{ .failed = .invalid_response },
-        };
-        defer doc.deinit();
-        if (doc.value != .object or hasErrcodeKey(doc.value.object)) {
-            return .{ .failed = .invalid_response };
-        }
-    }
+    if (response.status != 200) return .{ .failed = try statusFailure(allocator, response) };
+    if (!try isSuccessObject(allocator, response.body)) return .{ .failed = .invalid_response };
     const body = response.body;
     response.body = &.{};
     return .{ .ok = body };

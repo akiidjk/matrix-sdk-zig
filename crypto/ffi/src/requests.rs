@@ -8,7 +8,7 @@ use ruma::{
         IncomingResponseExt,
         client::{
             backup::add_backup_keys,
-            keys::{claim_keys, get_keys, upload_keys, upload_signatures},
+            keys::{claim_keys, get_keys, upload_keys, upload_signatures, upload_signing_keys},
             message::send_message_event,
             to_device::send_event_to_device,
         },
@@ -20,9 +20,12 @@ use ruma::{
 use serde::Serialize;
 use serde_json::{Map, Value};
 
-use crate::{Code, Result, parse};
+use crate::{
+    Code, Result, parse,
+    verification::{PendingReset, commit_reset},
+};
 
-fn to_value(value: impl Serialize) -> Result<Value> {
+pub(crate) fn to_value(value: impl Serialize) -> Result<Value> {
     serde_json::to_value(value).map_err(|_| Code::Serialization)
 }
 
@@ -34,7 +37,7 @@ fn timeout_ms(timeout: std::time::Duration) -> Result<Value> {
 #[derive(Clone, Copy, Serialize)]
 #[repr(u32)]
 #[serde(rename_all = "snake_case")]
-enum Kind {
+pub(crate) enum Kind {
     KeysUpload = 1,
     KeysQuery = 2,
     KeysClaim = 3,
@@ -42,6 +45,7 @@ enum Kind {
     SignatureUpload = 5,
     RoomMessage = 6,
     KeysBackup = 7,
+    SigningKeysUpload = 8,
 }
 
 #[derive(Serialize)]
@@ -58,7 +62,7 @@ pub(crate) struct Request<'a> {
 }
 
 impl<'a> Request<'a> {
-    fn new(id: &'a TransactionId, kind: Kind, body: Value) -> Self {
+    pub(crate) fn new(id: &'a TransactionId, kind: Kind, body: Value) -> Self {
         Self {
             id: id.as_str(),
             kind,
@@ -138,6 +142,7 @@ impl<'a> Request<'a> {
 
 pub(crate) async fn acknowledge(
     machine: &OlmMachine,
+    pending_reset: &mut PendingReset,
     id: &TransactionId,
     kind: u32,
     response: &str,
@@ -161,7 +166,6 @@ pub(crate) async fn acknowledge(
         };
     }
 
-    // `SigningKeysUpload` is omitted until cross-signing bootstrap is exposed.
     match kind {
         n if n == Kind::KeysUpload as u32 => acknowledge!(KeysUpload, upload_keys),
         n if n == Kind::KeysQuery as u32 => acknowledge!(KeysQuery, get_keys),
@@ -170,6 +174,10 @@ pub(crate) async fn acknowledge(
         n if n == Kind::SignatureUpload as u32 => acknowledge!(SignatureUpload, upload_signatures),
         n if n == Kind::RoomMessage as u32 => acknowledge!(RoomMessage, send_message_event),
         n if n == Kind::KeysBackup as u32 => acknowledge!(KeysBackup, add_backup_keys),
+        n if n == Kind::SigningKeysUpload as u32 => {
+            commit_reset(pending_reset, id).await?;
+            acknowledge!(SigningKeysUpload, upload_signing_keys)
+        }
         _ => return Err(Code::InvalidArgument),
     }
     .map_err(Code::from)

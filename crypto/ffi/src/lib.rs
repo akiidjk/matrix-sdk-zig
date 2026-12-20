@@ -1,4 +1,5 @@
 use std::{
+    cell::RefCell,
     mem,
     panic::{self, AssertUnwindSafe},
     path::Path,
@@ -28,6 +29,7 @@ use tokio::runtime::{Builder, Runtime};
 use zeroize::Zeroize;
 
 mod requests;
+mod verification;
 use requests::Request;
 
 const MAX_INPUT: usize = 16 * 1024 * 1024;
@@ -48,6 +50,7 @@ pub enum Code {
     Panic = 7,
     Serialization = 8,
     RoomKeyRequired = 9,
+    InvalidState = 10,
 }
 
 impl Code {
@@ -63,6 +66,7 @@ impl Code {
             Self::Panic => "crypto operation panicked",
             Self::Serialization => "crypto output serialization failed",
             Self::RoomKeyRequired => "share the room key before encrypting",
+            Self::InvalidState => "crypto state does not allow this operation",
         }
     }
 }
@@ -166,7 +170,8 @@ pub struct Error {
 }
 
 pub struct Machine {
-    // Drop the machine before the runtime, including on an error path.
+    // Drop the machine and its reset handle before the runtime, including on an error path.
+    pending_reset: RefCell<verification::PendingReset>,
     olm: OlmMachine,
     runtime: Runtime,
     busy: AtomicBool,
@@ -395,6 +400,7 @@ fn open(
         })?;
         unsafe {
             out.write(Box::into_raw(Box::new(Machine {
+                pending_reset: RefCell::new(None),
                 olm,
                 runtime,
                 busy: AtomicBool::new(false),
@@ -642,6 +648,7 @@ pub unsafe extern "C" fn matrix_crypto_machine_mark_request_as_sent(
             let id = <&TransactionId>::from(id.nonempty()?);
             machine.runtime.block_on(requests::acknowledge(
                 &machine.olm,
+                &mut machine.pending_reset.borrow_mut(),
                 id,
                 kind,
                 response.text()?,
