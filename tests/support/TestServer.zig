@@ -19,7 +19,7 @@ last_method_buf: [16]u8 = undefined,
 last_headers_len: std.atomic.Value(usize) = .init(0),
 last_headers_buf: [4096]u8 = undefined,
 last_body_len: std.atomic.Value(usize) = .init(0),
-last_body_buf: [16384]u8 = undefined,
+last_body_buf: [128 * 1024]u8 = undefined,
 handler: Handler,
 
 fn recordTarget(self: *TestServer, target: []const u8) void {
@@ -150,7 +150,7 @@ fn readRequest(reader: *std.Io.Reader, state: *TestServer, target_buf: []u8) !?[
     const line_end = std.mem.find(u8, head[0..len], "\r\n") orelse return error.InvalidRequest;
     var parts = std.mem.splitScalar(u8, head[0..line_end], ' ');
     const method = parts.next() orelse return error.InvalidRequest;
-    if (!std.mem.eql(u8, method, "GET") and !std.mem.eql(u8, method, "POST") and !std.mem.eql(u8, method, "PUT")) return error.UnexpectedMethod;
+    if (!std.mem.eql(u8, method, "GET") and !std.mem.eql(u8, method, "POST") and !std.mem.eql(u8, method, "PUT") and !std.mem.eql(u8, method, "DELETE")) return error.UnexpectedMethod;
     const target = parts.next() orelse return error.InvalidRequest;
     if (target.len > target_buf.len) return error.TargetTooLong;
     @memcpy(target_buf[0..target.len], target);

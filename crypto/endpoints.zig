@@ -1,5 +1,5 @@
 //! Matrix v1.19 HTTP endpoints for E2EE key management, to-device delivery,
-//! room membership lookup, and sending encrypted room events.
+//! room membership lookup, sending encrypted room events, room key backup, and account data.
 const std = @import("std");
 const matrix = @import("matrix");
 const HttpClient = matrix.HttpClient;
@@ -171,6 +171,90 @@ pub const SigningKeysOutcome = union(enum) {
             .uia_required => |*challenge| challenge.deinit(allocator),
             .failed => |*reason| reason.deinit(),
         }
+        self.* = undefined;
+    }
+};
+
+pub const LookupOutcome = union(enum) {
+    /// Owned raw HTTP 200 JSON response body.
+    found: []u8,
+    /// HTTP 404 `M_NOT_FOUND`.
+    not_found,
+    failed: Failure,
+
+    pub fn deinit(self: *LookupOutcome, allocator: std.mem.Allocator) void {
+        switch (self.*) {
+            .found => |body| allocator.free(body),
+            .not_found => {},
+            .failed => |*reason| reason.deinit(),
+        }
+        self.* = undefined;
+    }
+};
+
+pub const BackupVersion = struct {
+    /// Response body, usable as `info_json` with `Machine.verifyBackup` and `Machine.enableBackup`.
+    info_json: []u8,
+    doc: std.json.Parsed(Fields),
+
+    pub const Fields = struct {
+        version: []const u8,
+        algorithm: []const u8,
+        auth_data: std.json.Value,
+        /// Number of room keys on the server.
+        count: u64,
+        /// Changes whenever the room keys on the server do.
+        etag: []const u8,
+    };
+
+    pub fn fields(self: *const BackupVersion) *const Fields {
+        return &self.doc.value;
+    }
+
+    pub fn deinit(self: *BackupVersion, allocator: std.mem.Allocator) void {
+        self.doc.deinit();
+        allocator.free(self.info_json);
+        self.* = undefined;
+    }
+};
+
+pub const BackupVersionOutcome = union(enum) {
+    found: BackupVersion,
+    no_backup,
+    failed: Failure,
+
+    pub fn deinit(self: *BackupVersionOutcome, allocator: std.mem.Allocator) void {
+        switch (self.*) {
+            .found => |*version| version.deinit(allocator),
+            .no_backup => {},
+            .failed => |*reason| reason.deinit(),
+        }
+        self.* = undefined;
+    }
+};
+
+pub const CreateBackupOutcome = union(enum) {
+    /// Owned version, unchanged from the server.
+    created: []u8,
+    failed: Failure,
+
+    pub fn deinit(self: *CreateBackupOutcome, allocator: std.mem.Allocator) void {
+        switch (self.*) {
+            .created => |version| allocator.free(version),
+            .failed => |*reason| reason.deinit(),
+        }
+        self.* = undefined;
+    }
+};
+
+pub const DeleteOutcome = union(enum) {
+    deleted,
+    /// HTTP 404 `M_NOT_FOUND`.
+    not_found,
+    failed: Failure,
+
+    pub fn deinit(self: *DeleteOutcome) void {
+        if (self.* == .failed) self.failed.deinit();
         self.* = undefined;
     }
 };
@@ -558,6 +642,212 @@ pub fn sendRoomEvent(
     }
 }
 
+/// `POST /_matrix/client/v3/room_keys/version`. `info_json` comes from `Machine.backupInfo`. The new
+/// version replaces the current one. Single-attempt; never follows redirects.
+pub fn createBackupVersion(
+    http: *HttpClient,
+    allocator: std.mem.Allocator,
+    session: *const Session,
+    info_json: []const u8,
+    options: Options,
+) Error!CreateBackupOutcome {
+    var outcome = try postJson(http, allocator, session, "/_matrix/client/v3/room_keys/version", info_json, options);
+    switch (outcome) {
+        .failed => |reason| return .{ .failed = reason },
+        .ok => {},
+    }
+    defer outcome.deinit(allocator);
+    const doc = matrix.parseJson(allocator, outcome.ok) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return .{ .failed = .invalid_response },
+    };
+    defer doc.deinit();
+    const version = doc.value.object.get("version") orelse return .{ .failed = .invalid_response };
+    if (version != .string or !isValidPathSegment(version.string)) return .{ .failed = .invalid_response };
+    return .{ .created = try allocator.dupe(u8, version.string) };
+}
+
+/// `GET /_matrix/client/v3/room_keys/version{,/version}`: the current version, or the given one.
+/// HTTP 404 `M_NOT_FOUND` is `.no_backup`. Never follows redirects. Opt-in retries.
+pub fn backupVersion(
+    http: *HttpClient,
+    allocator: std.mem.Allocator,
+    session: *const Session,
+    version: ?[]const u8,
+    options: GetOptions,
+) Error!BackupVersionOutcome {
+    if (version) |id| if (!isValidPathSegment(id)) return .{ .failed = .invalid_request };
+    const prefix: []const u8 = if (version == null) "/_matrix/client/v3/room_keys/version" else "/_matrix/client/v3/room_keys/version/";
+    const body = switch (try lookup(http, allocator, session, .{ prefix, version orelse "", "", "" }, options)) {
+        .found => |body| body,
+        .not_found => return .no_backup,
+        .failed => |reason| return .{ .failed = reason },
+    };
+    var keep = false;
+    defer if (!keep) allocator.free(body);
+    const doc = std.json.parseFromSlice(BackupVersion.Fields, allocator, body, .{
+        .ignore_unknown_fields = true,
+        .allocate = .alloc_always,
+    }) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return .{ .failed = .invalid_response },
+    };
+    if (!isValidPathSegment(doc.value.version) or doc.value.auth_data != .object) {
+        doc.deinit();
+        return .{ .failed = .invalid_response };
+    }
+    keep = true;
+    return .{ .found = .{ .info_json = body, .doc = doc } };
+}
+
+/// `DELETE /_matrix/client/v3/room_keys/version/{version}`. The server drops every room key in it.
+/// Single-attempt; never follows redirects.
+pub fn deleteBackupVersion(
+    http: *HttpClient,
+    allocator: std.mem.Allocator,
+    session: *const Session,
+    version: []const u8,
+    options: Options,
+) Error!DeleteOutcome {
+    if (!isValidPathSegment(version)) return .{ .failed = .invalid_request };
+    const auth = prepareAuth(allocator, session) catch |err| return .{ .failed = try authFailure(err) };
+    defer auth.deinit(allocator);
+    const target = try buildTwoSegmentUrl(allocator, auth.base_url, "/_matrix/client/v3/room_keys/version/", version, "", "");
+    defer allocator.free(target);
+
+    var response = switch (try exchange(.DELETE, http, allocator, target, "", auth, options)) {
+        .failed => |reason| return .{ .failed = reason },
+        .response => |response| response,
+    };
+    defer response.deinit(allocator);
+    if (response.status != 200) {
+        return if (try notFound(allocator, response)) |reason| .{ .failed = reason } else .not_found;
+    }
+    if (!try isSuccessObject(allocator, response.body)) return .{ .failed = .invalid_response };
+    return .deleted;
+}
+
+/// `PUT /_matrix/client/v3/room_keys/keys?version={version}`. `version` must be the current one.
+/// Single-attempt; never follows redirects.
+pub fn uploadRoomKeys(
+    http: *HttpClient,
+    allocator: std.mem.Allocator,
+    session: *const Session,
+    version: []const u8,
+    body_json: []const u8,
+    options: Options,
+) Error!JsonOutcome {
+    if (!isValidPathSegment(version)) return .{ .failed = .invalid_request };
+    return putJson(http, allocator, session, .{ "/_matrix/client/v3/room_keys/keys?version=", version, "", "" }, body_json, options);
+}
+
+/// `GET /_matrix/client/v3/room_keys/keys{,/roomId}?version={version}`. `.not_found` means that the
+/// version does not exist. Never follows redirects. Opt-in retries.
+pub fn downloadRoomKeys(
+    http: *HttpClient,
+    allocator: std.mem.Allocator,
+    session: *const Session,
+    version: []const u8,
+    room_id: ?[]const u8,
+    options: GetOptions,
+) Error!LookupOutcome {
+    if (!isValidPathSegment(version)) return .{ .failed = .invalid_request };
+    const id = room_id orelse
+        return lookup(http, allocator, session, .{ "/_matrix/client/v3/room_keys/keys?version=", version, "", "" }, options);
+    _ = matrix.RoomId.parse(id) catch return .{ .failed = .invalid_request };
+    return lookup(http, allocator, session, .{ "/_matrix/client/v3/room_keys/keys/", id, "?version=", version }, options);
+}
+
+/// `GET /_matrix/client/v3/user/{userId}/account_data/{type}` for the user of `session`.
+/// Never follows redirects. Opt-in retries.
+pub fn accountData(
+    http: *HttpClient,
+    allocator: std.mem.Allocator,
+    session: *const Session,
+    event_type: []const u8,
+    options: GetOptions,
+) Error!LookupOutcome {
+    if (!isValidAccountData(session, event_type)) return .{ .failed = .invalid_request };
+    return lookup(http, allocator, session, .{ "/_matrix/client/v3/user/", session.user_id, "/account_data/", event_type }, options);
+}
+
+/// `PUT /_matrix/client/v3/user/{userId}/account_data/{type}` for the user of `session`.
+/// Single-attempt; never follows redirects.
+pub fn setAccountData(
+    http: *HttpClient,
+    allocator: std.mem.Allocator,
+    session: *const Session,
+    event_type: []const u8,
+    content_json: []const u8,
+    options: Options,
+) Error!JsonOutcome {
+    if (!isValidAccountData(session, event_type)) return .{ .failed = .invalid_request };
+    return putJson(http, allocator, session, .{ "/_matrix/client/v3/user/", session.user_id, "/account_data/", event_type }, content_json, options);
+}
+
+fn isValidAccountData(session: *const Session, event_type: []const u8) bool {
+    _ = matrix.UserId.parseHistorical(session.user_id) catch return false;
+    return isValidPathSegment(event_type);
+}
+
+/// Path and query: literal, encoded, literal, encoded.
+const Target = [4][]const u8;
+
+fn lookup(http: *HttpClient, allocator: std.mem.Allocator, session: *const Session, parts: Target, options: GetOptions) Error!LookupOutcome {
+    const auth = prepareAuth(allocator, session) catch |err| return .{ .failed = try authFailure(err) };
+    defer auth.deinit(allocator);
+    const target = try buildTwoSegmentUrl(allocator, auth.base_url, parts[0], parts[1], parts[2], parts[3]);
+    defer allocator.free(target);
+
+    var response = http.get(allocator, target, .{
+        .max_body_bytes = options.max_body_bytes,
+        .timeout = options.timeout,
+        .retry = options.retry,
+        .headers = &.{.{ .name = "authorization", .value = auth.header }},
+        .credential_policy = auth.credential_policy,
+    }) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.Canceled => return error.Canceled,
+        error.ConcurrencyUnavailable => return error.ConcurrencyUnavailable,
+        error.ResponseTooLarge => return .{ .failed = .response_too_large },
+        else => return .{ .failed = .{ .transport = mapTransport(err) } },
+    };
+    defer response.deinit(allocator);
+    if (response.status != 200) {
+        return if (try notFound(allocator, response)) |reason| .{ .failed = reason } else .not_found;
+    }
+    if (!try isSuccessObject(allocator, response.body)) return .{ .failed = .invalid_response };
+    const body = response.body;
+    response.body = &.{};
+    return .{ .found = body };
+}
+
+fn putJson(http: *HttpClient, allocator: std.mem.Allocator, session: *const Session, parts: Target, body_json: []const u8, options: Options) Error!JsonOutcome {
+    if (!try isValidJsonObject(allocator, body_json)) return .{ .failed = .invalid_request };
+    const auth = prepareAuth(allocator, session) catch |err| return .{ .failed = try authFailure(err) };
+    defer auth.deinit(allocator);
+    const target = try buildTwoSegmentUrl(allocator, auth.base_url, parts[0], parts[1], parts[2], parts[3]);
+    defer allocator.free(target);
+    return sendJsonBody(.PUT, http, allocator, target, body_json, auth, options);
+}
+
+/// Null for HTTP 404 `M_NOT_FOUND`, and otherwise the failure.
+fn notFound(allocator: std.mem.Allocator, response: HttpClient.Response) std.mem.Allocator.Error!?Failure {
+    var failure = try statusFailure(allocator, response);
+    if (response.status != 404 or failure != .matrix_error or !std.mem.eql(u8, failure.matrix_error.value.errcode, "M_NOT_FOUND")) return failure;
+    failure.deinit();
+    return null;
+}
+
+fn authFailure(err: (discovery.BaseUrlError || error{InvalidAccessToken})) error{OutOfMemory}!Failure {
+    return switch (err) {
+        error.OutOfMemory => error.OutOfMemory,
+        error.InvalidBaseUrl => .invalid_base_url,
+        error.InsecureBaseUrl => .insecure_base_url,
+        error.InvalidAccessToken => .invalid_access_token,
+    };
+}
+
 pub fn isValidPathSegment(segment: []const u8) bool {
     if (segment.len == 0 or std.mem.findScalar(u8, segment, 0) != null) return false;
     if (!std.unicode.utf8ValidateSlice(segment)) return false;
@@ -651,7 +941,7 @@ fn isValidToken(bytes: []const u8) bool {
     return true;
 }
 
-const BodyMethod = enum { POST, PUT };
+const BodyMethod = enum { POST, PUT, DELETE };
 
 const Exchange = union(enum) { response: HttpClient.Response, failed: Failure };
 
@@ -666,7 +956,7 @@ fn exchange(
     options: Options,
 ) Error!Exchange {
     const post_options: HttpClient.PostOptions = .{
-        .content_type = HttpClient.json_content_type,
+        .content_type = if (method == .DELETE) null else HttpClient.json_content_type,
         .max_body_bytes = options.max_body_bytes,
         .timeout = options.timeout,
         .headers = &.{.{ .name = "authorization", .value = auth.header }},
@@ -675,6 +965,7 @@ fn exchange(
     const response = (switch (method) {
         .POST => http.post(allocator, target, body_json, post_options),
         .PUT => http.put(allocator, target, body_json, post_options),
+        .DELETE => http.delete(allocator, target, post_options),
     }) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         error.Canceled => return error.Canceled,
