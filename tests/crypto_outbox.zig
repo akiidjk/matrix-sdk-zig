@@ -729,18 +729,12 @@ test "replay.processAndCommit preserves processed_to_device on commit failure an
         try std.testing.expect(std.mem.find(u8, outcome.commit_failed.processed_to_device, "\"status\":\"decrypted\"") != null);
     }
 
-    // 2. H2: Post-commit flush returning a Zig error (200 {} to /keys/upload -> error.InvalidJson)
-    // still returns .committed with .flush = .{ .err = error.InvalidJson } and preserves processed_to_device!
+    // 2. H2: Post-commit flush returning a Zig error (e.g. OutOfMemory after commit)
+    // still returns .committed with .flush = .{ .err = error.OutOfMemory } and preserves processed_to_device!
     {
-        // Fresh machine has a pending keys_upload request so flushOutgoingRequests hits /keys/upload.
         const fresh_machine = try crypto.Machine.openMemory(alice, alice_device);
         defer fresh_machine.deinit() catch @panic("crypto shutdown failed");
         var fresh_client = Client.init(fresh_machine);
-
-        server.fail_upload_status = "200 OK";
-        server.fail_upload_body = "{}";
-        server.fail_upload_remaining = 1;
-        defer server.fail_upload_remaining = 0;
 
         const batch_json = "{\"next_batch\":\"s-h2\"}";
         const doc = try matrix.sync.parseBatch(allocator, batch_json);
@@ -750,28 +744,57 @@ test "replay.processAndCommit preserves processed_to_device on commit failure an
         var changes = try store.apply(null, &doc.value);
         defer changes.deinit();
 
-        const OkCommit = struct {
+        const PostCommitOom = struct {
+            child: std.mem.Allocator,
             committed: bool = false,
+
+            fn allocInterface(self: *@This()) std.mem.Allocator {
+                return .{ .ptr = self, .vtable = &.{
+                    .alloc = alloc,
+                    .resize = resize,
+                    .remap = remap,
+                    .free = free,
+                } };
+            }
+            fn alloc(ctx: *anyopaque, len: usize, alignment: std.mem.Alignment, ret_addr: usize) ?[*]u8 {
+                const self: *@This() = @ptrCast(@alignCast(ctx));
+                if (self.committed) return null;
+                return self.child.rawAlloc(len, alignment, ret_addr);
+            }
+            fn resize(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ret_addr: usize) bool {
+                const self: *@This() = @ptrCast(@alignCast(ctx));
+                if (self.committed and new_len > memory.len) return false;
+                return self.child.rawResize(memory, alignment, new_len, ret_addr);
+            }
+            fn remap(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ret_addr: usize) ?[*]u8 {
+                const self: *@This() = @ptrCast(@alignCast(ctx));
+                if (self.committed and new_len > memory.len) return null;
+                return self.child.rawRemap(memory, alignment, new_len, ret_addr);
+            }
+            fn free(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, ret_addr: usize) void {
+                const self: *@This() = @ptrCast(@alignCast(ctx));
+                self.child.rawFree(memory, alignment, ret_addr);
+            }
             fn commit(self: *@This(), _: std.mem.Allocator, _: matrix.SyncStore.Changes) error{Unreachable}!void {
                 self.committed = true;
             }
         };
-        var ok_ctx: OkCommit = .{};
+        var oom_ctx: PostCommitOom = .{ .child = allocator };
         var outcome = try replay.processAndCommit(
             &fresh_client,
             io,
-            allocator,
+            oom_ctx.allocInterface(),
             &doc.value,
             changes,
-            &ok_ctx,
-            OkCommit.commit,
+            &oom_ctx,
+            PostCommitOom.commit,
             .{ .http = &http, .session = &alice_session },
         );
         defer outcome.deinit(allocator);
-        try std.testing.expect(ok_ctx.committed);
+        try std.testing.expect(oom_ctx.committed);
         try std.testing.expect(outcome == .committed);
         try std.testing.expect(outcome.committed.flush == .err);
-        try std.testing.expectEqual(error.InvalidJson, outcome.committed.flush.err);
+        try std.testing.expectEqual(error.OutOfMemory, outcome.committed.flush.err);
         try std.testing.expectEqualStrings("[]", outcome.committed.processed_to_device);
     }
 
