@@ -236,6 +236,7 @@ fn addCrypto(
         "crypto/ffi/Cargo.toml",
         "crypto/ffi/Cargo.lock",
         "crypto/ffi/rust-toolchain.toml",
+        "crypto/ffi/src/backup.rs",
         "crypto/ffi/src/lib.rs",
         "crypto/ffi/src/requests.rs",
         "crypto/ffi/src/verification.rs",
@@ -281,6 +282,7 @@ fn addCrypto(
         .{ "test-crypto-client", "tests/crypto_client.zig" },
         .{ "test-crypto-verification", "tests/crypto_verification.zig" },
         .{ "test-crypto-outbox", "tests/crypto_outbox.zig" },
+        .{ "test-crypto-backup", "tests/crypto_backup.zig" },
     }) |suite| {
         const client_tests = b.addTest(.{ .root_module = b.createModule(.{
             .root_source_file = b.path(suite[1]),
@@ -321,6 +323,7 @@ fn addCrypto(
             .{ "synapse-crypto", "tests/synapse_crypto.zig" },
             .{ "synapse-crypto-verification", "tests/synapse_crypto_verification.zig" },
             .{ "synapse-crypto-replay", "tests/synapse_crypto_replay.zig" },
+            .{ "synapse-crypto-backup", "tests/synapse_crypto_backup.zig" },
         }) |probe| {
             const exe = b.addExecutable(.{ .name = probe[0], .root_module = b.createModule(.{
                 .root_source_file = b.path(probe[1]),
