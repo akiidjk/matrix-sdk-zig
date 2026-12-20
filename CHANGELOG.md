@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Support native `x86_64` and `aarch64` builds of `matrix_crypto` (`-Dcrypto=true`) across GNU/Linux, macOS, and Windows (GNU and MSVC ABIs) via the portable `crypto/build_ffi.zig` helper (replacing `crypto/build.sh`), expose `matrix_crypto_import_library` on Windows, and add a cross-OS `crypto` job to GitHub Actions CI.
 - Add `matrix.HttpClient.delete` for single-attempt HTTP `DELETE` requests without redirects.
 - Add M7.4 room key backup (`m.megolm_backup.v1.curve25519-aes-sha2`), SSSS secret storage and recovery (`m.secret_storage.v1.aes-hmac-sha2`, recovery-key-only), user account data endpoints, encrypted room key file export/import (`matrix_crypto.backup`), `keys_backup` flushing in `matrix_crypto.Client`, offline suite (`tests/crypto_backup.zig`), and live Synapse recovery probe (`tests/synapse_crypto_backup.zig`) when `-Dcrypto=true`.
 - Add `matrix_crypto.Outbox` (opt-in bounded encrypted retries and failure classification over `matrix.Outbox` without plaintext fallback) and `matrix_crypto.replay` (two-store sync commit ordering preserving decrypted to-device payloads on commit failures and capturing post-commit flush errors) when `-Dcrypto=true`. Add offline outbox/replay/rotation suites (`tests/crypto_outbox.zig`, `tests/crypto_replay_sqlite.zig`) and a live Synapse replay/rotation probe (`tests/synapse_crypto_replay.zig`).
