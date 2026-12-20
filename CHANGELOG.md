@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Add `matrix_crypto.Outbox` (opt-in bounded encrypted retries and failure classification over `matrix.Outbox` without plaintext fallback) and `matrix_crypto.replay` (two-store sync commit ordering preserving decrypted to-device payloads on commit failures and capturing post-commit flush errors) when `-Dcrypto=true`. Add offline outbox/replay/rotation suites (`tests/crypto_outbox.zig`, `tests/crypto_replay_sqlite.zig`) and a live Synapse replay/rotation probe (`tests/synapse_crypto_replay.zig`).
+- Add M7.3 cross-signing bootstrap/reset (with UIA and forced own-user key query), locked device/user trust inspection and mutation, to-device and in-room SAS verification (`matrix_crypto.verification`), `matrix.uia.UiaAuth.password`, and offline/live Synapse verification suites (`tests/crypto_verification.zig`, `tests/synapse_crypto_verification.zig`).
 - Add `matrix.messages.get` for remote room history, with opt-in retries.
 - Add `matrix_sqlite.Store.fillGap`, which saves a page of missing events in chronological order and shrinks or removes the gap in one transaction. `Store.save` can now return `PositionOverflow`. Databases upgrade to version 3 and older SDK versions refuse them. The upgrade changes the values of `TimelineEvent.position` and `Gap.position`, so discard positions kept outside the database.
 - Add `matrix.rooms` to create, join, leave and invite, and to send typing notifications, receipts and read markers. `rooms.uploadFilter` returns a filter ID for sync.
