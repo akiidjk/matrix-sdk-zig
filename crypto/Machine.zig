@@ -4,6 +4,7 @@
 const std = @import("std");
 const c = @import("c.zig");
 const verification = @import("verification.zig");
+const backup = @import("backup.zig");
 const input = c.Input.from;
 
 pub const Machine = opaque {
@@ -223,7 +224,18 @@ pub const Machine = opaque {
     pub const verificationState = verification.verificationState;
     pub const verificationAction = verification.verificationAction;
 
-    // Public for verification.zig only.
+    pub const backupInfo = backup.backupInfo;
+    pub const verifyBackup = backup.verifyBackup;
+    pub const enableBackup = backup.enableBackup;
+    pub const disableBackup = backup.disableBackup;
+    pub const backupStatus = backup.backupStatus;
+    pub const importBackup = backup.importBackup;
+    pub const exportSecret = backup.exportSecret;
+    pub const importCrossSigning = backup.importCrossSigning;
+    pub const exportRoomKeys = backup.exportRoomKeys;
+    pub const importRoomKeys = backup.importRoomKeys;
+
+    // Public for verification.zig and backup.zig only.
     pub fn handle(self: *Machine) *c.Machine {
         return @ptrCast(self);
     }
