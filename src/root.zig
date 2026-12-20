@@ -15,6 +15,7 @@ pub const MxcUri = @import("MxcUri.zig");
 pub const Event = @import("Event.zig");
 pub const encrypted_media = @import("encrypted_media.zig");
 pub const media_events = @import("media_events.zig");
+pub const MediaCache = @import("MediaCache.zig");
 
 pub const MatrixError = @import("MatrixError.zig");
 pub const RetryPolicy = @import("RetryPolicy.zig");
