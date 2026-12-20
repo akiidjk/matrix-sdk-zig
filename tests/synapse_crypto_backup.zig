@@ -245,7 +245,9 @@ const Device = struct {
 
     /// Queries our own devices. The recovered identity must have signed `other`.
     fn expectTrusted(self: *Device, other: *const Device) !void {
-        const requests = try self.machine.?.queryKeys(self.gpa, "[\"@alice:matrix.test\"]");
+        const users = try std.json.Stringify.valueAlloc(self.gpa, &[_][]const u8{self.session.user_id}, .{});
+        defer self.gpa.free(users);
+        const requests = try self.machine.?.queryKeys(self.gpa, users);
         defer self.gpa.free(requests);
         var sent = try self.client.sendRequests(self.io, self.gpa, self.http, &self.session, requests, .{ .timeout = timeout });
         defer sent.deinit(self.gpa);

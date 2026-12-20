@@ -9,8 +9,11 @@ use matrix_sdk_crypto::{
     olm::ExportedRoomKey,
     secret_storage::{AesHmacSha2EncryptedData, DecodeError, SecretStorageKey},
     store::types::BackupDecryptionKey,
-    types::RoomKeyBackupInfo,
-    vodozemac::base64_decode,
+    types::{EventEncryptionAlgorithm, RoomKeyBackupInfo},
+    vodozemac::{
+        base64_decode,
+        megolm::{InboundGroupSession, SessionConfig},
+    },
 };
 use ruma::{
     OwnedRoomId, RoomId,
@@ -188,8 +191,10 @@ pub unsafe extern "C" fn matrix_crypto_machine_enable_backup(
             }
             machine.runtime.block_on(async {
                 let backup = machine.olm.backup_machine();
-                // The store knows only whether a room key is backed up, not where.
-                if backup.backup_version().await.as_deref() != Some(version) {
+                let stored = backup.get_backup_keys().await?.decryption_key;
+                let is_same_key = stored.is_some_and(|stored| stored.backup_key_matches(&info));
+                // The store knows only whether a room key is backed up, not where or for which key.
+                if !is_same_key || backup.backup_version().await.as_deref() != Some(version) {
                     backup.disable_backup().await?;
                 }
                 let public = key.megolm_v1_public_key();
@@ -303,6 +308,7 @@ async fn import(
     version: Option<&str>,
 ) -> Result<Vec<u8>> {
     let total = keys.len() + failed;
+    keys.retain(has_own_session_id);
     // The SQLite store replaces a session with one of the same ID from another room. Anyone can
     // encrypt to the public backup key, so such an entry could destroy a key that we hold.
     let mut known: HashMap<String, OwnedRoomId> = olm
@@ -331,9 +337,15 @@ async fn import(
     encode(&ImportOutput {
         imported: result.imported_count,
         total,
-        // Upstream also drops keys of an unknown algorithm.
         failed: total - result.total_count,
     })
+}
+
+/// Upstream stores a room key under the session ID that its sender claims, and never compares it.
+fn has_own_session_id(key: &ExportedRoomKey) -> bool {
+    key.algorithm == EventEncryptionAlgorithm::MegolmV1AesSha2
+        && InboundGroupSession::import(&key.session_key, SessionConfig::version_1()).session_id()
+            == key.session_id
 }
 
 #[unsafe(no_mangle)]
@@ -355,9 +367,11 @@ pub unsafe extern "C" fn matrix_crypto_secret_storage_key_create(
             key_id: key.key_id(),
             content: key.event_content(),
         })?;
+        let info = Bytes::owned(info);
+        let recovery_key = Bytes::owned(key.to_base58().into_bytes());
         unsafe {
-            out.write(Bytes::owned(info));
-            out_recovery_key.write(Bytes::owned(key.to_base58().into_bytes()));
+            out.write(info);
+            out_recovery_key.write(recovery_key);
         }
         Ok(())
     })
@@ -531,7 +545,7 @@ pub unsafe extern "C" fn matrix_crypto_machine_import_room_keys(
     output(machine, out, out_error, |machine| {
         let file = file.nonempty()?;
         let passphrase = passphrase.nonempty()?;
-        if !file_rounds(file).is_some_and(|rounds| rounds <= *ROUNDS.end()) {
+        if !file_rounds(file).is_some_and(|rounds| (1..=*ROUNDS.end()).contains(&rounds)) {
             return Err(Code::InvalidArgument);
         }
         let keys =
@@ -542,13 +556,21 @@ pub unsafe extern "C" fn matrix_crypto_machine_import_room_keys(
     })
 }
 
-/// Key derivation rounds of a room key file: after the version byte, the salt and the IV.
+/// Key derivation rounds of a room key file: after the version byte, the salt and the IV. Upstream
+/// can panic on a file without room for the MAC. Must select the same lines as upstream.
 fn file_rounds(file: &str) -> Option<u32> {
+    const MAC_LENGTH: usize = 32;
     let payload: String = file
         .lines()
-        .filter(|line| !line.starts_with("-----"))
+        .filter(|line| {
+            !line.starts_with("-----BEGIN MEGOLM SESSION DATA-----")
+                && !line.starts_with("-----END MEGOLM SESSION DATA-----")
+        })
         .collect();
     let decoded = base64_decode(payload).ok()?;
+    if decoded.len() < 37 + MAC_LENGTH {
+        return None;
+    }
     let rounds = decoded.get(33..37)?;
     Some(u32::from_be_bytes(rounds.try_into().ok()?))
 }
@@ -558,6 +580,10 @@ mod tests {
     use std::{ptr, slice};
 
     use serde_json::{Value, json};
+
+    use matrix_sdk_crypto::vodozemac::{
+        Curve25519PublicKey, base64_encode, pk_encryption::PkEncryption,
+    };
 
     use super::*;
     use crate::{
@@ -696,6 +722,27 @@ mod tests {
             .unwrap();
         }
 
+        fn room_keys(&self) -> Vec<Value> {
+            let machine = unsafe { &*self.0 };
+            let room_keys = machine
+                .runtime
+                .block_on(machine.olm.store().export_room_keys(|_| true))
+                .unwrap();
+            room_keys.iter().map(|key| json!(key)).collect()
+        }
+
+        fn import_file(&self, file: &str, passphrase: &str) -> Result<String> {
+            call(|out| unsafe {
+                matrix_crypto_machine_import_room_keys(
+                    self.0,
+                    input(file),
+                    input(passphrase),
+                    out,
+                    OK,
+                )
+            })
+        }
+
         fn import(&self, room: &str, keys: &Value) -> Result<String> {
             call(|out| unsafe {
                 matrix_crypto_machine_import_backup(
@@ -707,6 +754,32 @@ mod tests {
                 )
             })
         }
+    }
+
+    /// Encrypts a room key like any client that knows the public backup key can.
+    fn back_up(info: &Value, room_key: &Value) -> Value {
+        let public = info["auth_data"]["public_key"].as_str().unwrap();
+        let message = PkEncryption::from_key(Curve25519PublicKey::from_base64(public).unwrap())
+            .encrypt(room_key.to_string().as_bytes())
+            .unwrap();
+        json!({
+            "first_message_index": 0,
+            "forwarded_count": 0,
+            "is_verified": true,
+            "session_data": {
+                "ciphertext": base64_encode(message.ciphertext),
+                "mac": base64_encode(message.mac),
+                "ephemeral": message.ephemeral_key.to_base64(),
+            },
+        })
+    }
+
+    fn export(room_keys: &[Value], rounds: u32) -> String {
+        let room_keys: Vec<ExportedRoomKey> = room_keys
+            .iter()
+            .map(|room_key| serde_json::from_value(room_key.clone()).unwrap())
+            .collect();
+        encrypt_room_key_export(&room_keys, "p", rounds).unwrap()
     }
 
     fn create_key() -> String {
@@ -823,6 +896,81 @@ mod tests {
             assert_eq!(second.import(room, &keys), Err(Code::InvalidJson));
         }
         assert_eq!(second.import("room", &keys), Err(Code::InvalidArgument));
+    }
+
+    #[test]
+    fn a_forged_session_id_or_algorithm_neither_imports_nor_displaces_the_real_key() {
+        const EVIL: &str = "!0:evil.example";
+        let alice = Device::memory("ALICE");
+        alice.share(ROOM);
+        let real = alice.room_keys().remove(0);
+        let mallory = Device::memory("MALLORY");
+        mallory.share(ROOM);
+        let mut renamed = mallory.room_keys().remove(0);
+        renamed["session_id"] = real["session_id"].clone();
+        let mut moved = renamed.clone();
+        moved["room_id"] = json!(EVIL);
+        let mut unsupported = real.clone();
+        unsupported["room_id"] = json!(EVIL);
+        unsupported["algorithm"] = json!("org.example.unknown");
+
+        let key = create_key();
+        let info = alice.info(&key).unwrap();
+        for forged in [renamed, moved, unsupported] {
+            let by_backup = Device::memory("BACKUP");
+            by_backup.enable(&info, "1", &key).unwrap();
+            let parsed = serde_json::from_str(&info).unwrap();
+            let rooms = |room_key: &Value| {
+                let session_id = room_key["session_id"].as_str().unwrap();
+                json!({ "sessions": { session_id: back_up(&parsed, room_key) } })
+            };
+            let room = forged["room_id"].as_str().unwrap();
+            let only = json!({ "rooms": { room: rooms(&forged) } });
+            assert_eq!(value(by_backup.import("", &only)), counts(0, 1, 1));
+            assert_eq!(by_backup.status()["total"], 0);
+            if room == EVIL {
+                let both = json!({ "rooms": { EVIL: rooms(&forged), ROOM: rooms(&real) } });
+                assert_eq!(value(by_backup.import("", &both)), counts(1, 2, 1));
+            } else {
+                let honest = json!({ "rooms": { ROOM: rooms(&real) } });
+                assert_eq!(value(by_backup.import("", &honest)), counts(1, 1, 0));
+            }
+            assert_eq!(by_backup.room_keys()[0]["session_key"], real["session_key"]);
+
+            let by_file = Device::memory("FILE");
+            let file = export(&[forged, real.clone()], 1);
+            assert_eq!(value(by_file.import_file(&file, "p")), counts(1, 2, 1));
+            assert_eq!(by_file.room_keys()[0]["session_key"], real["session_key"]);
+        }
+    }
+
+    #[test]
+    fn another_key_for_the_same_version_backs_everything_up_again() {
+        // Upstream's memory store remembers each version's room keys and cannot forget them.
+        let dir =
+            std::env::temp_dir().join(format!("matrix-crypto-{}", ruma::TransactionId::new()));
+        let alice = Device::sqlite(dir.to_str().unwrap(), "ALICE");
+        alice.share(ROOM);
+        let (old, new) = (create_key(), create_key());
+        let info = alice.info(&new).unwrap();
+        for acknowledged in [false, true] {
+            alice.enable(&alice.info(&old).unwrap(), "1", &old).unwrap();
+            let request = alice.pending().unwrap();
+            if acknowledged {
+                alice.acknowledge(&request);
+            }
+            alice.enable(&info, "1", &new).unwrap();
+            assert_eq!(
+                alice.status(),
+                json!({ "version": "1", "total": 1, "backed_up": 0 })
+            );
+            let second = Device::memory("SECOND");
+            second.enable(&info, "1", &new).unwrap();
+            let body = &alice.pending().unwrap()["body"];
+            assert_eq!(value(second.import("", body)), counts(1, 1, 0));
+        }
+        drop(alice);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
@@ -1029,17 +1177,7 @@ mod tests {
             })
         };
         let second = Device::memory("SECOND");
-        let import = |file: &str, passphrase: &str| {
-            call(|out| unsafe {
-                matrix_crypto_machine_import_room_keys(
-                    second.0,
-                    input(file),
-                    input(passphrase),
-                    out,
-                    OK,
-                )
-            })
-        };
+        let import = |file: &str, passphrase: &str| second.import_file(file, passphrase);
         let file = export(ROOM, "synthetic", 10_000).unwrap();
         assert!(file.starts_with("-----BEGIN MEGOLM SESSION DATA-----"));
         assert_eq!(import(&file, "wrong"), Err(Code::Crypto));
@@ -1056,14 +1194,25 @@ mod tests {
         ] {
             assert_eq!(export(room, passphrase, rounds), Err(Code::InvalidArgument));
         }
-        let mut payload = vec![1u8; 100];
-        payload[33..37].copy_from_slice(&u32::MAX.to_be_bytes());
-        let hostile = format!(
-            "-----BEGIN MEGOLM SESSION DATA-----\n{}\n-----END MEGOLM SESSION DATA-----",
-            matrix_sdk_crypto::vodozemac::base64_encode(payload)
-        );
-        for bad in ["", "text", hostile.as_str()] {
-            assert_eq!(import(bad, "p"), Err(Code::InvalidArgument));
+        let armor = |length: usize, rounds: u32| {
+            let mut payload = vec![1u8; length];
+            payload[33..37].copy_from_slice(&rounds.to_be_bytes());
+            let payload = base64_encode(payload);
+            format!(
+                "-----BEGIN MEGOLM SESSION DATA-----\n{payload}\n-----END MEGOLM SESSION DATA-----"
+            )
+        };
+        // Long enough for every field, so the MAC decides.
+        assert_eq!(import(&armor(69, 1), "p"), Err(Code::Crypto));
+        let no_rounds = self::export(&alice.room_keys(), 0);
+        // Upstream keeps this line, so the rounds would be read from other bytes.
+        let dashes = armor(100, 1).replace("DATA-----\nAQ", "DATA-----\n-----x\nAQ");
+        let mut refused = vec![String::new(), "text".into(), no_rounds, dashes];
+        refused.push(armor(100, u32::MAX));
+        refused.push(armor(100, 0));
+        refused.extend((37..69).map(|length| armor(length, 1)));
+        for bad in refused {
+            assert_eq!(import(&bad, "p"), Err(Code::InvalidArgument), "{bad}");
         }
     }
 

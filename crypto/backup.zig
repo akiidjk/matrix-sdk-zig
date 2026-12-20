@@ -57,7 +57,8 @@ pub const ImportResult = struct {
     /// New room keys, and better versions of known ones.
     imported: usize,
     total: usize,
-    /// Malformed room keys, or ones encrypted with another key.
+    /// Malformed room keys, ones encrypted with another key, or ones that claim the session ID of
+    /// another key.
     failed: usize,
 };
 
@@ -112,6 +113,11 @@ pub const RecoveryKey = struct {
     /// Checks the format and the parity byte.
     pub fn isWellFormed(recovery_key: []const u8) bool {
         return c.matrix_crypto_secret_storage_key_check(input(recovery_key), input("id"), input("{\"algorithm\":\"m.secret_storage.v1.aes-hmac-sha2\"}"), null) == .ok;
+    }
+
+    /// Whether `recovery_key` is the key that `content_json` describes.
+    pub fn isValid(self: *const RecoveryKey) bool {
+        return c.matrix_crypto_secret_storage_key_check(input(self.recovery_key), input(self.key_id), input(self.content_json), null) == .ok;
     }
 
     fn dupe(allocator: std.mem.Allocator, recovery_key: []const u8, key_id: []const u8, content_json: []const u8) std.mem.Allocator.Error!RecoveryKey {
@@ -282,6 +288,7 @@ pub const ReplaceOptions = struct {
 pub const RestoreOptions = struct {
     /// Null downloads every room in one response.
     room_id: ?[]const u8 = null,
+    /// Higher limits than the default have no effect.
     max_body_bytes: usize = default_max_download_bytes,
     timeout: std.Io.Timeout = matrix.HttpClient.default_timeout,
     retry: matrix.HttpClient.RetryPolicy = .none,

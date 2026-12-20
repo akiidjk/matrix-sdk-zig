@@ -19,7 +19,7 @@ last_method_buf: [16]u8 = undefined,
 last_headers_len: std.atomic.Value(usize) = .init(0),
 last_headers_buf: [4096]u8 = undefined,
 last_body_len: std.atomic.Value(usize) = .init(0),
-last_body_buf: [16384]u8 = undefined,
+last_body_buf: [128 * 1024]u8 = undefined,
 handler: Handler,
 
 fn recordTarget(self: *TestServer, target: []const u8) void {

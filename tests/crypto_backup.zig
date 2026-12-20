@@ -511,6 +511,8 @@ test "a failing backup is not acknowledged and holds back no other request" {
         .{ "200 OK", "{\"errcode\":\"M_UNKNOWN\",\"error\":\"synthetic\"}", .invalid_response },
         .{ "200 OK", "[]", .invalid_response },
         .{ "200 OK", "{", .invalid_response },
+        .{ "200 OK", "{}", .invalid_response },
+        .{ "200 OK", "{\"count\":1}", .invalid_response },
     }, 0..) |case, index| {
         hub.fault = .{ .match = "PUT " ++ client_path ++ "room_keys/keys", .status = case[0], .body = case[1] };
         var txn: [8]u8 = undefined;
@@ -540,6 +542,42 @@ test "a failing backup is not acknowledged and holds back no other request" {
     hub.fault = null;
     try first.expectUploaded(1);
     try first.expectStatus("1", 1, 1);
+}
+
+test "more room keys than fit in one request are uploaded in batches and restored" {
+    var hub: Hub = undefined;
+    try hub.start();
+    defer hub.deinit();
+    var http = matrix.HttpClient.init(allocator, io);
+    defer http.deinit();
+    var first = try Party.init(&hub, &http, "FIRST");
+    defer first.deinit();
+    const total = 101;
+    for (0..total) |_| {
+        try first.machine.invalidateGroupSession(room_a);
+        allocator.free(try first.machine.shareRoomKey(allocator, room_a, "[]"));
+    }
+    try first.expectCreated(false, "1");
+    try first.expectStatus("1", total, 0);
+    var flushed = try first.flush();
+    defer flushed.deinit(allocator);
+    try std.testing.expect(flushed == .flushed);
+    try first.expectStatus("1", total, 100);
+    try first.expectUploaded(1);
+    try first.expectStatus("1", total, total);
+
+    // Both batches in one call.
+    try first.expectCreated(true, "2");
+    try first.expectUploaded(2);
+    try std.testing.expectEqual(total, Hub.countKeys(&hub.backups.items[1]));
+    var key = try RecoveryKey.create(allocator);
+    defer key.deinit(allocator);
+    try first.bootstrap(false);
+    try first.expectStored(&key, false);
+    var second = try Party.init(&hub, &http, "SECOND");
+    defer second.deinit();
+    try second.expectRecovered(key.recovery_key, .{ .backup = .recovered, .cross_signing = .recovered });
+    try second.expectRestored(null, .{ .imported = total, .total = total, .failed = 0 });
 }
 
 test "a backup version can be replaced, deleted and disabled" {
@@ -663,18 +701,19 @@ test "recovery refuses wrong keys and changed secrets and reports what is missin
             try std.testing.expectEqual(name, outcome.failed.invalid_secret);
         }
     }
-    // The MAC does not cover the IV. The public keys reveal the change instead.
-    {
-        const entry = hub.secretEntry(.backup_key).getPtr("iv").?;
+    // The MAC does not cover the IV, but a changed one yields bytes that are not text.
+    for (std.enums.values(Secret)) |name| {
+        const entry = hub.secretEntry(name).getPtr("iv").?;
         const original = entry.*;
         defer entry.* = original;
         entry.* = .{ .string = "AAAAAAAAAAAAAAAAAAAAAA" };
         var outcome = try second.recover(key.recovery_key);
         defer outcome.deinit(allocator);
-        try std.testing.expect(outcome == .failed or outcome.recovered.backup == .mismatched);
+        try std.testing.expect(outcome == .failed and outcome.failed == .invalid_secret);
+        try std.testing.expectEqual(name, outcome.failed.invalid_secret);
     }
-    try second.client.disableBackup(io);
     try second.expectStatus(null, 0, 0);
+    try std.testing.expect(!(try second.client.crossSigningStatus(io)).has_master);
 
     // Missing pieces. Every case ends with the original account data.
     const saved = try hub.account_data.clone(a);
@@ -707,6 +746,8 @@ test "recovery refuses wrong keys and changed secrets and reports what is missin
     try hub.account_data.put(a, Secret.backup_key.name(), try parse(a, "{}"));
     _ = hub.account_data.orderedRemove(Secret.user_signing.name());
     try second.expectRecovered(key.recovery_key, .{ .backup = .missing, .cross_signing = .missing });
+    const partial = try second.client.crossSigningStatus(io);
+    try std.testing.expect(!partial.has_master and !partial.has_self_signing and !partial.has_user_signing);
     hub.account_data = try saved.clone(a);
 
     // The backup and the identity were replaced, but the stored secrets were not.
@@ -798,6 +839,15 @@ test "HTTP failures reach the caller and leave the setup repeatable" {
     var large = try second.client.restoreRoomKeys(io, allocator, &http, &second.session, .{ .max_body_bytes = 64 });
     defer large.deinit(allocator);
     try std.testing.expect(large.failed.http == .response_too_large);
+    // The backend refuses larger inputs, so a higher limit does not help.
+    const padded = try hub.arena.allocator().alloc(u8, crypto.backup.default_max_download_bytes + 1);
+    @memset(padded, ' ');
+    const empty = "{\"rooms\":{}}";
+    @memcpy(padded[0..empty.len], empty);
+    hub.fault = .{ .match = "room_keys/keys", .body = padded };
+    var huge = try second.client.restoreRoomKeys(io, allocator, &http, &second.session, .{ .max_body_bytes = std.math.maxInt(usize) });
+    defer huge.deinit(allocator);
+    try std.testing.expect(huge.failed.http == .response_too_large);
 
     // A stalled answer ends at the deadline of the whole call.
     hub.fault = .{ .match = "user_signing", .status = "stall" };
@@ -841,6 +891,17 @@ test "invalid input, another session and an expired deadline fail before any req
     const unnamed: RecoveryKey = .{ .recovery_key = key.recovery_key, .key_id = &bad_id, .content_json = key.content_json };
     const refused = try party.setUp(&unnamed, false);
     try std.testing.expect(refused.failed == .invalid_request);
+    var stranger = try RecoveryKey.create(allocator);
+    defer stranger.deinit(allocator);
+    var malformed = "{}".*;
+    for ([_]RecoveryKey{
+        .{ .recovery_key = stranger.recovery_key, .key_id = key.key_id, .content_json = key.content_json },
+        .{ .recovery_key = key.recovery_key[0..4], .key_id = key.key_id, .content_json = key.content_json },
+        .{ .recovery_key = key.recovery_key, .key_id = key.key_id, .content_json = &malformed },
+    }) |bad| {
+        const outcome = try party.setUp(&bad, false);
+        try std.testing.expect(outcome == .failed and outcome.failed == .invalid_request);
+    }
 
     for ([_]struct { *const matrix.auth.Session, std.Io.Timeout }{
         .{ &other.session, .none },
@@ -979,6 +1040,7 @@ test "endpoints send exact requests and classify every answer" {
     }) |case| {
         for ([_]struct { []const u8, []const u8, []const u8 }{
             .{ "200 OK", version_body, case.ok },
+            .{ "200 OK", "{\"version\":\"1\",\"algorithm\":\"a\",\"auth_data\":[],\"count\":1,\"etag\":\"e\"}", if (case.call == .version or case.call == .current) "invalid_response" else case.ok },
             .{ "404 Not Found", "{\"errcode\":\"M_NOT_FOUND\",\"error\":\"synthetic\"}", case.missing },
             .{ "403 Forbidden", "{\"errcode\":\"M_NOT_FOUND\",\"error\":\"synthetic\"}", "matrix_error" },
             .{ "404 Not Found", "{\"errcode\":\"M_UNRECOGNIZED\",\"error\":\"synthetic\"}", "matrix_error" },
@@ -1002,6 +1064,7 @@ test "endpoints send exact requests and classify every answer" {
             try std.testing.expectEqualStrings(case.target, server.lastTarget()[client_path.len..]);
             try std.testing.expectEqualStrings(case.sent, server.lastBody());
             try std.testing.expectEqualStrings("Bearer tok", server.lastHeader("authorization").?);
+            try std.testing.expectEqual(case.sent.len != 0, server.lastHeader("content-type") != null);
         }
         // Only GET requests retry, and only if asked to.
         Wire.status = "503 Service Unavailable";
@@ -1013,6 +1076,12 @@ test "endpoints send exact requests and classify every answer" {
     }
 
     const before = server.requests.load(.acquire);
+    for ([_][]const u8{ "alice", "@alice" }) |user| {
+        var stranger = session;
+        stranger.user_id = @constCast(user);
+        try std.testing.expectEqualStrings("invalid_request", Wire.name(try endpoints.accountData(&http, allocator, &stranger, "m.a", .{})));
+        try std.testing.expectEqualStrings("invalid_request", Wire.name(try endpoints.setAccountData(&http, allocator, &stranger, "m.a", "{}", .{})));
+    }
     for ([_][]const u8{ "", ".", "..", "a\x00", "\xff" }) |bad| {
         try std.testing.expectEqualStrings("invalid_request", Wire.name(try endpoints.backupVersion(&http, allocator, &session, bad, .{})));
         try std.testing.expectEqualStrings("invalid_request", Wire.name(try endpoints.uploadRoomKeys(&http, allocator, &session, bad, "{}", .{})));

@@ -692,7 +692,7 @@ pub fn backupVersion(
         error.OutOfMemory => return error.OutOfMemory,
         else => return .{ .failed = .invalid_response },
     };
-    if (!isValidPathSegment(doc.value.version)) {
+    if (!isValidPathSegment(doc.value.version) or doc.value.auth_data != .object) {
         doc.deinit();
         return .{ .failed = .invalid_response };
     }
@@ -767,7 +767,7 @@ pub fn accountData(
     event_type: []const u8,
     options: GetOptions,
 ) Error!LookupOutcome {
-    if (!isValidPathSegment(event_type)) return .{ .failed = .invalid_request };
+    if (!isValidAccountData(session, event_type)) return .{ .failed = .invalid_request };
     return lookup(http, allocator, session, .{ "/_matrix/client/v3/user/", session.user_id, "/account_data/", event_type }, options);
 }
 
@@ -781,8 +781,13 @@ pub fn setAccountData(
     content_json: []const u8,
     options: Options,
 ) Error!JsonOutcome {
-    if (!isValidPathSegment(event_type)) return .{ .failed = .invalid_request };
+    if (!isValidAccountData(session, event_type)) return .{ .failed = .invalid_request };
     return putJson(http, allocator, session, .{ "/_matrix/client/v3/user/", session.user_id, "/account_data/", event_type }, content_json, options);
+}
+
+fn isValidAccountData(session: *const Session, event_type: []const u8) bool {
+    _ = matrix.UserId.parseHistorical(session.user_id) catch return false;
+    return isValidPathSegment(event_type);
 }
 
 /// Path and query: literal, encoded, literal, encoded.
@@ -951,7 +956,7 @@ fn exchange(
     options: Options,
 ) Error!Exchange {
     const post_options: HttpClient.PostOptions = .{
-        .content_type = HttpClient.json_content_type,
+        .content_type = if (method == .DELETE) null else HttpClient.json_content_type,
         .max_body_bytes = options.max_body_bytes,
         .timeout = options.timeout,
         .headers = &.{.{ .name = "authorization", .value = auth.header }},

@@ -325,7 +325,8 @@ MatrixCryptoErrorCode matrix_crypto_machine_verify_backup(
 /*
  * Stores the key and backs up room keys to this version, also after the store is opened again.
  * Returns MATRIX_CRYPTO_ERR_INVALID_STATE if the key does not belong to info_json. Changing the
- * version marks every room key as not backed up. The backup request is the last one of
+ * version or its key marks every room key as not backed up, except that a memory machine remembers
+ * the room keys of each version. The backup request is the last one of
  * matrix_crypto_machine_outgoing_requests and holds at most 100 room keys.
  */
 MatrixCryptoErrorCode matrix_crypto_machine_enable_backup(
@@ -343,7 +344,8 @@ MatrixCryptoErrorCode matrix_crypto_machine_backup_status(
 /*
  * Imports the answer of GET /room_keys/keys, or of /room_keys/keys/{roomId} with a nonempty
  * room_id, for the enabled version. Returns {"imported","total","failed"}: a key that is already
- * known at least as well counts in neither "imported" nor "failed". A backup does not prove who
+ * known at least as well counts in neither "imported" nor "failed". An unsupported algorithm or a
+ * session ID that does not belong to the room key counts as failed. A backup does not prove who
  * created its room keys, and decrypted events report that in encryption_info.
  */
 MatrixCryptoErrorCode matrix_crypto_machine_import_backup(
