@@ -1,4 +1,5 @@
 const std = @import("std");
+const crypto_ffi = @import("crypto/build_ffi.zig");
 
 pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
@@ -42,6 +43,14 @@ pub fn build(b: *std.Build) void {
     check.dependOn(&tests.step);
     test_step.dependOn(&b.addRunArtifact(tests).step);
     b.getInstallStep().dependOn(&tests.step);
+
+    const build_ffi_tests = b.addTest(.{ .root_module = b.createModule(.{
+        .root_source_file = b.path("crypto/build_ffi.zig"),
+        .target = b.graph.host,
+        .optimize = optimize,
+    }) });
+    check.dependOn(&build_ffi_tests.step);
+    test_step.dependOn(&b.addRunArtifact(build_ffi_tests).step);
 
     // Consumers opt in, so others neither download nor compile SQLite.
     const sqlite_enabled = b.option(bool, "sqlite", "Provide the matrix_sqlite module (default: only in this repository)") orelse
@@ -194,25 +203,35 @@ fn addCrypto(
     test_step: *std.Build.Step,
 ) void {
     const test_crypto = b.step("test-crypto", "Run the offline crypto ABI and client tests");
-    const host = b.graph.host.result;
-    if (target.result.os.tag != .linux or target.result.abi != .gnu or
-        host.os.tag != .linux or host.abi != .gnu or target.result.cpu.arch != host.cpu.arch)
-    {
-        const fail = b.addFail("matrix_crypto currently requires a native GNU/Linux target");
+    const spec = crypto_ffi.resolveTarget(b.graph.host.result, target.result) orelse {
+        const fail = b.addFail(crypto_ffi.unsupported_target_message);
         check.dependOn(&fail.step);
         test_step.dependOn(&fail.step);
         test_crypto.dependOn(&fail.step);
         b.getInstallStep().dependOn(&fail.step);
         return;
-    }
+    };
 
-    const cargo = b.addSystemCommand(&.{"sh"});
+    const build_ffi = b.addExecutable(.{
+        .name = "build-matrix-crypto-ffi",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("crypto/build_ffi.zig"),
+            .target = b.graph.host,
+            .optimize = .debug,
+        }),
+    });
+    const cargo = b.addRunArtifact(build_ffi);
     cargo.setName("build matrix_crypto with Cargo");
-    cargo.addFileArg(b.path("crypto/build.sh"));
     cargo.setCwd(b.path("crypto/ffi"));
+    cargo.addArg(@tagName(spec.platform));
+    cargo.addArg(spec.rust_target);
     cargo.addArg(if (optimize == .debug) "dev" else "release");
-    cargo.addDirectoryArg2(.cache_root, .{ .suffix = "/matrix-crypto-cargo", .make_absolute = true });
-    const library = cargo.addOutputFileArg2("libmatrix_crypto.so", .{ .make_absolute = true });
+    cargo.addDirectoryArg2(.cache_root, .{ .make_absolute = true });
+    const library = cargo.addOutputFileArg2(spec.library_name, .{ .make_absolute = true });
+    const import_library = if (spec.import_library_name) |name|
+        cargo.addOutputFileArg2(name, .{ .make_absolute = true })
+    else
+        null;
     for ([_][]const u8{
         "crypto/ffi/Cargo.toml",
         "crypto/ffi/Cargo.lock",
@@ -230,13 +249,21 @@ fn addCrypto(
         .link_libc = true,
         .imports = &.{.{ .name = "matrix", .module = matrix }},
     });
-    matrix_crypto.addObjectFile(library);
-    matrix_crypto.addRPathSpecial("$ORIGIN");
-    matrix_crypto.addRPathSpecial("$ORIGIN/../lib");
+    matrix_crypto.addObjectFile(import_library orelse library);
+    for (spec.rpaths) |rpath| matrix_crypto.addRPathSpecial(rpath);
     b.addNamedLazyPath("matrix_crypto_library", library);
-    b.getInstallStep().dependOn(&b.addInstallLibFile(library, "libmatrix_crypto.so").step);
+    if (import_library) |import_lib| {
+        b.addNamedLazyPath("matrix_crypto_import_library", import_lib);
+        b.getInstallStep().dependOn(&b.addInstallLibFile(import_lib, spec.import_library_name.?).step);
+    }
+    if (spec.install_in_bin) {
+        b.getInstallStep().dependOn(&b.addInstallBinFile(library, spec.library_name).step);
+    } else {
+        b.getInstallStep().dependOn(&b.addInstallLibFile(library, spec.library_name).step);
+    }
     b.getInstallStep().dependOn(&b.addInstallHeaderFile(b.path("crypto/include/matrix_crypto.h"), "matrix_crypto.h").step);
 
+    const exe_ext = target.result.exeFileExt();
     const tests = b.addTest(.{ .root_module = b.createModule(.{
         .root_source_file = b.path("tests/crypto.zig"),
         .target = target,
@@ -245,8 +272,8 @@ fn addCrypto(
     }) });
     check.dependOn(&tests.step);
     const test_files = b.addWriteFiles();
-    _ = test_files.addCopyFile(library, "libmatrix_crypto.so");
-    const run = b.addRunFile(test_files.addCopyFile(tests.getEmittedBin(), "test-crypto"));
+    _ = test_files.addCopyFile(library, spec.library_name);
+    const run = b.addRunFile(test_files.addCopyFile(tests.getEmittedBin(), b.fmt("test-crypto{s}", .{exe_ext})));
     run.enableTestRunnerMode();
     test_crypto.dependOn(&run.step);
     test_step.dependOn(&run.step);
@@ -267,7 +294,7 @@ fn addCrypto(
             },
         }) });
         check.dependOn(&client_tests.step);
-        const run_client = b.addRunFile(test_files.addCopyFile(client_tests.getEmittedBin(), suite[0]));
+        const run_client = b.addRunFile(test_files.addCopyFile(client_tests.getEmittedBin(), b.fmt("{s}{s}", .{ suite[0], exe_ext })));
         run_client.enableTestRunnerMode();
         test_crypto.dependOn(&run_client.step);
         test_step.dependOn(&run_client.step);
@@ -285,7 +312,7 @@ fn addCrypto(
             },
         }) });
         check.dependOn(&replay_sqlite_tests.step);
-        const run_replay_sqlite = b.addRunFile(test_files.addCopyFile(replay_sqlite_tests.getEmittedBin(), "test-crypto-replay-sqlite"));
+        const run_replay_sqlite = b.addRunFile(test_files.addCopyFile(replay_sqlite_tests.getEmittedBin(), b.fmt("test-crypto-replay-sqlite{s}", .{exe_ext})));
         run_replay_sqlite.enableTestRunnerMode();
         test_crypto.dependOn(&run_replay_sqlite.step);
         test_step.dependOn(&run_replay_sqlite.step);
@@ -309,7 +336,7 @@ fn addCrypto(
                 },
             }) });
             check.dependOn(&exe.step);
-            integration.addFileArg(test_files.addCopyFile(exe.getEmittedBin(), probe[0]));
+            integration.addFileArg(test_files.addCopyFile(exe.getEmittedBin(), b.fmt("{s}{s}", .{ probe[0], exe_ext })));
         }
         b.step("test-integration-crypto", "Check E2EE exchange against disposable Synapse and PostgreSQL").dependOn(&integration.step);
     }
