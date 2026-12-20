@@ -132,6 +132,7 @@ test "identifiers serialize as Matrix strings" {
 
 test {
     _ = @import("http.zig");
+    _ = @import("http_stream.zig");
     _ = @import("retry.zig");
     _ = @import("discovery.zig");
     _ = @import("auth.zig");
@@ -144,6 +145,9 @@ test {
     _ = @import("sync_client.zig");
     _ = @import("messages.zig");
     _ = @import("rooms.zig");
+    _ = @import("encrypted_media.zig");
+    _ = @import("media_cache.zig");
+    _ = @import("media.zig");
 }
 
 test "typed views distinguish omitted fields from null and reject byte arrays as strings" {

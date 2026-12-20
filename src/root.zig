@@ -10,8 +10,12 @@ pub const RoomId = identifiers.RoomId;
 pub const EventId = identifiers.EventId;
 pub const RoomAlias = identifiers.RoomAlias;
 pub const DeviceId = identifiers.DeviceId;
+pub const MxcUri = @import("MxcUri.zig");
 
 pub const Event = @import("Event.zig");
+pub const encrypted_media = @import("encrypted_media.zig");
+pub const media_events = @import("media_events.zig");
+pub const MediaCache = @import("MediaCache.zig");
 
 pub const MatrixError = @import("MatrixError.zig");
 pub const RetryPolicy = @import("RetryPolicy.zig");
@@ -27,6 +31,7 @@ pub const SyncStore = @import("SyncStore.zig");
 pub const SyncClient = @import("SyncClient.zig");
 pub const messages = @import("messages.zig");
 pub const rooms = @import("rooms.zig");
+pub const media = @import("media.zig");
 const json = @import("json.zig");
 pub const JsonError = json.Error;
 

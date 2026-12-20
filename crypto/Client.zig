@@ -265,6 +265,40 @@ pub fn sendEncryptedText(
     return self.sendEncryptedEvent(io, allocator, http, session, room_id, "m.room.message", txn_id, content_json, options);
 }
 
+/// Encrypts and sends a media message (`m.image`, `m.file`, `m.audio` or `m.video`) with the contract
+/// of `sendEncryptedEvent`.
+///
+/// Returns `.invalid_request` before taking the lock or connecting unless `content` is valid and refers
+/// only to encrypted media, uploaded with `matrix.media.uploadEncrypted`. A plain `url` or `thumbnail_url`
+/// would leave the media readable by the homeserver.
+/// Wipes the serialized content, which holds the attachment keys, before freeing it.
+pub fn sendEncryptedMedia(
+    self: *Client,
+    io: std.Io,
+    allocator: std.mem.Allocator,
+    http: *matrix.HttpClient,
+    session: *const matrix.auth.Session,
+    room_id: []const u8,
+    txn_id: []const u8,
+    content: matrix.media_events.MediaContent,
+    options: SendOptions,
+) SendError!SendOutcome {
+    // `validate`, called by `toJsonAlloc`, refuses a plain thumbnail of encrypted media.
+    if (content.source != .encrypted or !isValidRoomEvent(room_id, "m.room.message", txn_id)) {
+        return .{ .failed = .invalid_request };
+    }
+    const content_json = matrix.media_events.toJsonAlloc(allocator, content) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.InvalidMediaEvent => return .{ .failed = .invalid_request },
+    };
+    defer {
+        std.crypto.secureZero(u8, content_json);
+        allocator.free(content_json);
+    }
+    // Skips the JSON check of `sendEncryptedEvent`, whose parser would leave copies of the keys in freed memory.
+    return self.sendValidEvent(io, allocator, http, session, room_id, "m.room.message", txn_id, content_json, options);
+}
+
 /// Validates `session` matches the open `Machine`, fetches and enforces the room's
 /// `m.room.encryption` state (`m.megolm.v1.aes-sha2` plus rotation settings), fetches
 /// current `joined_members` (requiring the sender to be joined), tracks those users,
@@ -292,7 +326,22 @@ pub fn sendEncryptedEvent(
 ) SendError!SendOutcome {
     if (!isValidRoomEvent(room_id, event_type, txn_id)) return .{ .failed = .invalid_request };
     if (!try endpoints.isValidJsonObject(allocator, content_json)) return .{ .failed = .invalid_request };
+    return self.sendValidEvent(io, allocator, http, session, room_id, event_type, txn_id, content_json, options);
+}
 
+/// `sendEncryptedEvent` without validating the event.
+fn sendValidEvent(
+    self: *Client,
+    io: std.Io,
+    allocator: std.mem.Allocator,
+    http: *matrix.HttpClient,
+    session: *const matrix.auth.Session,
+    room_id: []const u8,
+    event_type: []const u8,
+    txn_id: []const u8,
+    content_json: []const u8,
+    options: SendOptions,
+) SendError!SendOutcome {
     const deadline = options.timeout.toDeadline(io);
     self.acquire(io, deadline) catch |err| switch (err) {
         error.Canceled => return error.Canceled,
