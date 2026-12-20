@@ -1162,6 +1162,181 @@ test "sendEncryptedMedia refuses plain media and encrypts attachment keys" {
     try std.testing.expectEqualDeep(valid, received);
 }
 
+const RelationRoom = struct {
+    server: SyntheticHomeserver = undefined,
+    http: matrix.HttpClient = undefined,
+    alice_session: matrix.auth.Session = undefined,
+    bob_session: matrix.auth.Session = undefined,
+    alice_machine: *crypto.Machine = undefined,
+    bob_machine: *crypto.Machine = undefined,
+    alice_client: Client = undefined,
+    bob_client: Client = undefined,
+    url_buf: [128]u8 = undefined,
+
+    fn start(self: *RelationRoom, io: std.Io, allocator: std.mem.Allocator) !void {
+        try self.server.start(io, allocator);
+        errdefer self.server.deinit();
+        const base_url = try self.server.url(&self.url_buf);
+        self.http = .init(allocator, io);
+        errdefer self.http.deinit();
+        self.alice_session = try .init(allocator, .{ .base_url = base_url, .scheme_policy = .allow_loopback_http, .user_id = alice, .access_token = "tok-alice", .device_id = alice_device });
+        errdefer self.alice_session.deinit(allocator);
+        self.bob_session = try .init(allocator, .{ .base_url = base_url, .scheme_policy = .allow_loopback_http, .user_id = bob, .access_token = "tok-bob", .device_id = bob_device });
+        errdefer self.bob_session.deinit(allocator);
+        self.alice_machine = try crypto.Machine.openMemory(alice, alice_device);
+        errdefer self.alice_machine.deinit() catch {};
+        self.bob_machine = try crypto.Machine.openMemory(bob, bob_device);
+        self.alice_client = Client.init(self.alice_machine);
+        self.bob_client = Client.init(self.bob_machine);
+        var flush = try self.bob_client.flushOutgoingRequests(io, allocator, &self.http, &self.bob_session, .{});
+        defer flush.deinit(allocator);
+        if (flush != .flushed) return error.FlushFailed;
+    }
+
+    fn deinit(self: *RelationRoom, allocator: std.mem.Allocator) void {
+        self.bob_machine.deinit() catch @panic("crypto shutdown failed");
+        self.alice_machine.deinit() catch @panic("crypto shutdown failed");
+        self.bob_session.deinit(allocator);
+        self.alice_session.deinit(allocator);
+        self.http.deinit();
+        self.server.deinit();
+    }
+
+    /// Returns the event ID, owned by the caller.
+    fn send(self: *RelationRoom, io: std.Io, allocator: std.mem.Allocator, event_type: []const u8, txn: []const u8, content: []const u8) ![]u8 {
+        var out = try self.alice_client.sendEncryptedEvent(io, allocator, &self.http, &self.alice_session, room_id, event_type, txn, content, .{});
+        defer out.deinit(allocator);
+        if (out != .sent) return error.SendFailed;
+        return allocator.dupe(u8, out.sent);
+    }
+
+    fn shareKeysWithBob(self: *RelationRoom, io: std.Io, allocator: std.mem.Allocator) !void {
+        const batch = try self.server.takeToDeviceBatch(allocator, bob, bob_device);
+        defer allocator.free(batch);
+        const parsed = try matrix.sync.parseBatch(allocator, batch);
+        defer parsed.deinit();
+        allocator.free(try self.bob_client.processSyncChanges(io, allocator, &parsed.value));
+    }
+};
+
+test "encrypted relations keep m.relates_to in cleartext and reconcile after decryption" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var arena_state = std.heap.ArenaAllocator.init(allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var env: RelationRoom = .{};
+    try env.start(io, allocator);
+    defer env.deinit(allocator);
+
+    const root_id = try env.send(io, allocator, "m.room.message", "t-root", "{\"msgtype\":\"m.text\",\"body\":\"secret original\"}");
+    defer allocator.free(root_id);
+    const reply_content = try std.fmt.allocPrint(arena, "{{\"msgtype\":\"m.text\",\"body\":\"secret reply\",\"m.relates_to\":{{\"m.in_reply_to\":{{\"event_id\":\"{s}\"}}}}}}", .{root_id});
+    const reply_id = try env.send(io, allocator, "m.room.message", "t-reply", reply_content);
+    defer allocator.free(reply_id);
+    const edit_content = try std.fmt.allocPrint(arena, "{{\"msgtype\":\"m.text\",\"body\":\"* secret edited\",\"m.new_content\":{{\"msgtype\":\"m.text\",\"body\":\"secret edited\"}},\"m.relates_to\":{{\"rel_type\":\"m.replace\",\"event_id\":\"{s}\"}}}}", .{root_id});
+    const edit_id = try env.send(io, allocator, "m.room.message", "t-edit", edit_content);
+    defer allocator.free(edit_id);
+    const reaction_content = try std.fmt.allocPrint(arena, "{{\"m.relates_to\":{{\"rel_type\":\"m.annotation\",\"event_id\":\"{s}\",\"key\":\"👍\"}}}}", .{root_id});
+    const reaction_id = try env.send(io, allocator, "m.reaction", "t-react", reaction_content);
+    defer allocator.free(reaction_id);
+    const thread_content = try std.fmt.allocPrint(arena, "{{\"msgtype\":\"m.text\",\"body\":\"secret thread\",\"m.relates_to\":{{\"rel_type\":\"m.thread\",\"event_id\":\"{0s}\",\"is_falling_back\":false,\"m.in_reply_to\":{{\"event_id\":\"{0s}\"}}}}}}", .{root_id});
+    const thread_id = try env.send(io, allocator, "m.room.message", "t-thread", thread_content);
+    defer allocator.free(thread_id);
+
+    // The homeserver sees the relation but neither the replacement content nor any body.
+    try std.testing.expectEqual(@as(usize, 5), env.server.room_events.items.len);
+    const rel_types = [_]?[]const u8{ null, null, "m.replace", "m.annotation", "m.thread" };
+    for (env.server.room_events.items, 0..) |raw, index| {
+        try std.testing.expect(std.mem.find(u8, raw, "m.new_content") == null);
+        try std.testing.expect(std.mem.find(u8, raw, "secret") == null);
+        const parsed = try matrix.parseJson(allocator, raw);
+        defer parsed.deinit();
+        const content = parsed.value.object.get("content").?.object;
+        try std.testing.expectEqualStrings("m.room.encrypted", parsed.value.object.get("type").?.string);
+        try std.testing.expect(content.get("ciphertext") != null);
+        const relation = content.get("m.relates_to");
+        if (index == 1) {
+            try std.testing.expectEqualStrings(root_id, relation.?.object.get("m.in_reply_to").?.object.get("event_id").?.string);
+        } else if (rel_types[index]) |kind| {
+            try std.testing.expectEqualStrings(kind, relation.?.object.get("rel_type").?.string);
+            try std.testing.expectEqualStrings(root_id, relation.?.object.get("event_id").?.string);
+        } else if (index == 0) {
+            try std.testing.expect(relation == null);
+        }
+    }
+
+    try env.shareKeysWithBob(io, allocator);
+    var decrypted: [5]Client.DecryptedRoomEvent = undefined;
+    var decrypted_count: usize = 0;
+    defer for (decrypted[0..decrypted_count]) |*event| event.deinit(allocator);
+    var events: [6]std.json.Value = undefined;
+    for (env.server.room_events.items, 0..) |raw, index| {
+        decrypted[index] = try env.bob_client.decryptRoomEvent(allocator, room_id, .{ .bytes = raw });
+        decrypted_count += 1;
+        events[index] = decrypted[index].event;
+    }
+    const redaction = try std.fmt.allocPrint(arena, "{{\"type\":\"m.room.redaction\",\"event_id\":\"$redact:example.org\",\"sender\":\"{s}\",\"origin_server_ts\":99,\"content\":{{\"redacts\":\"{s}\"}}}}", .{ alice, edit_id });
+    const redaction_value = try matrix.parseJson(arena, redaction);
+    events[5] = redaction_value.value;
+
+    var with_edit = try matrix.RelationView.init(allocator, events[0..5]);
+    defer with_edit.deinit();
+    try std.testing.expectEqualStrings("secret edited", with_edit.content(root_id).?.object.get("body").?.string);
+    try std.testing.expectEqualStrings(root_id, with_edit.replyTo(reply_id).?);
+    try std.testing.expectEqual(@as(usize, 1), with_edit.reactionCount(root_id, "👍"));
+    try std.testing.expectEqual(@as(usize, 1), with_edit.threadCount(root_id));
+    try std.testing.expectEqualStrings(root_id, with_edit.replyTo(thread_id).?);
+
+    var redacted = try matrix.RelationView.init(allocator, &events);
+    defer redacted.deinit();
+    try std.testing.expectEqualStrings("secret original", redacted.content(root_id).?.object.get("body").?.string);
+    try std.testing.expect(redacted.content(edit_id) == null);
+}
+
+test "decryption takes m.relates_to from the cleartext content only" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var arena_state = std.heap.ArenaAllocator.init(allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var env: RelationRoom = .{};
+    try env.start(io, allocator);
+    defer env.deinit(allocator);
+
+    const edit_id = try env.send(io, allocator, "m.room.message", "t-edit", "{\"msgtype\":\"m.text\",\"body\":\"* e\",\"m.new_content\":{\"msgtype\":\"m.text\",\"body\":\"e\"},\"m.relates_to\":{\"rel_type\":\"m.replace\",\"event_id\":\"$payload:example.org\"}}");
+    defer allocator.free(edit_id);
+    try env.shareKeysWithBob(io, allocator);
+
+    const Case = struct { relation: ?[]const u8, target: ?[]const u8, new_content: bool };
+    const cases = [_]Case{
+        .{ .relation = "{\"rel_type\":\"m.replace\",\"event_id\":\"$cleartext:example.org\"}", .target = "$cleartext:example.org", .new_content = false },
+        .{ .relation = null, .target = null, .new_content = false },
+        .{ .relation = "{\"rel_type\":\"m.replace\",\"event_id\":\"$payload:example.org\"}", .target = "$payload:example.org", .new_content = true },
+    };
+    for (cases) |case| {
+        const raw_event = try matrix.parseJson(arena, env.server.room_events.items[0]);
+        const content = &raw_event.value.object.getPtr("content").?.object;
+        _ = content.orderedRemove("m.relates_to");
+        if (case.relation) |relation| try content.put(arena, "m.relates_to", (try matrix.parseJson(arena, relation)).value);
+        if (case.new_content) try content.put(arena, "m.new_content", (try matrix.parseJson(arena, "{\"body\":\"forged\"}")).value);
+        const bytes = try std.json.Stringify.valueAlloc(arena, raw_event.value, .{});
+
+        var decrypted = try env.bob_client.decryptRoomEvent(allocator, room_id, .{ .bytes = bytes });
+        defer decrypted.deinit(allocator);
+        const plain = decrypted.event.object.get("content").?.object;
+        if (case.target) |target| {
+            try std.testing.expectEqualStrings(target, plain.get("m.relates_to").?.object.get("event_id").?.string);
+        } else {
+            try std.testing.expect(plain.get("m.relates_to") == null);
+        }
+        // The ciphertext alone supplies the replacement.
+        try std.testing.expectEqualStrings("e", plain.get("m.new_content").?.object.get("body").?.string);
+    }
+}
+
 test "endpoints and Client survive allocation failures without leaking" {
     const allocator = std.testing.allocator;
     const io = std.testing.io;

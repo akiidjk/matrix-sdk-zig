@@ -3,6 +3,7 @@ const matrix = @import("matrix");
 const Store = @import("matrix_sqlite").Store;
 const batches = @import("support/sync_batches.zig");
 const oom = @import("support/oom.zig");
+const relations = @import("support/relation_events.zig");
 
 const io = std.testing.io;
 const allocator = std.testing.allocator;
@@ -920,4 +921,75 @@ test "a failed fillGap changes nothing and can be repeated" {
     }.run, .{&db});
     try expectTimeline(&db, room_id, &.{ "$old", "$mine", "$event" });
     try expectGaps(&db, room_id, &.{.{ "s1", "p2" }});
+}
+
+/// Feeds a view with every saved event of the room, oldest first.
+fn expectRelations(database: *const Database, check: *const fn (*const matrix.RelationView) anyerror!void) !void {
+    var db = try database.open();
+    defer db.close();
+    var saved = try db.timeline(allocator, "!r", null, 100);
+    defer saved.deinit();
+    var decoded = relations.Events.init();
+    defer decoded.deinit();
+    var i = saved.items.len;
+    while (i > 0) {
+        i -= 1;
+        try decoded.add(saved.items[i].event.bytes);
+    }
+    var view = try decoded.view();
+    defer view.deinit();
+    try check(&view);
+}
+
+test "saved relations survive reopening" {
+    var database = try Database.init();
+    defer database.deinit();
+    const body = try std.mem.concat(allocator, u8, &.{
+        "{\"next_batch\":\"s1\",\"rooms\":{\"join\":{\"!r\":{\"timeline\":{\"events\":[",
+        comptime joinEvents(&relations.history),
+        "]}}}}}",
+    });
+    defer allocator.free(body);
+    try database.fill(&.{body});
+    try expectRelations(&database, relations.expectHistory);
+}
+
+test "gap replay applies earlier relations and keeps later redactions" {
+    var database = try Database.init();
+    defer database.deinit();
+    // `history[1..8]` is missed. The live events redact `$up2`, which only the gap contains.
+    try database.fill(&.{
+        comptime batches.joined("s1", "{\"timeline\":{\"events\":[" ++ relations.root ++ "]}}"),
+        comptime limited("s2", "!r", "p1", joinEvents(relations.history[8..])),
+    });
+    try expectRelations(&database, struct {
+        fn check(view: *const matrix.RelationView) !void {
+            try relations.expectBody(view, "$root", "original");
+            try std.testing.expectEqual(0, view.reactionCount("$root", "👍"));
+            try std.testing.expectEqual(2, view.threadCount("$root"));
+            try std.testing.expect(view.replyTo("$reply") == null);
+        }
+    }.check);
+    {
+        var db = try database.open();
+        defer db.close();
+        // Pages run newest first and overlap each other and the saved events.
+        _ = try fill(&db, allocator, "!r", 0, comptime "{\"start\":\"p1\",\"end\":\"p2\",\"chunk\":[" ++
+            relations.bob_up_again ++ "," ++ relations.alice_up ++ "," ++ relations.bob_up ++ "]}");
+    }
+    {
+        var db = try database.open();
+        defer db.close();
+        const last = try fill(&db, allocator, "!r", 0, comptime "{\"start\":\"p2\",\"chunk\":[" ++
+            relations.bob_up ++ "," ++ relations.second_edit ++ "," ++ relations.forged_edit ++ "," ++
+            relations.first_edit ++ "," ++ relations.reply ++ "," ++ relations.root ++ "]}");
+        try std.testing.expect(last.closed);
+    }
+    try expectRelations(&database, relations.expectHistory);
+}
+
+fn joinEvents(comptime events: []const []const u8) []const u8 {
+    var joined: []const u8 = events[0];
+    for (events[1..]) |event| joined = joined ++ "," ++ event;
+    return joined;
 }

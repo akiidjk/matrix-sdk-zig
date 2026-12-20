@@ -473,8 +473,40 @@ fn sendEncryptedLocked(
     };
 }
 
+/// Matrix v1.19 ignores an `m.relates_to` inside the encrypted payload: the homeserver only sees the
+/// cleartext one, so the client must agree with it, even when there is none. The backend prefers the
+/// payload's.
+fn useCleartextRelation(allocator: std.mem.Allocator, arena: std.mem.Allocator, event: std.json.Value, raw_event: []const u8) DecryptError!void {
+    const content = if (event.object.getPtr("content")) |content| switch (content.*) {
+        .object => |*object| object,
+        else => return,
+    } else return;
+    const raw = matrix.parseJson(allocator, raw_event) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return error.InvalidBackendOutput,
+    };
+    defer raw.deinit();
+    const cleartext = if (raw.value == .object) if (raw.value.object.get("content")) |value| switch (value) {
+        .object => |object| object.get("m.relates_to"),
+        else => null,
+    } else null else null;
+    const relation = cleartext orelse {
+        _ = content.orderedRemove("m.relates_to");
+        return;
+    };
+    // Copies the value, because `raw` is freed on return.
+    const text = try std.json.Stringify.valueAlloc(allocator, relation, .{});
+    defer allocator.free(text);
+    const copy = std.json.parseFromSliceLeaky(std.json.Value, arena, text, .{}) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return error.InvalidBackendOutput,
+    };
+    try content.put(arena, "m.relates_to", copy);
+}
+
 /// Forwards an `m.room.encrypted` `RawEvent` to `Machine.decryptRoomEvent` and parses
-/// the decrypted `event` and `encryption_info` objects.
+/// the decrypted `event` and `encryption_info` objects. The decrypted content's `m.relates_to` is
+/// the cleartext one or absent, as the payload's is ignored. `json` still holds the backend's output.
 /// Caller must not invoke concurrently with other operations on the same `Client`.
 pub fn decryptRoomEvent(
     self: *Client,
@@ -495,6 +527,7 @@ pub fn decryptRoomEvent(
     const event = doc.value.object.get("event") orelse return error.InvalidBackendOutput;
     const encryption_info = doc.value.object.get("encryption_info") orelse return error.InvalidBackendOutput;
     if (event != .object or encryption_info != .object) return error.InvalidBackendOutput;
+    try useCleartextRelation(allocator, doc.arena.allocator(), event, raw_event.bytes);
 
     return .{
         .json = json_bytes,
