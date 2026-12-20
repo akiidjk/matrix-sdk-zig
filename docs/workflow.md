@@ -8,6 +8,11 @@ Agents may implement, test, fix related defects, refactor locally and update doc
 
 When available, require an independent review for authentication, secrets, cryptography, FFI, migrations and complex ownership or concurrency. Escalate unresolved risks. Recommend review for important public APIs. Automated review cannot certify security.
 
+To keep parallel worktree workflows fast without weakening verification:
+- During intermediate implementation and fix passes in isolated worktrees, run Debug checks and targeted suites (`zig build test-unit`, `zig build test-crypto -Dcrypto=true`, etc.). Run `-Doptimize=ReleaseSafe` and Docker Synapse integration suites once on the integrated branch before opening a PR (and rely on CI for cross-OS matrix verification).
+- Keep independent cross-reviews read-only and static against the diff and source unless an execution check is explicitly requested, avoiding cold Rust/LLVM rebuilds inside reviewer worktrees.
+- When working across multiple local worktrees with `-Dcrypto=true`, set an absolute `CARGO_TARGET_DIR` environment variable so `crypto/build_ffi.zig` shares one Cargo build cache instead of rebuilding upstream Rust crates from scratch per worktree.
+
 Record durable trade-offs in ADRs. Use dedicated dependency PRs. Verify source, license, transitive costs, pinned revisions and hashes, target support and removal strategy. CI should use immutable action revisions, least privilege and isolated credentials. Never expose live credentials to fork builds.
 
 ReleaseSafe is the distribution default. Exercise Debug and ReleaseSafe on each PR, and periodically check the fast and small release modes. Use a dedicated update for any new compiler version. Keep experimental features labeled until contracts, examples, compatibility and server evidence support promotion.
