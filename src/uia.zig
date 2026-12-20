@@ -155,6 +155,8 @@ fn dupeFlows(allocator: std.mem.Allocator, value: std.json.Value) BuildError![]U
 /// The `auth` object of a UIA request. Slices are borrowed.
 pub const UiaAuth = union(enum) {
     dummy: struct { session: ?[]const u8 = null },
+    /// `user` is a full user ID or a localpart, sent as an `m.id.user` identifier.
+    password: struct { user: []const u8, password: []const u8, session: ?[]const u8 = null },
     registration_token: struct { token: []const u8, session: ?[]const u8 = null },
     terms: struct { session: ?[]const u8 = null },
     recaptcha: struct { response: []const u8, session: ?[]const u8 = null },
@@ -164,6 +166,7 @@ pub const UiaAuth = union(enum) {
     pub fn authType(self: UiaAuth) []const u8 {
         return switch (self) {
             .dummy => "m.login.dummy",
+            .password => "m.login.password",
             .registration_token => "m.login.registration_token",
             .terms => "m.login.terms",
             .recaptcha => "m.login.recaptcha",
@@ -174,6 +177,7 @@ pub const UiaAuth = union(enum) {
     /// Every present string must be nonempty UTF-8 without NUL.
     pub fn isValid(self: UiaAuth) bool {
         switch (self) {
+            .password => |stage| if (!isValidText(stage.user) or !isValidText(stage.password)) return false,
             .registration_token => |stage| if (!isValidText(stage.token)) return false,
             .recaptcha => |stage| if (!isValidText(stage.response)) return false,
             .custom => |stage| if (!isValidText(stage.auth_type)) return false,
@@ -189,6 +193,12 @@ pub const UiaAuth = union(enum) {
         try w.objectField("type");
         try w.write(self.authType());
         switch (self) {
+            .password => |stage| {
+                try w.objectField("identifier");
+                try w.write(.{ .type = "m.id.user", .user = stage.user });
+                try w.objectField("password");
+                try w.write(stage.password);
+            },
             .registration_token => |stage| {
                 try w.objectField("token");
                 try w.write(stage.token);
@@ -208,10 +218,11 @@ pub const UiaAuth = union(enum) {
         try w.endObject();
     }
 
-    /// Never prints the registration token or reCAPTCHA response. `{any}` bypasses this and prints secrets.
+    /// Never prints the password, registration token or reCAPTCHA response. `{any}` bypasses this and prints secrets.
     pub fn format(self: UiaAuth, w: *std.Io.Writer) std.Io.Writer.Error!void {
         try w.writeAll(self.authType());
         switch (self) {
+            .password => try w.writeAll("(password=[REDACTED])"),
             .registration_token => try w.writeAll("(token=[REDACTED])"),
             .recaptcha => try w.writeAll("(response=[REDACTED])"),
             .dummy, .terms, .custom => {},
@@ -350,6 +361,9 @@ test "UiaAuth serializes every stage and omits an absent session" {
     try expectAuthJson("{\"type\":\"m.login.dummy\"}", .{ .dummy = .{} });
     try expectAuthJson("{\"type\":\"m.login.dummy\",\"session\":\"s\"}", .{ .dummy = .{ .session = "s" } });
     try expectAuthJson("{\"type\":\"m.login.registration_token\",\"token\":\"t\\\"k\",\"session\":\"s\"}", .{ .registration_token = .{ .token = "t\"k", .session = "s" } });
+    try expectAuthJson(
+        \\{"type":"m.login.password","identifier":{"type":"m.id.user","user":"@u:example.org"},"password":"p\"w","session":"s"}
+    , .{ .password = .{ .user = "@u:example.org", .password = "p\"w", .session = "s" } });
     try expectAuthJson("{\"type\":\"m.login.terms\",\"session\":\"s\"}", .{ .terms = .{ .session = "s" } });
     try expectAuthJson("{\"type\":\"m.login.recaptcha\",\"response\":\"r\"}", .{ .recaptcha = .{ .response = "r" } });
     try expectAuthJson("{\"type\":\"org.example.stage\",\"session\":\"s\"}", .{ .custom = .{ .auth_type = "org.example.stage", .session = "s" } });
@@ -362,6 +376,9 @@ test "UiaAuth rejects empty, NUL and non-UTF-8 strings" {
         for ([_]UiaAuth{
             .{ .dummy = .{ .session = bad } },
             .{ .terms = .{ .session = bad } },
+            .{ .password = .{ .user = bad, .password = "p" } },
+            .{ .password = .{ .user = "u", .password = bad } },
+            .{ .password = .{ .user = "u", .password = "p", .session = bad } },
             .{ .registration_token = .{ .token = bad } },
             .{ .registration_token = .{ .token = "t", .session = bad } },
             .{ .recaptcha = .{ .response = bad } },
@@ -372,9 +389,10 @@ test "UiaAuth rejects empty, NUL and non-UTF-8 strings" {
     }
 }
 
-test "UiaAuth formatting redacts the registration token and reCAPTCHA response" {
+test "UiaAuth formatting redacts the password, registration token and reCAPTCHA response" {
     var buf: [128]u8 = undefined;
     for ([_]UiaAuth{
+        .{ .password = .{ .user = "u", .password = "synthetic-secret" } },
         .{ .registration_token = .{ .token = "synthetic-secret" } },
         .{ .recaptcha = .{ .response = "synthetic-secret" } },
     }) |auth| {
