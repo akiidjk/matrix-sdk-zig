@@ -1,7 +1,7 @@
 //! Cross-signing, device and identity trust, and interactive SAS verification.
 //! Every function that changes state returns the requests the caller must send.
 use matrix_sdk_crypto::{
-    CancelInfo, Device, LocalTrust, OlmMachine, Sas, SasState, SignatureError,
+    CancelInfo, CrossSigningStatus, Device, LocalTrust, OlmMachine, Sas, SasState, SignatureError,
     UncommittedCrossSigningReset, UserIdentity, VerificationRequest, VerificationRequestState,
     types::requests::{OutgoingRequest, UploadSigningKeysRequest},
 };
@@ -23,8 +23,9 @@ use crate::{
     with_machine,
 };
 
-/// A reset waiting for the server to accept its keys. Committing earlier would destroy the old
-/// private keys even when user-interactive authentication is abandoned.
+/// A new identity waiting for the server to accept its keys. Committing earlier would replace the
+/// private keys, or keep ones the server never saw, when user-interactive authentication is
+/// abandoned.
 pub(crate) type PendingReset = Option<(OwnedTransactionId, UncommittedCrossSigningReset)>;
 
 impl From<SignatureError> for Code {
@@ -226,7 +227,7 @@ fn serialize(requests: &[OutgoingRequest]) -> Result<Vec<Request<'_>>> {
         .collect()
 }
 
-/// Commits a pending reset once the server has accepted its keys.
+/// Commits a pending identity once the server has accepted its keys.
 pub(crate) async fn commit_reset(pending: &mut PendingReset, id: &TransactionId) -> Result<()> {
     match pending {
         None => Ok(()),
@@ -271,46 +272,71 @@ pub unsafe extern "C" fn matrix_crypto_machine_bootstrap_cross_signing(
         let mut pending = machine.pending_reset.borrow_mut();
         machine.runtime.block_on(async {
             let olm = &machine.olm;
-            if reset == 1 {
-                let handle = match pending.take() {
-                    Some(handle) => handle,
-                    None => (
-                        TransactionId::new(),
-                        olm.reset_cross_signing().await.map_err(bootstrap_error)?,
-                    ),
-                };
-                let (id, handle) = pending.insert(handle);
-                return encode(&BootstrapOutput {
-                    signing_keys_upload: signing_keys(id, handle.upload_signing_keys_req())?,
-                    signature_upload: None,
-                });
-            }
-            *pending = None;
-            // With any private key missing, upstream would replace the identity without asking.
-            let status = olm.cross_signing_status().await;
-            if !status.is_complete()
-                && (status.has_master
-                    || status.has_self_signing
-                    || status.has_user_signing
-                    || olm.get_identity(olm.user_id(), None).await?.is_some())
+            // The signatures would refer to device keys that the server does not have.
+            if let Some((_, upload)) = olm.upload_device_keys().await?
+                && upload.device_keys.is_some()
             {
                 return Err(Code::InvalidState);
             }
-            let requests = olm
-                .bootstrap_cross_signing(false)
-                .await
-                .map_err(bootstrap_error)?;
-            let id = TransactionId::new();
-            let signatures = OutgoingRequest::from(requests.upload_signatures_req);
+            let status = olm.cross_signing_status().await;
+            if reset == 0 && status.is_complete() {
+                *pending = None;
+                let requests = olm
+                    .bootstrap_cross_signing(false)
+                    .await
+                    .map_err(bootstrap_error)?;
+                let id = TransactionId::new();
+                let signatures = OutgoingRequest::from(requests.upload_signatures_req);
+                return encode(&BootstrapOutput {
+                    signing_keys_upload: signing_keys(&id, &requests.upload_signing_keys_req)?,
+                    signature_upload: Some(Request::outgoing(
+                        signatures.request_id(),
+                        signatures.request(),
+                    )?),
+                });
+            }
+            if reset == 0 && !may_create_identity(olm, pending.as_ref(), &status).await? {
+                *pending = None;
+                return Err(Code::InvalidState);
+            }
+            let handle = match pending.take() {
+                Some(handle) => handle,
+                None => (
+                    TransactionId::new(),
+                    olm.reset_cross_signing().await.map_err(bootstrap_error)?,
+                ),
+            };
+            let (id, handle) = pending.insert(handle);
             encode(&BootstrapOutput {
-                signing_keys_upload: signing_keys(&id, &requests.upload_signing_keys_req)?,
-                signature_upload: Some(Request::outgoing(
-                    signatures.request_id(),
-                    signatures.request(),
-                )?),
+                signing_keys_upload: signing_keys(id, handle.upload_signing_keys_req())?,
+                signature_upload: None,
             })
         })
     })
+}
+
+/// Without any private key, an identity may be created if none is known. A known one that equals
+/// the pending one is ours too: the server stored it, but its answer did not reach us.
+async fn may_create_identity(
+    olm: &OlmMachine,
+    pending: Option<&(OwnedTransactionId, UncommittedCrossSigningReset)>,
+    status: &CrossSigningStatus,
+) -> Result<bool> {
+    if status.has_master || status.has_self_signing || status.has_user_signing {
+        return Ok(false);
+    }
+    let Some(known) = olm.get_identity(olm.user_id(), None).await? else {
+        return Ok(true);
+    };
+    let known = match &known {
+        UserIdentity::Own(own) => own.master_key().get_first_key(),
+        UserIdentity::Other(_) => None,
+    };
+    let offered = pending
+        .and_then(|(_, handle)| handle.upload_signing_keys_req().master_key.as_ref())
+        .and_then(|key| key.get_first_key_and_id())
+        .map(|(_, key)| key);
+    Ok(known.is_some() && known == offered)
 }
 
 fn bootstrap_error(error: matrix_sdk_crypto::BootstrapCrossSigningError) -> Code {
@@ -714,7 +740,7 @@ mod tests {
     }
 
     #[test]
-    fn a_reset_is_committed_only_by_its_own_acknowledgement() {
+    fn an_identity_is_committed_only_by_its_own_acknowledgement() {
         let user = "@alice:example.org";
         let mut machine = ptr::null_mut();
         let code = unsafe {
@@ -752,10 +778,41 @@ mod tests {
             let code = unsafe {
                 matrix_crypto_machine_user_identity(machine, input(user), &mut out, ptr::null_mut())
             };
-            take(code, &mut out)["master_key"].clone()
+            let identity = take(code, &mut out);
+            identity["master_key"].clone()
         };
 
-        bootstrap(0);
+        let refused = |reset| unsafe {
+            let mut out = Bytes::EMPTY;
+            let code = matrix_crypto_machine_bootstrap_cross_signing(
+                machine,
+                reset,
+                &mut out,
+                ptr::null_mut(),
+            );
+            assert!(out.ptr.is_null());
+            code
+        };
+        // The device keys must be on the server first.
+        assert_eq!(refused(0), Code::InvalidState);
+        let code = unsafe {
+            matrix_crypto_machine_mark_request_as_sent(
+                machine,
+                input("upload"),
+                Kind::KeysUpload as u32,
+                input(r#"{"one_time_key_counts":{"signed_curve25519":50}}"#),
+                ptr::null_mut(),
+            )
+        };
+        assert_eq!(code, Code::Ok);
+
+        let first = bootstrap(0);
+        assert!(first["signature_upload"].is_null());
+        assert_eq!(bootstrap(0), first);
+        assert!(master().is_null());
+        let id = first["signing_keys_upload"]["id"].as_str().unwrap();
+        assert_eq!(acknowledge(id, "{}"), Code::Ok);
+        assert!(bootstrap(0)["signature_upload"].is_object());
         let original = master();
         assert!(original.is_string());
 
@@ -772,12 +829,8 @@ mod tests {
         assert_eq!(acknowledge(id, "{}"), Code::Ok);
         assert_ne!(master(), original);
 
+        assert_eq!(refused(2), Code::InvalidArgument);
         let mut out = Bytes::EMPTY;
-        let code = unsafe {
-            matrix_crypto_machine_bootstrap_cross_signing(machine, 2, &mut out, ptr::null_mut())
-        };
-        assert_eq!(code, Code::InvalidArgument);
-        assert!(out.ptr.is_null());
         for (user, flow, action, expected) in [
             (user, "unknown", 5, Code::InvalidState),
             (user, "unknown", 7, Code::InvalidArgument),

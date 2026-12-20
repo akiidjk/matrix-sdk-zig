@@ -149,6 +149,14 @@ pub const Machine = opaque {
         return copyBytes(allocator, &out);
     }
 
+    /// Returns an array with a key query for `users_json`, even if their keys are already known.
+    /// `updateTrackedUsers` queries only users that are new to the machine.
+    pub fn queryKeys(self: *Machine, allocator: std.mem.Allocator, users_json: []const u8) (Error || std.mem.Allocator.Error)![]u8 {
+        var out: c.Bytes = undefined;
+        try check(c.matrix_crypto_machine_query_keys(self.handle(), input(users_json), &out, null));
+        return copyBytes(allocator, &out);
+    }
+
     pub fn markRequestAsSent(self: *Machine, id: []const u8, kind: RequestKind, response_json: []const u8) Error!void {
         return check(c.matrix_crypto_machine_mark_request_as_sent(self.handle(), input(id), @backingInt(kind), input(response_json), null));
     }

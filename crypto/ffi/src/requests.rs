@@ -175,8 +175,12 @@ pub(crate) async fn acknowledge(
         n if n == Kind::RoomMessage as u32 => acknowledge!(RoomMessage, send_message_event),
         n if n == Kind::KeysBackup as u32 => acknowledge!(KeysBackup, add_backup_keys),
         n if n == Kind::SigningKeysUpload as u32 => {
+            let response = upload_signing_keys::v3::Response::try_from_http_response(response)
+                .map_err(|_| Code::InvalidJson)?;
             commit_reset(pending_reset, id).await?;
-            acknowledge!(SigningKeysUpload, upload_signing_keys)
+            machine
+                .mark_request_as_sent(id, AnyIncomingResponse::SigningKeysUpload(&response))
+                .await
         }
         _ => return Err(Code::InvalidArgument),
     }
