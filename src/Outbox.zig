@@ -160,11 +160,11 @@ pub fn classifyFailure(failure: send.Failure) FailureDisposition {
     };
 }
 
-fn classifyHttpStatus(status: u16) FailureDisposition {
+pub fn classifyHttpStatus(status: u16) FailureDisposition {
     return if (status == 429 or (status >= 500 and status <= 599)) .retryable else .terminal;
 }
 
-fn classifyMatrixError(status: u16, errcode: []const u8) FailureDisposition {
+pub fn classifyMatrixError(status: u16, errcode: []const u8) FailureDisposition {
     if (status == 429 or (status >= 500 and status <= 599)) return .retryable;
     if (status == 401 and std.mem.eql(u8, errcode, "M_UNKNOWN_TOKEN")) return .retryable;
     return .terminal;
