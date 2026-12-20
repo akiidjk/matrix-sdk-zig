@@ -381,5 +381,6 @@ test "buildCargoArgv passes explicit --target and platform linker flags and comp
 
     const dir = try artifactDirPath(allocator, "/cache/cargo", "x86_64-unknown-linux-gnu", "dev");
     defer allocator.free(dir);
-    try std.testing.expectEqualStrings("/cache/cargo/x86_64-unknown-linux-gnu/debug", dir);
+    const expected_dir = "/cache/cargo" ++ std.fs.path.sep_str ++ "x86_64-unknown-linux-gnu" ++ std.fs.path.sep_str ++ "debug";
+    try std.testing.expectEqualStrings(expected_dir, dir);
 }
