@@ -152,6 +152,14 @@ MatrixCryptoErrorCode matrix_crypto_machine_get_missing_sessions(
     MatrixCryptoMachine *machine, MatrixCryptoSlice users_json,
     MatrixCryptoBytes *out_json, MatrixCryptoError *out_error);
 
+/*
+ * Returns an array with a key query for these users, even if their keys are already known. Changes
+ * nothing until its response is acknowledged.
+ */
+MatrixCryptoErrorCode matrix_crypto_machine_query_keys(
+    MatrixCryptoMachine *machine, MatrixCryptoSlice users_json,
+    MatrixCryptoBytes *out_json, MatrixCryptoError *out_error);
+
 MatrixCryptoErrorCode matrix_crypto_machine_mark_request_as_sent(
     MatrixCryptoMachine *machine, MatrixCryptoSlice request_id,
     MatrixCryptoRequestKind request_kind, MatrixCryptoSlice response_json,
@@ -195,18 +203,20 @@ MatrixCryptoErrorCode matrix_crypto_machine_cross_signing_status(
     MatrixCryptoMachine *machine, MatrixCryptoBytes *out_json, MatrixCryptoError *out_error);
 
 /*
- * Returns {"signing_keys_upload":request,"signature_upload":request|null}. Send and acknowledge
- * all outgoing requests first, so the server has the device keys and our identity is known here.
+ * Returns {"signing_keys_upload":request,"signature_upload":request|null}. Returns
+ * MATRIX_CRYPTO_ERR_INVALID_STATE until the device keys are uploaded and acknowledged. Also query
+ * the keys of our own user first (matrix_crypto_machine_query_keys), or an identity that another
+ * device created since the last query stays unnoticed.
  *
- * With reset 0, creates an identity if the account has none, or returns the uploads of the
- * existing one. If the account has an identity whose private keys are not all held here, returns
- * MATRIX_CRYPTO_ERR_INVALID_STATE instead of replacing it.
+ * With reset 0, returns the uploads of the existing identity, or prepares one if the account has
+ * none. If the account has an identity whose private keys are not all held here, returns
+ * MATRIX_CRYPTO_ERR_INVALID_STATE instead of replacing it. With reset 1, always prepares a new one.
  *
- * With reset 1, prepares a new identity and keeps the current one until signing_keys_upload is
- * acknowledged. Until then every call returns the same keys, so the upload can be repeated with
- * user-interactive authentication. signature_upload is null: call with reset 0 after the
- * acknowledgement to get it. A call with reset 0, or freeing the machine, drops an
- * unacknowledged reset.
+ * A prepared identity is stored only when signing_keys_upload is acknowledged, and only then
+ * replaces the current one. Until then every call returns the same keys, so the upload can be
+ * repeated with user-interactive authentication. signature_upload is null: call with reset 0 after
+ * the acknowledgement to get it. A call with reset 0 while the current identity is complete, or
+ * freeing the machine, drops a prepared identity.
  */
 MatrixCryptoErrorCode matrix_crypto_machine_bootstrap_cross_signing(
     MatrixCryptoMachine *machine, uint8_t reset,

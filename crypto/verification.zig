@@ -152,10 +152,10 @@ pub fn crossSigningStatus(machine: *Machine) Machine.Error!CrossSigningStatus {
     return std.json.parseFromSliceLeaky(CrossSigningStatus, fixed.allocator(), Machine.bytes(out), .{}) catch error.InvalidBackendOutput;
 }
 
-/// Prepares the uploads of `Client.bootstrapCrossSigning`. Without `reset`, returns
-/// `error.InvalidState` instead of replacing an identity whose private keys are not all here.
-/// With `reset`, the new identity replaces the current one when `signing_keys_upload` is
-/// acknowledged; until then, repeated calls return the same keys.
+/// Prepares the uploads of `Client.bootstrapCrossSigning`. Returns `error.InvalidState` while the
+/// device keys are not uploaded or, without `reset`, if the account has an identity whose private
+/// keys are not all here. A new identity is stored when `signing_keys_upload` is acknowledged;
+/// until then, repeated calls return the same keys and `signature_upload` is null.
 pub fn prepareCrossSigning(machine: *Machine, allocator: std.mem.Allocator, reset: bool) MachineError!std.json.Parsed(CrossSigningUploads) {
     var out: c.Bytes = undefined;
     try Machine.check(c.matrix_crypto_machine_bootstrap_cross_signing(machine.handle(), @intFromBool(reset), &out, null));

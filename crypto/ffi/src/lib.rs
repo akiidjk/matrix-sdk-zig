@@ -636,6 +636,26 @@ pub unsafe extern "C" fn matrix_crypto_machine_get_missing_sessions(
 }
 
 #[unsafe(no_mangle)]
+pub unsafe extern "C" fn matrix_crypto_machine_query_keys(
+    machine: *mut Machine,
+    users: Input,
+    out: *mut Bytes,
+    out_error: *mut Error,
+) -> Code {
+    output(machine, out, out_error, |machine| {
+        let users: Vec<OwnedUserId> = parse(users.text()?)?;
+        // An empty query would ask for nothing and look like a fresh result.
+        if users.is_empty() {
+            return Err(Code::InvalidArgument);
+        }
+        let (id, request) = machine
+            .olm
+            .query_keys_for_users(users.iter().map(AsRef::as_ref));
+        encode(&[Request::outgoing(&id, &request.into())?])
+    })
+}
+
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn matrix_crypto_machine_mark_request_as_sent(
     machine: *mut Machine,
     id: Input,
