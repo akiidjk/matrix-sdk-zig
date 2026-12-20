@@ -8,3 +8,5 @@ pub const SyncChanges = Machine.SyncChanges;
 pub const endpoints = @import("endpoints.zig");
 pub const Client = @import("Client.zig");
 pub const verification = @import("verification.zig");
+pub const Outbox = @import("Outbox.zig");
+pub const replay = @import("replay.zig");

@@ -253,6 +253,7 @@ fn addCrypto(
     for ([_][2][]const u8{
         .{ "test-crypto-client", "tests/crypto_client.zig" },
         .{ "test-crypto-verification", "tests/crypto_verification.zig" },
+        .{ "test-crypto-outbox", "tests/crypto_outbox.zig" },
     }) |suite| {
         const client_tests = b.addTest(.{ .root_module = b.createModule(.{
             .root_source_file = b.path(suite[1]),
@@ -271,11 +272,28 @@ fn addCrypto(
     }
 
     if (sqlite_module) |sqlite| {
+        const replay_sqlite_tests = b.addTest(.{ .root_module = b.createModule(.{
+            .root_source_file = b.path("tests/crypto_replay_sqlite.zig"),
+            .target = target,
+            .optimize = optimize,
+            .imports = &.{
+                .{ .name = "matrix", .module = matrix },
+                .{ .name = "matrix_sqlite", .module = sqlite },
+                .{ .name = "matrix_crypto", .module = matrix_crypto },
+            },
+        }) });
+        check.dependOn(&replay_sqlite_tests.step);
+        const run_replay_sqlite = b.addRunFile(test_files.addCopyFile(replay_sqlite_tests.getEmittedBin(), "test-crypto-replay-sqlite"));
+        run_replay_sqlite.enableTestRunnerMode();
+        test_crypto.dependOn(&run_replay_sqlite.step);
+        test_step.dependOn(&run_replay_sqlite.step);
+
         const integration = b.addSystemCommand(&.{"sh"});
         integration.addFileArg(b.path("infra/synapse/check_crypto.sh"));
         for ([_][2][]const u8{
             .{ "synapse-crypto", "tests/synapse_crypto.zig" },
             .{ "synapse-crypto-verification", "tests/synapse_crypto_verification.zig" },
+            .{ "synapse-crypto-replay", "tests/synapse_crypto_replay.zig" },
         }) |probe| {
             const exe = b.addExecutable(.{ .name = probe[0], .root_module = b.createModule(.{
                 .root_source_file = b.path(probe[1]),
