@@ -5,6 +5,7 @@ const endpoint = @import("endpoint.zig");
 const HttpClient = @import("HttpClient.zig");
 const identifiers = @import("identifiers.zig");
 const json = @import("json.zig");
+const media_events = @import("media_events.zig");
 const secret = @import("secret.zig");
 const SyncClient = @import("SyncClient.zig");
 const transport_error = @import("transport_error.zig");
@@ -24,6 +25,15 @@ pub const TextMessage = struct {
     msgtype: MessageType = .text,
     /// UTF-8.
     body: []const u8,
+};
+
+/// Slices are borrowed for the duration of the call.
+pub const MediaMessage = struct {
+    room_id: []const u8,
+    /// As in `TextMessage`.
+    transaction_id: []const u8,
+    /// Must pass `MediaContent.validate`, with a plain source and no encrypted thumbnail.
+    content: media_events.MediaContent,
 };
 
 pub const Options = struct {
@@ -47,7 +57,7 @@ pub const Failure = union(enum) {
     not_joined,
     /// The server did not say whether the room is encrypted.
     encryption_check: CheckFailure,
-    /// The room ID, transaction ID or body failed local validation.
+    /// The room ID, transaction ID, body or media content failed local validation.
     invalid_request,
     invalid_base_url,
     insecure_base_url,
@@ -133,7 +143,53 @@ pub fn sendText(
     options: Options,
 ) Error!Outcome {
     if (!isValid(message)) return .{ .failed = .invalid_request };
-    if (try storeRefusal(client, message.room_id)) |reason| return .{ .failed = reason };
+    const msgtype = switch (message.msgtype) {
+        inline else => |kind| "m." ++ @tagName(kind),
+    };
+    const content = try std.json.Stringify.valueAlloc(allocator, .{ .msgtype = msgtype, .body = message.body }, .{});
+    defer allocator.free(content);
+    return sendContent(client, allocator, message.room_id, message.transaction_id, content, options);
+}
+
+/// Sends one unencrypted media message, such as `m.image`, that refers to media uploaded with
+/// `media.upload`. Has the contract of `sendText`, including its refusal of encrypted rooms.
+///
+/// Refuses encrypted media and encrypted thumbnails as `invalid_request`, because the event would
+/// reveal their keys. Use `matrix_crypto.Client.sendEncryptedMedia` for them.
+pub fn sendMedia(
+    client: *SyncClient,
+    allocator: std.mem.Allocator,
+    message: MediaMessage,
+    options: Options,
+) Error!Outcome {
+    if (!isValid(.{ .room_id = message.room_id, .transaction_id = message.transaction_id, .body = "" }) or hasKeys(message.content))
+        return .{ .failed = .invalid_request };
+    const content = media_events.toJsonAlloc(allocator, message.content) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.InvalidMediaEvent => return .{ .failed = .invalid_request },
+    };
+    defer allocator.free(content);
+    return sendContent(client, allocator, message.room_id, message.transaction_id, content, options);
+}
+
+fn hasKeys(content: media_events.MediaContent) bool {
+    if (content.source == .encrypted) return true;
+    const info = content.info orelse return false;
+    const source = info.thumbnail_source orelse return false;
+    return source == .encrypted;
+}
+
+/// Sends validated, serialized `m.room.message` content if neither the store nor the server knows the
+/// room as encrypted.
+fn sendContent(
+    client: *SyncClient,
+    allocator: std.mem.Allocator,
+    room_id: []const u8,
+    transaction_id: []const u8,
+    content: []const u8,
+    options: Options,
+) Error!Outcome {
+    if (try storeRefusal(client, room_id)) |reason| return .{ .failed = reason };
 
     const session = client.session;
     const rooms_url = endpoint.url(allocator, session.base_url, session.scheme_policy, "/_matrix/client/v3/rooms/") catch |err| switch (err) {
@@ -149,7 +205,7 @@ pub fn sendText(
     const credential_policy = endpoint.credentialPolicy(session.scheme_policy);
     const deadline = options.timeout.toDeadline(client.http.client.io);
 
-    const check_url = try roomUrl(allocator, rooms_url, message.room_id, "/state/m.room.encryption/", "");
+    const check_url = try roomUrl(allocator, rooms_url, room_id, "/state/m.room.encryption/", "");
     defer allocator.free(check_url);
     if (try serverRefusal(client.http, allocator, check_url, .{
         .max_body_bytes = options.max_body_bytes,
@@ -158,15 +214,10 @@ pub fn sendText(
         .credential_policy = credential_policy,
     })) |reason| return .{ .failed = reason };
     // A concurrent sync may have learned more during the check.
-    if (try storeRefusal(client, message.room_id)) |reason| return .{ .failed = reason };
+    if (try storeRefusal(client, room_id)) |reason| return .{ .failed = reason };
 
-    const target = try roomUrl(allocator, rooms_url, message.room_id, "/send/m.room.message/", message.transaction_id);
+    const target = try roomUrl(allocator, rooms_url, room_id, "/send/m.room.message/", transaction_id);
     defer allocator.free(target);
-    const msgtype = switch (message.msgtype) {
-        inline else => |kind| "m." ++ @tagName(kind),
-    };
-    const content = try std.json.Stringify.valueAlloc(allocator, .{ .msgtype = msgtype, .body = message.body }, .{});
-    defer allocator.free(content);
     var response = client.http.put(allocator, target, content, .{
         .content_type = HttpClient.json_content_type,
         .max_body_bytes = options.max_body_bytes,
