@@ -3,6 +3,7 @@
 //! the backend succeeds, the operation can already have changed crypto state.
 const std = @import("std");
 const c = @import("c.zig");
+const verification = @import("verification.zig");
 const input = c.Input.from;
 
 pub const Machine = opaque {
@@ -16,6 +17,8 @@ pub const Machine = opaque {
         BackendPanic,
         SerializationError,
         RoomKeyRequired,
+        /// The user, device or flow is unknown, or the operation is out of order.
+        InvalidState,
         InvalidBackendOutput,
     };
 
@@ -27,6 +30,7 @@ pub const Machine = opaque {
         signature_upload = 5,
         room_message = 6,
         keys_backup = 7,
+        signing_keys_upload = 8,
     };
 
     pub const Account = struct {
@@ -145,6 +149,14 @@ pub const Machine = opaque {
         return copyBytes(allocator, &out);
     }
 
+    /// Returns an array with a key query for `users_json`, even if their keys are already known.
+    /// `updateTrackedUsers` queries only users that are new to the machine.
+    pub fn queryKeys(self: *Machine, allocator: std.mem.Allocator, users_json: []const u8) (Error || std.mem.Allocator.Error)![]u8 {
+        var out: c.Bytes = undefined;
+        try check(c.matrix_crypto_machine_query_keys(self.handle(), input(users_json), &out, null));
+        return copyBytes(allocator, &out);
+    }
+
     pub fn markRequestAsSent(self: *Machine, id: []const u8, kind: RequestKind, response_json: []const u8) Error!void {
         return check(c.matrix_crypto_machine_mark_request_as_sent(self.handle(), input(id), @backingInt(kind), input(response_json), null));
     }
@@ -198,26 +210,40 @@ pub const Machine = opaque {
         return copyBytes(allocator, &out);
     }
 
-    fn handle(self: *Machine) *c.Machine {
+    pub const crossSigningStatus = verification.crossSigningStatus;
+    pub const prepareCrossSigning = verification.prepareCrossSigning;
+    pub const userIdentity = verification.userIdentity;
+    pub const userDevices = verification.userDevices;
+    pub const setDeviceTrust = verification.setDeviceTrust;
+    pub const setUserTrust = verification.setUserTrust;
+    pub const requestVerification = verification.requestVerification;
+    pub const roomVerificationContent = verification.roomVerificationContent;
+    pub const requestRoomVerification = verification.requestRoomVerification;
+    pub const receiveRoomVerificationEvent = verification.receiveRoomVerificationEvent;
+    pub const verificationState = verification.verificationState;
+    pub const verificationAction = verification.verificationAction;
+
+    // Public for verification.zig only.
+    pub fn handle(self: *Machine) *c.Machine {
         return @ptrCast(self);
     }
 
-    fn bytes(out: c.Bytes) []const u8 {
+    pub fn bytes(out: c.Bytes) []const u8 {
         return if (out.ptr) |ptr| ptr[0..out.len] else "";
     }
 
-    fn freeBytes(out: *c.Bytes) void {
+    pub fn freeBytes(out: *c.Bytes) void {
         // Successful calls always give us a valid buffer from the same library.
         const code = c.matrix_crypto_bytes_free(out);
         std.debug.assert(code == .ok);
     }
 
-    fn copyBytes(allocator: std.mem.Allocator, out: *c.Bytes) std.mem.Allocator.Error![]u8 {
+    pub fn copyBytes(allocator: std.mem.Allocator, out: *c.Bytes) std.mem.Allocator.Error![]u8 {
         defer freeBytes(out);
         return allocator.dupe(u8, bytes(out.*));
     }
 
-    fn check(code: c.Code) Error!void {
+    pub fn check(code: c.Code) Error!void {
         return switch (code) {
             .ok => {},
             .invalid_argument => error.InvalidArgument,
@@ -229,6 +255,7 @@ pub const Machine = opaque {
             .panic => error.BackendPanic,
             .serialization => error.SerializationError,
             .room_key_required => error.RoomKeyRequired,
+            .invalid_state => error.InvalidState,
             _ => error.InvalidBackendOutput,
         };
     }
