@@ -7,15 +7,17 @@ const sync = @import("sync.zig");
 const SyncStore = @import("SyncStore.zig");
 
 http: *HttpClient,
-/// Borrowed. Do not call `Session.refresh` while `next` or `sendText` runs.
+/// Borrowed. Do not call `Session.refresh` while `next`, `sendText` or `sendMedia` runs.
 session: *const Session,
 /// `next` changes it, so do not read it from other threads while `next` runs.
 store: SyncStore,
-/// Lets `sendText` read `store` while `next` runs.
+/// Lets `sendText` and `sendMedia` read `store` while `next` runs.
 store_mutex: std.Io.Mutex = .init,
 
 /// See `matrix.send.sendText`.
 pub const sendText = @import("send.zig").sendText;
+/// See `matrix.send.sendMedia`.
+pub const sendMedia = @import("send.zig").sendMedia;
 
 /// Slices are borrowed for the duration of the call.
 pub const NextOptions = struct {

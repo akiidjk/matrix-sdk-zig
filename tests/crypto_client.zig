@@ -1088,6 +1088,80 @@ test "full synthetic loopback round-trip rotates keys per room settings, tracks 
     try std.testing.expectEqual(bob_td_before, server.to_device_to_bob_count);
 }
 
+test "sendEncryptedMedia refuses plain media and encrypts attachment keys" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var server: SyntheticHomeserver = undefined;
+    try server.start(io, allocator);
+    defer server.deinit();
+    server.encryption_json = "{\"algorithm\":\"m.megolm.v1.aes-sha2\"}";
+    server.joined_json = "{\"joined\":{\"@alice:example.org\":{},\"@bob:example.org\":{}}}";
+    var url_buf: [128]u8 = undefined;
+    const base_url = try server.url(&url_buf);
+
+    var http = matrix.HttpClient.init(allocator, io);
+    defer http.deinit();
+    var alice_session = try matrix.auth.Session.init(allocator, .{ .base_url = base_url, .scheme_policy = .allow_loopback_http, .user_id = alice, .access_token = "tok-alice", .device_id = alice_device });
+    defer alice_session.deinit(allocator);
+    var bob_session = try matrix.auth.Session.init(allocator, .{ .base_url = base_url, .scheme_policy = .allow_loopback_http, .user_id = bob, .access_token = "tok-bob", .device_id = bob_device });
+    defer bob_session.deinit(allocator);
+    const alice_machine = try crypto.Machine.openMemory(alice, alice_device);
+    defer alice_machine.deinit() catch @panic("crypto shutdown failed");
+    const bob_machine = try crypto.Machine.openMemory(bob, bob_device);
+    defer bob_machine.deinit() catch @panic("crypto shutdown failed");
+    var alice_client = Client.init(alice_machine);
+    var bob_client = Client.init(bob_machine);
+
+    var url = "mxc://example.org/media".*;
+    const encrypted: matrix.encrypted_media.EncryptedFile = .{ .url = &url, .key = @splat(0x5a), .iv = @splat(1), .sha256 = @splat(2) };
+    const plain = try matrix.MxcUri.parse(&url);
+    const valid: matrix.media_events.MediaContent = .{
+        .msgtype = .image,
+        .body = "a.png",
+        .source = .{ .encrypted = encrypted },
+        .info = .{ .mimetype = "image/png", .thumbnail_source = .{ .encrypted = encrypted } },
+    };
+
+    // Refused before locking: these calls would block on the held lock until the deadline.
+    alice_client.busy = true;
+    var cases: [4]matrix.media_events.MediaContent = @splat(valid);
+    cases[0].source = .{ .plain = plain };
+    cases[1] = .{ .msgtype = .file, .body = "b", .source = .{ .plain = plain } };
+    cases[2].info.?.thumbnail_source = .{ .plain = plain };
+    cases[3].body = "\xff";
+    for (cases) |content| {
+        var refused = try alice_client.sendEncryptedMedia(io, allocator, &http, &alice_session, room_id, "t", content, .{});
+        defer refused.deinit(allocator);
+        try std.testing.expect(refused.failed == .invalid_request);
+    }
+    var bad_txn = try alice_client.sendEncryptedMedia(io, allocator, &http, &alice_session, room_id, "..", valid, .{});
+    defer bad_txn.deinit(allocator);
+    try std.testing.expect(bad_txn.failed == .invalid_request);
+    alice_client.busy = false;
+    try std.testing.expectEqual(0, server.room_events.items.len);
+
+    var bob_flush = try bob_client.flushOutgoingRequests(io, allocator, &http, &bob_session, .{});
+    defer bob_flush.deinit(allocator);
+    try std.testing.expect(bob_flush == .flushed);
+    var sent = try alice_client.sendEncryptedMedia(io, allocator, &http, &alice_session, room_id, "txn-media", valid, .{});
+    defer sent.deinit(allocator);
+    try std.testing.expectEqualStrings("$enc-1:example.org", sent.sent);
+    const raw = server.room_events.items[0];
+    try std.testing.expect(std.mem.find(u8, raw, "mxc://") == null);
+
+    const to_device = try server.takeToDeviceBatch(allocator, bob, bob_device);
+    defer allocator.free(to_device);
+    const batch = try matrix.sync.parseBatch(allocator, to_device);
+    defer batch.deinit();
+    allocator.free(try bob_client.processSyncChanges(io, allocator, &batch.value));
+    var decrypted = try bob_client.decryptRoomEvent(allocator, room_id, .{ .bytes = raw });
+    defer decrypted.deinit(allocator);
+    try std.testing.expectEqualStrings("m.room.message", decrypted.event.object.get("type").?.string);
+    var received = try matrix.media_events.parseFromValue(allocator, decrypted.event.object.get("content").?);
+    defer received.deinit(allocator);
+    try std.testing.expectEqualDeep(valid, received);
+}
+
 test "endpoints and Client survive allocation failures without leaking" {
     const allocator = std.testing.allocator;
     const io = std.testing.io;
