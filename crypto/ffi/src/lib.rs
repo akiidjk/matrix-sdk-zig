@@ -28,6 +28,7 @@ use serde::{Serialize, de::DeserializeOwned};
 use tokio::runtime::{Builder, Runtime};
 use zeroize::Zeroize;
 
+mod backup;
 mod requests;
 mod verification;
 use requests::Request;
@@ -138,13 +139,21 @@ impl Bytes {
         len: 0,
     };
 
-    fn owned(bytes: Vec<u8>) -> Self {
+    fn owned(mut bytes: Vec<u8>) -> Self {
         let len = bytes.len();
         if len == 0 {
             return Self::EMPTY;
         }
+        let exact: Box<[u8]> = if bytes.capacity() == len {
+            bytes.into_boxed_slice()
+        } else {
+            // Shrinking could move the bytes and free the old allocation without zeroing it.
+            let copy = bytes.as_slice().into();
+            bytes.zeroize();
+            copy
+        };
         Self {
-            ptr: Box::into_raw(bytes.into_boxed_slice()).cast(),
+            ptr: Box::into_raw(exact).cast(),
             len,
         }
     }
@@ -396,7 +405,9 @@ fn open(
                 tighten_store_files(Path::new(path))?;
                 builder = builder.with_crypto_store(store);
             }
-            builder.build().await.map_err(Code::from)
+            let olm = builder.build().await?;
+            backup::restore_state(&olm).await?;
+            Ok::<_, Code>(olm)
         })?;
         unsafe {
             out.write(Box::into_raw(Box::new(Machine {
@@ -930,6 +941,20 @@ mod tests {
             },
             Code::InvalidArgument
         );
+    }
+
+    #[test]
+    fn owned_bytes_are_exact_for_any_capacity() {
+        for capacity in [3, 64] {
+            let mut source = Vec::with_capacity(capacity);
+            source.extend_from_slice(b"abc");
+            let mut bytes = Bytes::owned(source);
+            assert_eq!(
+                unsafe { slice::from_raw_parts(bytes.ptr, bytes.len) },
+                b"abc"
+            );
+            unsafe { bytes.free() }.unwrap();
+        }
     }
 
     #[test]

@@ -10,3 +10,4 @@ pub const Client = @import("Client.zig");
 pub const verification = @import("verification.zig");
 pub const Outbox = @import("Outbox.zig");
 pub const replay = @import("replay.zig");
+pub const backup = @import("backup.zig");

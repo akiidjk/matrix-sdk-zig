@@ -47,7 +47,7 @@ pub const GetOptions = struct {
     credential_policy: CredentialPolicy = .https_only,
 };
 
-/// Options for `post` and `put`.
+/// Options for `post`, `put` and `delete`.
 pub const PostOptions = struct {
     /// Optional `Content-Type` header value (for example `json_content_type`).
     /// Conflicts with a `Content-Type` entry in `headers`.
@@ -163,12 +163,22 @@ pub fn put(
     return self.sendBody(.PUT, allocator, url, body, options);
 }
 
+/// Performs an HTTP DELETE without a body, with the contract of `post`, including no automatic retry.
+pub fn delete(
+    self: *HttpClient,
+    allocator: std.mem.Allocator,
+    url: []const u8,
+    options: PostOptions,
+) Error!Response {
+    return self.sendBody(.DELETE, allocator, url, null, options);
+}
+
 fn sendBody(
     self: *HttpClient,
     method: std.http.Method,
     allocator: std.mem.Allocator,
     url: []const u8,
-    body: []const u8,
+    body: ?[]const u8,
     options: PostOptions,
 ) Error!Response {
     const uri = try parseAndValidateUri(url);

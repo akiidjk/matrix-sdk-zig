@@ -63,3 +63,18 @@ pub extern fn matrix_crypto_machine_request_room_verification(machine: *Machine,
 pub extern fn matrix_crypto_machine_receive_room_verification_event(machine: *Machine, room_id: Input, event: Input, err: ?*Error) Code;
 pub extern fn matrix_crypto_machine_verification(machine: *Machine, user_id: Input, flow_id: Input, out: *Bytes, err: ?*Error) Code;
 pub extern fn matrix_crypto_machine_verification_action(machine: *Machine, user_id: Input, flow_id: Input, action: u32, out: *Bytes, err: ?*Error) Code;
+pub extern fn matrix_crypto_backup_key_create(out: *Bytes, err: ?*Error) Code;
+pub extern fn matrix_crypto_machine_backup_info(machine: *Machine, key: Input, out: *Bytes, err: ?*Error) Code;
+pub extern fn matrix_crypto_machine_verify_backup(machine: *Machine, info: Input, out: *Bytes, err: ?*Error) Code;
+pub extern fn matrix_crypto_machine_enable_backup(machine: *Machine, info: Input, version: Input, key: Input, err: ?*Error) Code;
+pub extern fn matrix_crypto_machine_disable_backup(machine: *Machine, err: ?*Error) Code;
+pub extern fn matrix_crypto_machine_backup_status(machine: *Machine, out: *Bytes, err: ?*Error) Code;
+pub extern fn matrix_crypto_machine_import_backup(machine: *Machine, room_id: Input, keys: Input, out: *Bytes, err: ?*Error) Code;
+pub extern fn matrix_crypto_secret_storage_key_create(out_recovery_key: *Bytes, out: *Bytes, err: ?*Error) Code;
+pub extern fn matrix_crypto_secret_storage_key_check(recovery_key: Input, key_id: Input, content: Input, err: ?*Error) Code;
+pub extern fn matrix_crypto_secret_encrypt(recovery_key: Input, key_id: Input, content: Input, name: Input, secret: Input, out: *Bytes, err: ?*Error) Code;
+pub extern fn matrix_crypto_secret_decrypt(recovery_key: Input, key_id: Input, content: Input, name: Input, secret: Input, out: *Bytes, err: ?*Error) Code;
+pub extern fn matrix_crypto_machine_export_secret(machine: *Machine, name: Input, out: *Bytes, err: ?*Error) Code;
+pub extern fn matrix_crypto_machine_import_cross_signing(machine: *Machine, master: Input, self_signing: Input, user_signing: Input, err: ?*Error) Code;
+pub extern fn matrix_crypto_machine_export_room_keys(machine: *Machine, room_id: Input, passphrase: Input, rounds: u32, out: *Bytes, err: ?*Error) Code;
+pub extern fn matrix_crypto_machine_import_room_keys(machine: *Machine, file: Input, passphrase: Input, out: *Bytes, err: ?*Error) Code;
