@@ -132,6 +132,7 @@ pub const DecryptedRoomEvent = struct {
 pub const ProcessSyncError = error{ Canceled, OutOfMemory } || Machine.Error;
 pub const FlushError = error{ Canceled, ConcurrencyUnavailable, OutOfMemory } || Machine.Error;
 pub const SendError = error{ Canceled, ConcurrencyUnavailable, OutOfMemory } || Machine.Error;
+pub const StateError = error{ Canceled, OutOfMemory } || Machine.Error;
 pub const DecryptError = error{OutOfMemory} || Machine.Error;
 
 pub const OutgoingRequest = struct {
@@ -142,15 +143,6 @@ pub const OutgoingRequest = struct {
     room_id: ?[]const u8 = null,
     version: ?[]const u8 = null,
 };
-
-pub const bootstrapCrossSigning = verification.bootstrapCrossSigning;
-pub const setDeviceTrust = verification.setDeviceTrustLocked;
-pub const setUserTrust = verification.setUserTrustLocked;
-pub const requestVerification = verification.requestVerificationLocked;
-pub const sendRoomVerificationRequest = verification.sendRoomVerificationRequest;
-pub const receiveRoomVerificationEvent = verification.receiveRoomVerificationEventLocked;
-pub const verificationState = verification.verificationStateLocked;
-pub const verificationAction = verification.verificationActionLocked;
 
 /// Borrows `machine`; caller owns its lifetime and shutdown.
 pub fn init(machine: *Machine) Client {
@@ -319,7 +311,7 @@ pub fn sendEncryptedEvent(
 
 /// Sends an event the backend asked for: encrypted if the room is, as is only after the server
 /// confirms that it is not. Requires the lock; `options.timeout` is the deadline.
-pub fn sendRoomEventLocked(
+fn sendRoomEventLocked(
     self: *Client,
     io: std.Io,
     allocator: std.mem.Allocator,
@@ -451,9 +443,167 @@ pub fn decryptRoomEvent(
     };
 }
 
+/// Flushes outgoing requests, then uploads this account's cross-signing identity and its signature
+/// of this device. Creates the identity if the account has none, and otherwise uploads the current
+/// one again, so the call is safe to repeat.
+///
+/// Returns `error.InvalidState` if another device created the identity and this device lacks its
+/// private keys: verify this device from the other one, or pass `reset`. A reset keeps the current
+/// private keys until the server accepts the new identity.
+pub fn bootstrapCrossSigning(
+    self: *Client,
+    io: std.Io,
+    allocator: std.mem.Allocator,
+    http: *matrix.HttpClient,
+    session: *const matrix.auth.Session,
+    options: verification.BootstrapOptions,
+) FlushError!verification.BootstrapOutcome {
+    const deadline = options.timeout.toDeadline(io);
+    if (try self.begin(io, allocator, session, deadline)) |failure| return .{ .failed = failure };
+    defer self.release(io);
+
+    // The key query reveals an identity created by another device.
+    const users = try std.json.Stringify.valueAlloc(allocator, &[_][]const u8{session.user_id}, .{});
+    defer allocator.free(users);
+    try self.machine.updateTrackedUsers(users);
+    switch (try self.flushOutgoingRequestsLocked(io, allocator, http, session, deadline, options.max_body_bytes, .skip)) {
+        .flushed => {},
+        .failed => |failure| return .{ .failed = failure },
+    }
+
+    const http_options: endpoints.Options = .{ .max_body_bytes = options.max_body_bytes, .timeout = deadline };
+    const uploads = try self.machine.prepareCrossSigning(allocator, options.reset);
+    defer uploads.deinit();
+    const signing = uploads.value.signing_keys_upload;
+    const keys_json = try std.json.Stringify.valueAlloc(allocator, signing.body, .{});
+    defer allocator.free(keys_json);
+    const request_id = try allocator.dupe(u8, signing.id);
+    var id_moved = false;
+    defer if (!id_moved) allocator.free(request_id);
+
+    switch (try endpoints.uploadSigningKeys(http, allocator, session, keys_json, options.auth, http_options)) {
+        .uploaded => {},
+        .uia_required => |challenge| return .{ .uia_required = challenge },
+        .failed => |reason| {
+            id_moved = true;
+            return .{ .failed = .{ .sent_count = 0, .request_id = request_id, .kind = .signing_keys_upload, .reason = .{ .http = reason } } };
+        },
+    }
+    try self.machine.markRequestAsSent(signing.id, .signing_keys_upload, "{}");
+
+    // A reset yields its signature only once it is committed.
+    const committed = if (options.reset) try self.machine.prepareCrossSigning(allocator, false) else null;
+    defer if (committed) |parsed| parsed.deinit();
+    const signature = (if (committed) |parsed| parsed.value else uploads.value).signature_upload orelse return error.InvalidBackendOutput;
+    var sent_count: usize = 0;
+    if (try self.dispatchRequest(io, allocator, http, session, signature, http_options, &sent_count)) |failure| {
+        var owned = failure;
+        owned.kind = .signature_upload;
+        return .{ .failed = owned };
+    }
+    return .uploaded;
+}
+
+/// Sends an in-room verification request to another user of `room_id`, encrypted if the room is.
+/// `.sent` is the event ID and the flow ID. Repeating the call with the same `txn_id` resumes the
+/// same flow.
+pub fn sendRoomVerificationRequest(
+    self: *Client,
+    io: std.Io,
+    allocator: std.mem.Allocator,
+    http: *matrix.HttpClient,
+    session: *const matrix.auth.Session,
+    user_id: []const u8,
+    room_id: []const u8,
+    txn_id: []const u8,
+    options: SendOptions,
+) SendError!SendOutcome {
+    const deadline = options.timeout.toDeadline(io);
+    if (try self.begin(io, allocator, session, deadline)) |failure| return .{ .failed = .{ .flush = failure } };
+    defer self.release(io);
+
+    const content_json = try self.machine.roomVerificationContent(allocator, user_id);
+    defer allocator.free(content_json);
+    var outcome = try self.sendRoomEventLocked(io, allocator, http, session, room_id, "m.room.message", txn_id, content_json, .{
+        .max_body_bytes = options.max_body_bytes,
+        .timeout = deadline,
+        .retry = options.retry,
+    });
+    errdefer outcome.deinit(allocator);
+    if (outcome == .sent) try self.machine.requestRoomVerification(user_id, room_id, outcome.sent);
+    return outcome;
+}
+
+/// Which private cross-signing keys this device holds. This and the functions below are the
+/// `Machine` functions of the same name, serialized with the other operations of this client.
+pub fn crossSigningStatus(self: *Client, io: std.Io) (Machine.Error || error{Canceled})!verification.CrossSigningStatus {
+    try self.lock(io);
+    defer self.release(io);
+    return self.machine.crossSigningStatus();
+}
+
+pub fn userIdentity(self: *Client, io: std.Io, allocator: std.mem.Allocator, user_id: []const u8) StateError!std.json.Parsed(?verification.UserIdentity) {
+    try self.lock(io);
+    defer self.release(io);
+    return self.machine.userIdentity(allocator, user_id);
+}
+
+pub fn userDevices(self: *Client, io: std.Io, allocator: std.mem.Allocator, user_id: []const u8) StateError!std.json.Parsed([]const verification.Device) {
+    try self.lock(io);
+    defer self.release(io);
+    return self.machine.userDevices(allocator, user_id);
+}
+
+/// Returns `requests_json` for `sendRequests`.
+pub fn setDeviceTrust(self: *Client, io: std.Io, allocator: std.mem.Allocator, user_id: []const u8, device_id: []const u8, trust: verification.LocalTrust) StateError![]u8 {
+    try self.lock(io);
+    defer self.release(io);
+    return self.machine.setDeviceTrust(allocator, user_id, device_id, trust);
+}
+
+/// Returns `requests_json` for `sendRequests`.
+pub fn setUserTrust(self: *Client, io: std.Io, allocator: std.mem.Allocator, user_id: []const u8, trust: verification.UserTrust) StateError![]u8 {
+    try self.lock(io);
+    defer self.release(io);
+    return self.machine.setUserTrust(allocator, user_id, trust);
+}
+
+/// Send `requests_json` of the result with `sendRequests`.
+pub fn requestVerification(self: *Client, io: std.Io, allocator: std.mem.Allocator, user_id: []const u8, device_id: ?[]const u8) StateError!verification.Request {
+    try self.lock(io);
+    defer self.release(io);
+    return self.machine.requestVerification(allocator, user_id, device_id);
+}
+
+pub fn receiveRoomVerificationEvent(self: *Client, io: std.Io, room_id: []const u8, event_json: []const u8) (Machine.Error || error{Canceled})!void {
+    try self.lock(io);
+    defer self.release(io);
+    return self.machine.receiveRoomVerificationEvent(room_id, event_json);
+}
+
+pub fn verificationState(self: *Client, io: std.Io, allocator: std.mem.Allocator, user_id: []const u8, flow_id: []const u8) StateError!std.json.Parsed(?verification.State) {
+    try self.lock(io);
+    defer self.release(io);
+    return self.machine.verificationState(allocator, user_id, flow_id);
+}
+
+/// Returns `requests_json` for `sendRequests`.
+pub fn verificationAction(self: *Client, io: std.Io, allocator: std.mem.Allocator, user_id: []const u8, flow_id: []const u8, action: verification.Action) StateError![]u8 {
+    try self.lock(io);
+    defer self.release(io);
+    return self.machine.verificationAction(allocator, user_id, flow_id, action);
+}
+
+fn lock(self: *Client, io: std.Io) error{Canceled}!void {
+    self.acquire(io, .none) catch |err| switch (err) {
+        error.Canceled => return error.Canceled,
+        error.Timeout => unreachable,
+    };
+}
+
 /// Takes the lock for a network operation. Returns null with the lock held, or the failure
 /// without it.
-pub fn begin(
+fn begin(
     self: *Client,
     io: std.Io,
     allocator: std.mem.Allocator,
@@ -477,7 +627,7 @@ pub fn begin(
     return null;
 }
 
-pub fn acquire(self: *Client, io: std.Io, deadline: std.Io.Timeout) (std.Io.Cancelable || std.Io.Timeout.Error)!void {
+fn acquire(self: *Client, io: std.Io, deadline: std.Io.Timeout) (std.Io.Cancelable || std.Io.Timeout.Error)!void {
     try self.mutex.lock(io);
     defer self.mutex.unlock(io);
     while (self.busy) {
@@ -486,7 +636,7 @@ pub fn acquire(self: *Client, io: std.Io, deadline: std.Io.Timeout) (std.Io.Canc
     self.busy = true;
 }
 
-pub fn release(self: *Client, io: std.Io) void {
+fn release(self: *Client, io: std.Io) void {
     self.mutex.lockUncancelable(io);
     self.busy = false;
     self.cond.signal(io);
@@ -524,7 +674,7 @@ fn containsString(haystack: []const []u8, needle: []const u8) bool {
 const RoomMessages = enum { send, skip };
 
 /// Requires the lock.
-pub fn flushOutgoingRequestsLocked(
+fn flushOutgoingRequestsLocked(
     self: *Client,
     io: std.Io,
     allocator: std.mem.Allocator,
@@ -587,7 +737,7 @@ fn dispatchRequestListWithCount(
 }
 
 /// Sends one request and acknowledges it. Requires the lock; `http_opts.timeout` is the deadline.
-pub fn dispatchRequest(
+fn dispatchRequest(
     self: *Client,
     io: std.Io,
     allocator: std.mem.Allocator,

@@ -113,8 +113,8 @@ fn bootstrap(device: *Device, password: []const u8) !void {
         .session = uia_session,
     } } });
 
-    if (!(try device.machine.?.crossSigningStatus()).is_complete) return error.IncompleteIdentity;
-    const identity = try device.machine.?.userIdentity(device.gpa, device.session.user_id);
+    if (!(try device.client.crossSigningStatus(device.io)).is_complete) return error.IncompleteIdentity;
+    const identity = try device.client.userIdentity(device.io, device.gpa, device.session.user_id);
     defer identity.deinit();
     if (!(identity.value orelse return error.MissingIdentity).is_verified) return error.OwnIdentityNotVerified;
 }
@@ -297,7 +297,7 @@ const Device = struct {
 
     fn waitUserVerified(self: *Device, user_id: []const u8) !void {
         for (0..15) |_| {
-            const identity = try self.machine.?.userIdentity(self.gpa, user_id);
+            const identity = try self.client.userIdentity(self.io, self.gpa, user_id);
             defer identity.deinit();
             if (identity.value) |value| if (value.is_verified) return;
             try self.sync();
@@ -307,7 +307,7 @@ const Device = struct {
 
     fn waitDevice(self: *Device, other: *const Device, expected: enum { known, trusted }) !void {
         for (0..15) |_| {
-            const devices = try self.machine.?.userDevices(self.gpa, other.session.user_id);
+            const devices = try self.client.userDevices(self.io, self.gpa, other.session.user_id);
             defer devices.deinit();
             for (devices.value) |device| {
                 if (std.mem.eql(u8, device.device_id, other.session.device_id.?) and (expected == .known or device.is_cross_signing_trusted)) return;
@@ -320,7 +320,7 @@ const Device = struct {
     /// Waits for the private cross-signing keys, which `holder` sends over Olm after verification.
     fn waitPrivateKeys(self: *Device, holder: *Device) !void {
         for (0..15) |_| {
-            if ((try self.machine.?.crossSigningStatus()).is_complete) return;
+            if ((try self.client.crossSigningStatus(self.io)).is_complete) return;
             try self.sync();
             try holder.sync();
         }
