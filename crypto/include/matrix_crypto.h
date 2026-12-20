@@ -293,6 +293,129 @@ MatrixCryptoErrorCode matrix_crypto_machine_verification_action(
     MatrixCryptoMachine *machine, MatrixCryptoSlice user_id, MatrixCryptoSlice flow_id,
     uint32_t action, MatrixCryptoBytes *out_json, MatrixCryptoError *out_error);
 
+/*
+ * Room key backup (m.megolm_backup.v1.curve25519-aes-sha2).
+ *
+ * Outputs named out_secret hold private keys in plain text. matrix_crypto_bytes_free zeroes them;
+ * zero your own copies. A backup key is unpadded base64. Inputs also accept the recovery key
+ * format, which old clients used for backup keys.
+ */
+
+/* Creates a random backup key. */
+MatrixCryptoErrorCode matrix_crypto_backup_key_create(
+    MatrixCryptoBytes *out_secret, MatrixCryptoError *out_error);
+
+/*
+ * Returns {"algorithm","auth_data"} for POST /room_keys/version, signed by this device and, if its
+ * private key is held here, by our master key.
+ */
+MatrixCryptoErrorCode matrix_crypto_machine_backup_info(
+    MatrixCryptoMachine *machine, MatrixCryptoSlice backup_key,
+    MatrixCryptoBytes *out_json, MatrixCryptoError *out_error);
+
+/*
+ * Checks the signatures of a backup version. Returns {"device_signature","identity_signature",
+ * "is_trusted"}. A signature is missing, invalid, valid_but_not_trusted or valid_and_trusted.
+ * Other algorithms return MATRIX_CRYPTO_ERR_INVALID_ARGUMENT.
+ */
+MatrixCryptoErrorCode matrix_crypto_machine_verify_backup(
+    MatrixCryptoMachine *machine, MatrixCryptoSlice info_json,
+    MatrixCryptoBytes *out_json, MatrixCryptoError *out_error);
+
+/*
+ * Stores the key and backs up room keys to this version, also after the store is opened again.
+ * Returns MATRIX_CRYPTO_ERR_INVALID_STATE if the key does not belong to info_json. Changing the
+ * version marks every room key as not backed up. The backup request is the last one of
+ * matrix_crypto_machine_outgoing_requests and holds at most 100 room keys.
+ */
+MatrixCryptoErrorCode matrix_crypto_machine_enable_backup(
+    MatrixCryptoMachine *machine, MatrixCryptoSlice info_json, MatrixCryptoSlice version,
+    MatrixCryptoSlice backup_key, MatrixCryptoError *out_error);
+
+/* Stops the backup for good and marks every room key as not backed up. */
+MatrixCryptoErrorCode matrix_crypto_machine_disable_backup(
+    MatrixCryptoMachine *machine, MatrixCryptoError *out_error);
+
+/* {"version":string|null,"total","backed_up"}: version is null while no backup is enabled. */
+MatrixCryptoErrorCode matrix_crypto_machine_backup_status(
+    MatrixCryptoMachine *machine, MatrixCryptoBytes *out_json, MatrixCryptoError *out_error);
+
+/*
+ * Imports the answer of GET /room_keys/keys, or of /room_keys/keys/{roomId} with a nonempty
+ * room_id, for the enabled version. Returns {"imported","total","failed"}: a key that is already
+ * known at least as well counts in neither "imported" nor "failed". A backup does not prove who
+ * created its room keys, and decrypted events report that in encryption_info.
+ */
+MatrixCryptoErrorCode matrix_crypto_machine_import_backup(
+    MatrixCryptoMachine *machine, MatrixCryptoSlice room_id, MatrixCryptoSlice keys_json,
+    MatrixCryptoBytes *out_json, MatrixCryptoError *out_error);
+
+/*
+ * Secret storage (m.secret_storage.v1.aes-hmac-sha2).
+ *
+ * key_id and key_json describe the recovery key: key_json is the content of the account data
+ * event m.secret_storage.key.{key_id}. Every function checks the recovery key against its MAC and
+ * returns MATRIX_CRYPTO_ERR_CRYPTO if it is another key, MATRIX_CRYPTO_ERR_INVALID_ARGUMENT if it
+ * is not a recovery key, and MATRIX_CRYPTO_ERR_INVALID_STATE for other algorithms. Passphrases
+ * are not supported.
+ */
+
+/* out_secret is a new recovery key. out_json is {"key_id","content"}, with content as key_json. */
+MatrixCryptoErrorCode matrix_crypto_secret_storage_key_create(
+    MatrixCryptoBytes *out_secret, MatrixCryptoBytes *out_json, MatrixCryptoError *out_error);
+
+/* A description without a MAC accepts every well-formed recovery key. */
+MatrixCryptoErrorCode matrix_crypto_secret_storage_key_check(
+    MatrixCryptoSlice recovery_key, MatrixCryptoSlice key_id, MatrixCryptoSlice key_json,
+    MatrixCryptoError *out_error);
+
+/* Returns the content of the account data event called name. */
+MatrixCryptoErrorCode matrix_crypto_secret_encrypt(
+    MatrixCryptoSlice recovery_key, MatrixCryptoSlice key_id, MatrixCryptoSlice key_json,
+    MatrixCryptoSlice name, MatrixCryptoSlice secret,
+    MatrixCryptoBytes *out_json, MatrixCryptoError *out_error);
+
+/*
+ * Returns MATRIX_CRYPTO_ERR_CRYPTO if the MAC is wrong and MATRIX_CRYPTO_ERR_INVALID_STATE if
+ * secret_json has no entry for this key. The MAC does not cover the initialization vector, so
+ * compare the secret with its public key before use. The functions that take a backup key or
+ * cross-signing keys do.
+ */
+MatrixCryptoErrorCode matrix_crypto_secret_decrypt(
+    MatrixCryptoSlice recovery_key, MatrixCryptoSlice key_id, MatrixCryptoSlice key_json,
+    MatrixCryptoSlice name, MatrixCryptoSlice secret_json,
+    MatrixCryptoBytes *out_secret, MatrixCryptoError *out_error);
+
+/*
+ * name is m.megolm_backup.v1 or m.cross_signing.master, .self_signing or .user_signing. The output
+ * is empty if the machine does not hold the secret.
+ */
+MatrixCryptoErrorCode matrix_crypto_machine_export_secret(
+    MatrixCryptoMachine *machine, MatrixCryptoSlice name,
+    MatrixCryptoBytes *out_secret, MatrixCryptoError *out_error);
+
+/*
+ * Imports our private cross-signing keys and verifies our identity. Query our own keys first.
+ * Returns MATRIX_CRYPTO_ERR_INVALID_STATE if no identity is known or a key does not belong to it.
+ * All three keys are required.
+ */
+MatrixCryptoErrorCode matrix_crypto_machine_import_cross_signing(
+    MatrixCryptoMachine *machine, MatrixCryptoSlice master, MatrixCryptoSlice self_signing,
+    MatrixCryptoSlice user_signing, MatrixCryptoError *out_error);
+
+/*
+ * Room key files ("MEGOLM SESSION DATA"), encrypted with a passphrase. An empty room_id exports
+ * every room. rounds must be within 10000..=10000000. The import returns the counts of
+ * matrix_crypto_machine_import_backup, or MATRIX_CRYPTO_ERR_CRYPTO for a wrong passphrase or a
+ * changed file.
+ */
+MatrixCryptoErrorCode matrix_crypto_machine_export_room_keys(
+    MatrixCryptoMachine *machine, MatrixCryptoSlice room_id, MatrixCryptoSlice passphrase,
+    uint32_t rounds, MatrixCryptoBytes *out_text, MatrixCryptoError *out_error);
+MatrixCryptoErrorCode matrix_crypto_machine_import_room_keys(
+    MatrixCryptoMachine *machine, MatrixCryptoSlice file_text, MatrixCryptoSlice passphrase,
+    MatrixCryptoBytes *out_json, MatrixCryptoError *out_error);
+
 #ifdef __cplusplus
 }
 #endif

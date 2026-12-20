@@ -28,6 +28,7 @@ use serde::{Serialize, de::DeserializeOwned};
 use tokio::runtime::{Builder, Runtime};
 use zeroize::Zeroize;
 
+mod backup;
 mod requests;
 mod verification;
 use requests::Request;
@@ -396,7 +397,9 @@ fn open(
                 tighten_store_files(Path::new(path))?;
                 builder = builder.with_crypto_store(store);
             }
-            builder.build().await.map_err(Code::from)
+            let olm = builder.build().await?;
+            backup::restore_state(&olm).await?;
+            Ok::<_, Code>(olm)
         })?;
         unsafe {
             out.write(Box::into_raw(Box::new(Machine {
