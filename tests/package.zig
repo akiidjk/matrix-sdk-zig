@@ -144,6 +144,7 @@ test {
     _ = @import("sync_client.zig");
     _ = @import("messages.zig");
     _ = @import("rooms.zig");
+    _ = @import("encrypted_media.zig");
 }
 
 test "typed views distinguish omitted fields from null and reject byte arrays as strings" {
