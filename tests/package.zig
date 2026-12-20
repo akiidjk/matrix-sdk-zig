@@ -148,6 +148,7 @@ test {
     _ = @import("encrypted_media.zig");
     _ = @import("media_cache.zig");
     _ = @import("media.zig");
+    _ = @import("relations.zig");
 }
 
 test "typed views distinguish omitted fields from null and reject byte arrays as strings" {
