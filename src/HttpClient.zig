@@ -6,8 +6,10 @@ const max_redirect_location_bytes: usize = 8192;
 // Bound each sleep slice so cancellation stays responsive even when an Io sleep
 // misses an interrupt (for example macOS Threaded.sleepNanosleep signal races).
 const max_sleep_slice_ns: i96 = 50 * std.time.ns_per_ms;
+const stream_chunk_bytes: usize = 16 * 1024;
 
 pub const default_max_body_bytes: usize = 1024 * 1024;
+pub const default_max_error_body_bytes: usize = 64 * 1024;
 pub const default_timeout: std.Io.Timeout = .{ .duration = .{ .raw = .fromSeconds(30), .clock = .awake } };
 pub const json_content_type: []const u8 = "application/json";
 pub const Header = std.http.Header;
@@ -76,6 +78,72 @@ pub const Response = struct {
     }
 };
 
+pub const Progress = struct {
+    bytes_transferred: u64,
+    /// Null when the size is unknown, as for chunked or compressed downloads.
+    total_bytes: ?u64,
+};
+
+/// Reports transferred bytes after each non-empty chunk, with strictly increasing counts.
+/// Runs synchronously on the task that called the request function and delays the transfer until it returns.
+/// No client lock is held, so the callback may use the same `HttpClient`.
+pub const ProgressCallback = struct {
+    context: ?*anyopaque = null,
+    on_progress: *const fn (context: ?*anyopaque, progress: Progress) void,
+};
+
+pub const StreamGetOptions = struct {
+    /// Limits the decoded 2xx bytes passed to the writer.
+    max_body_bytes: u64 = default_max_body_bytes,
+    /// Limits `StreamResponse.error_body`.
+    max_error_body_bytes: usize = default_max_error_body_bytes,
+    timeout: std.Io.Timeout = default_timeout,
+    redirects: RedirectPolicy = .none,
+    /// Applies only until the first byte reaches the writer.
+    retry: RetryPolicy = .none,
+    /// Borrowed custom headers validated before network I/O; incompatible with redirect following.
+    headers: []const Header = &.{},
+    credential_policy: CredentialPolicy = .https_only,
+    progress: ?ProgressCallback = null,
+};
+
+/// Options for `postStream` and `putStream`.
+pub const StreamSendOptions = struct {
+    /// Optional `Content-Type` header value. Conflicts with a `Content-Type` entry in `headers`.
+    content_type: ?[]const u8 = null,
+    /// Limits the buffered response body, not the upload.
+    max_body_bytes: usize = default_max_body_bytes,
+    timeout: std.Io.Timeout = default_timeout,
+    /// Borrowed custom headers validated before network I/O.
+    headers: []const Header = &.{},
+    credential_policy: CredentialPolicy = .https_only,
+    progress: ?ProgressCallback = null,
+};
+
+pub const StreamResponse = struct {
+    status: u16,
+    content_type: ?[]u8 = null,
+    content_disposition: ?[]u8 = null,
+    /// `Content-Length` as sent, so it counts compressed bytes when the body was compressed.
+    content_length: ?u64 = null,
+    location: ?[]u8 = null,
+    retry_after: ?[]u8 = null,
+    /// Decoded bytes passed to the writer.
+    bytes_written: u64 = 0,
+    /// Body of a non-2xx response. None of it reaches the writer.
+    error_body: []u8 = &.{},
+
+    /// Releases all buffers owned by this response using the allocator passed to the request.
+    pub fn deinit(self: *StreamResponse, allocator: std.mem.Allocator) void {
+        allocator.free(self.error_body);
+        if (self.content_type) |value| allocator.free(value);
+        if (self.content_disposition) |value| allocator.free(value);
+        if (self.location) |value| allocator.free(value);
+        if (self.retry_after) |value| allocator.free(value);
+        self.* = undefined;
+    }
+};
+
 pub const Error = error{
     InvalidUrl,
     UnsupportedScheme,
@@ -96,6 +164,13 @@ pub const Error = error{
     ConcurrencyUnavailable,
     OutOfMemory,
 };
+
+/// `WriteFailed` comes only from the caller's writer.
+pub const StreamError = Error || error{WriteFailed};
+/// `ReadFailed` comes only from the caller's reader. `UnexpectedEndOfStream` means that it ended
+/// before `content_length` bytes.
+pub const StreamSendError = Error || error{ ReadFailed, UnexpectedEndOfStream };
+const TransferError = StreamError || StreamSendError;
 
 /// `allocator` must be thread-safe; it backs the underlying connection pool and TLS state.
 /// Keep the returned `HttpClient` at a stable address while in use until `deinit`.
@@ -123,7 +198,7 @@ pub fn get(
 ) Error!Response {
     const uri = try parseAndValidateUri(url);
     const validated = try validateRequest(uri, options.headers, null, options.credential_policy, options.redirects);
-    return self.executeWithTimeout(allocator, .{
+    return self.executeBuffered(allocator, .{
         .method = .GET,
         .uri = uri,
         .headers = options.headers,
@@ -183,7 +258,7 @@ fn sendBody(
 ) Error!Response {
     const uri = try parseAndValidateUri(url);
     const validated = try validateRequest(uri, options.headers, options.content_type, options.credential_policy, .none);
-    return self.executeWithTimeout(allocator, .{
+    return self.executeBuffered(allocator, .{
         .method = method,
         .uri = uri,
         .body = body,
@@ -194,6 +269,100 @@ fn sendBody(
         .redirects = .none,
         .retry = .none,
     }, options.timeout);
+}
+
+/// Performs an HTTP GET with the validation, redirect and deadline rules of `get`, passing a 2xx body
+/// to `writer` in bounded chunks. Other statuses leave `writer` untouched and fill `error_body`.
+/// Retries stop once `writer` has received a byte.
+///
+/// Does not flush `writer`; the caller must flush it after success. After an error it may hold part of the
+/// body, never more than `options.max_body_bytes`, and the caller should discard it.
+///
+/// With a timeout, a concurrent task uses `writer` while this call blocks. That task has finished by the time
+/// the call returns. Expiry or cancellation interrupts a writer blocked in `std.Io` operations, but cannot
+/// interrupt other blocking code. Without a timeout, cancellation during a write surfaces as `WriteFailed`.
+pub fn getStream(
+    self: *HttpClient,
+    allocator: std.mem.Allocator,
+    url: []const u8,
+    writer: *std.Io.Writer,
+    options: StreamGetOptions,
+) StreamError!StreamResponse {
+    const uri = try parseAndValidateUri(url);
+    const validated = try validateRequest(uri, options.headers, null, options.credential_policy, options.redirects);
+    var sink: Sink = .{ .writer = writer, .max_bytes = options.max_body_bytes };
+    return self.executeWithTimeout(allocator, .{
+        .method = .GET,
+        .uri = uri,
+        .headers = options.headers,
+        .has_user_agent = validated.has_user_agent,
+        .max_body_bytes = options.max_error_body_bytes,
+        .redirects = options.redirects,
+        .retry = options.retry,
+        .sink = &sink,
+        .progress = if (options.progress) |callback| .{ .callback = callback } else null,
+    }, options.timeout) catch |err| switch (err) {
+        error.ReadFailed, error.UnexpectedEndOfStream => unreachable, // No source.
+        else => |e| return e,
+    };
+}
+
+/// Performs an HTTP POST of exactly `content_length` bytes from `reader`, sent in bounded chunks.
+/// Has the contract of `post`, including no automatic retry and no redirects, and buffers the response.
+/// Reads nothing before connecting and nothing past `content_length`. If `reader` fails or ends early, closes the
+/// connection so that the server cannot accept a short body.
+///
+/// With a timeout, a concurrent task uses `reader` while this call blocks. That task has finished by the time
+/// the call returns. Expiry or cancellation interrupts a reader blocked in `std.Io` operations, but cannot
+/// interrupt other blocking code. Without a timeout, cancellation during a read surfaces as `ReadFailed`.
+pub fn postStream(
+    self: *HttpClient,
+    allocator: std.mem.Allocator,
+    url: []const u8,
+    reader: *std.Io.Reader,
+    content_length: u64,
+    options: StreamSendOptions,
+) StreamSendError!Response {
+    return self.sendStream(.POST, allocator, url, reader, content_length, options);
+}
+
+/// Performs an HTTP PUT with the contract of `postStream`.
+pub fn putStream(
+    self: *HttpClient,
+    allocator: std.mem.Allocator,
+    url: []const u8,
+    reader: *std.Io.Reader,
+    content_length: u64,
+    options: StreamSendOptions,
+) StreamSendError!Response {
+    return self.sendStream(.PUT, allocator, url, reader, content_length, options);
+}
+
+fn sendStream(
+    self: *HttpClient,
+    method: std.http.Method,
+    allocator: std.mem.Allocator,
+    url: []const u8,
+    reader: *std.Io.Reader,
+    content_length: u64,
+    options: StreamSendOptions,
+) StreamSendError!Response {
+    const uri = try parseAndValidateUri(url);
+    const validated = try validateRequest(uri, options.headers, options.content_type, options.credential_policy, .none);
+    const response = self.executeWithTimeout(allocator, .{
+        .method = method,
+        .uri = uri,
+        .source = .{ .reader = reader, .content_length = content_length },
+        .content_type = options.content_type,
+        .headers = options.headers,
+        .has_user_agent = validated.has_user_agent,
+        .max_body_bytes = options.max_body_bytes,
+        .progress = if (options.progress) |callback| .{ .callback = callback } else null,
+    }, options.timeout) catch |err| switch (err) {
+        error.WriteFailed => unreachable, // No sink.
+        else => |e| return e,
+    };
+    return bufferedResponse(response);
 }
 
 const ValidatedHeaders = struct {
@@ -210,14 +379,76 @@ const RequestSpec = struct {
     max_body_bytes: usize = default_max_body_bytes,
     redirects: RedirectPolicy = .none,
     retry: RetryPolicy = .none,
+    /// Receives 2xx bodies; `max_body_bytes` then limits only other bodies.
+    sink: ?*Sink = null,
+    source: ?Source = null,
+    progress: ?ProgressReporter = null,
 };
+
+const Sink = struct {
+    writer: *std.Io.Writer,
+    max_bytes: u64,
+    written: u64 = 0,
+};
+
+const Source = struct {
+    reader: *std.Io.Reader,
+    content_length: u64,
+};
+
+const RequestEvent = union(enum) {
+    request: TransferError!StreamResponse,
+    timer: std.Io.Cancelable!void,
+    progress: Progress,
+};
+
+const ProgressReporter = struct {
+    callback: ProgressCallback,
+    /// Set when a concurrent task performs the request: the calling task then runs the callback
+    /// and acknowledges it before the transfer continues.
+    relay: ?struct {
+        events: *std.Io.Queue(RequestEvent),
+        acks: *std.Io.Queue(bool),
+    } = null,
+
+    fn report(self: ProgressReporter, io: std.Io, progress: Progress) std.Io.Cancelable!void {
+        const relay = self.relay orelse return self.callback.on_progress(self.callback.context, progress);
+        relay.events.putOne(io, .{ .progress = progress }) catch return error.Canceled;
+        _ = relay.acks.getOne(io) catch return error.Canceled;
+    }
+};
+
+fn executeBuffered(
+    self: *HttpClient,
+    allocator: std.mem.Allocator,
+    spec: RequestSpec,
+    timeout: std.Io.Timeout,
+) Error!Response {
+    const response = self.executeWithTimeout(allocator, spec, timeout) catch |err| switch (err) {
+        error.WriteFailed, error.ReadFailed, error.UnexpectedEndOfStream => unreachable, // No sink or source.
+        else => |e| return e,
+    };
+    return bufferedResponse(response);
+}
+
+/// Moves the buffers of a response received without a sink.
+fn bufferedResponse(response: StreamResponse) Response {
+    std.debug.assert(response.content_disposition == null);
+    return .{
+        .status = response.status,
+        .body = response.error_body,
+        .content_type = response.content_type,
+        .location = response.location,
+        .retry_after = response.retry_after,
+    };
+}
 
 fn executeWithTimeout(
     self: *HttpClient,
     allocator: std.mem.Allocator,
     spec: RequestSpec,
     timeout: std.Io.Timeout,
-) Error!Response {
+) TransferError!StreamResponse {
     const io = self.client.io;
     const deadline = timeout.toTimestamp(io) orelse {
         return self.execute(allocator, spec, null, null);
@@ -225,33 +456,41 @@ fn executeWithTimeout(
     io.checkCancel() catch return error.Canceled;
     if (deadline.durationFromNow(io).raw.nanoseconds <= 0) return error.Timeout;
 
-    const Event = union(enum) {
-        request: Error!Response,
-        timer: std.Io.Cancelable!void,
-    };
     // Shared stop flag ensures sibling tasks abort within one sleep slice even if
     // std.Io.Group.cancel fails to deliver cancellation to a worker (observed on aarch64-macos).
     var canceled: std.atomic.Value(bool) = .init(false);
-    var queue_buf: [2]Event = undefined;
-    var select = std.Io.Select(Event).init(io, &queue_buf);
+    // Room for both results and the single unacknowledged progress report, so no task blocks on a full queue.
+    var queue_buf: [3]RequestEvent = undefined;
+    var select = std.Io.Select(RequestEvent).init(io, &queue_buf);
+    var ack_buf: [1]bool = undefined;
+    var acks = std.Io.Queue(bool).init(&ack_buf);
     defer {
         canceled.store(true, .release);
+        acks.close(io);
         while (select.cancel()) |remaining| switch (remaining) {
             .request => |res| if (res) |resp| {
                 var owned = resp;
                 owned.deinit(allocator);
             } else |_| {},
-            .timer => {},
+            .timer, .progress => {},
         };
     }
+    var concurrent_spec = spec;
+    if (concurrent_spec.progress) |*reporter| reporter.relay = .{ .events = &select.queue, .acks = &acks };
 
     // The request goes last, so `ConcurrencyUnavailable` proves that nothing was sent.
     try select.concurrent(.timer, waitDeadline, .{ deadline, io, &canceled });
-    try select.concurrent(.request, execute, .{ self, allocator, spec, deadline, &canceled });
+    try select.concurrent(.request, execute, .{ self, allocator, concurrent_spec, deadline, &canceled });
 
-    return switch (try select.await()) {
-        .request => |result| result,
-        .timer => error.Timeout,
+    while (true) switch (try select.await()) {
+        .request => |result| return result,
+        .timer => return error.Timeout,
+        .progress => |progress| {
+            const callback = spec.progress.?.callback;
+            callback.on_progress(callback.context, progress);
+            try io.checkCancel();
+            acks.putOneUncancelable(io, true) catch unreachable; // Closed only on return.
+        },
     };
 }
 
@@ -325,23 +564,27 @@ fn execute(
     spec: RequestSpec,
     deadline: ?std.Io.Clock.Timestamp,
     canceled: ?*const std.atomic.Value(bool),
-) Error!Response {
+) TransferError!StreamResponse {
     const io = self.client.io;
     const policy = spec.retry;
     const operation: RetryPolicy.Operation = .{ .method = spec.method, .repeatable_body = spec.method.safe() };
     if (policy.max_retries == 0 or !operation.isRetryable()) {
         try checkCanceled(io, canceled);
-        return self.executeAttempt(allocator, spec);
+        return self.executeAttempt(allocator, spec, canceled);
     }
     var retries_used: u8 = 0;
 
     while (true) {
         try checkCanceled(io, canceled);
-        var response = self.executeAttempt(allocator, spec) catch |err| {
+        var response = self.executeAttempt(allocator, spec, canceled) catch |err| {
+            // Another attempt would repeat bytes the caller's writer already received.
+            if (spec.sink) |sink| if (sink.written != 0) return err;
             try checkCanceled(io, canceled);
-            if (retries_used >= policy.max_retries or !policy.shouldRetryError(operation, err)) {
-                return err;
-            }
+            const retryable = switch (err) {
+                error.WriteFailed, error.ReadFailed, error.UnexpectedEndOfStream => false,
+                else => |e| policy.shouldRetryError(operation, e),
+            };
+            if (retries_used >= policy.max_retries or !retryable) return err;
             const delay_ms = policy.backoffDelayMs(retries_used, nextRandomU64(io));
             try sleepBeforeRetry(io, deadline, delay_ms, canceled);
             retries_used += 1;
@@ -354,7 +597,7 @@ fn execute(
             allocator,
             operation,
             retries_used,
-            response,
+            .{ .status = response.status, .body = response.error_body, .retry_after = response.retry_after },
             now_epoch_ms,
             nextRandomU64(io),
         ) catch |err| {
@@ -421,7 +664,8 @@ fn executeAttempt(
     self: *HttpClient,
     allocator: std.mem.Allocator,
     spec: RequestSpec,
-) Error!Response {
+    canceled: ?*const std.atomic.Value(bool),
+) TransferError!StreamResponse {
     var current_uri = spec.uri;
     var redirect_storage: [max_redirect_location_bytes]u8 = undefined;
     var aux_buf: []u8 = &redirect_storage;
@@ -458,6 +702,8 @@ fn executeAttempt(
             body_writer.end() catch return mapWriteError(req.connection);
             // Flush both the TLS record layer and underlying socket writer.
             req.connection.?.flush() catch return mapWriteError(req.connection);
+        } else if (spec.source) |source| {
+            try sendSource(&req, source, spec.progress, self.client.io, canceled);
         } else {
             req.sendBodiless() catch return mapWriteError(req.connection);
         }
@@ -500,22 +746,31 @@ fn executeAttempt(
         const content_type = if (head.content_type) |value| try allocator.dupe(u8, value) else null;
         errdefer if (content_type) |value| allocator.free(value);
 
+        const content_disposition = if (spec.sink == null) null else if (head.content_disposition) |value|
+            try allocator.dupe(u8, value)
+        else
+            null;
+        errdefer if (content_disposition) |value| allocator.free(value);
+
         const location = if (head.location) |value| try allocator.dupe(u8, value) else null;
         errdefer if (location) |value| allocator.free(value);
 
         const retry_after = if (findHeader(head.*, "retry-after")) |value| try allocator.dupe(u8, value) else null;
         errdefer if (retry_after) |value| allocator.free(value);
 
+        var result: StreamResponse = .{
+            .status = status_code,
+            .content_type = content_type,
+            .content_disposition = content_disposition,
+            .content_length = if (head.transfer_encoding == .none) head.content_length else null,
+            .location = location,
+            .retry_after = retry_after,
+        };
         if (head.status == .no_content or head.status == .not_modified) {
             req.reader.state = .ready;
-            return .{
-                .status = status_code,
-                .body = &.{},
-                .content_type = content_type,
-                .location = location,
-                .retry_after = retry_after,
-            };
+            return result;
         }
+        const sink = if (head.status.class() == .success) spec.sink else null;
 
         const content_encoding = head.content_encoding;
         const transfer_encoding = head.transfer_encoding;
@@ -523,7 +778,7 @@ fn executeAttempt(
 
         if (content_encoding == .identity and transfer_encoding == .none) {
             if (content_length) |len| {
-                if (len > spec.max_body_bytes) return error.ResponseTooLarge;
+                if (len > if (sink) |s| s.max_bytes else spec.max_body_bytes) return error.ResponseTooLarge;
             }
         }
 
@@ -539,6 +794,13 @@ fn executeAttempt(
         var decompress: std.http.Decompress = .{ .none = undefined };
         const body_reader = response.readerDecompressing(&transfer_buf, &decompress, decompress_buf);
 
+        if (sink) |s| {
+            const total_bytes = if (content_encoding == .identity) result.content_length else null;
+            try streamToSink(&response, body_reader, &decompress, content_encoding, s, total_bytes, spec.progress, canceled);
+            result.bytes_written = s.written;
+            return result;
+        }
+
         const effective_limit = @min(spec.max_body_bytes, std.math.maxInt(usize) - 2);
         const body = body_reader.allocRemaining(allocator, .limited(effective_limit)) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
@@ -551,14 +813,86 @@ fn executeAttempt(
             return error.TruncatedResponse;
         }
 
-        return .{
-            .status = status_code,
-            .body = body,
-            .content_type = content_type,
-            .location = location,
-            .retry_after = retry_after,
-        };
+        result.error_body = body;
+        return result;
     }
+}
+
+/// Sends the request head and exactly `source.content_length` bytes. On error the caller closes the connection.
+fn sendSource(
+    req: *std.http.Client.Request,
+    source: Source,
+    progress: ?ProgressReporter,
+    io: std.Io,
+    canceled: ?*const std.atomic.Value(bool),
+) TransferError!void {
+    req.transfer_encoding = .{ .content_length = source.content_length };
+    var body_writer = req.sendBodyUnflushed(&.{}) catch return mapWriteError(req.connection);
+    var chunk_buf: [stream_chunk_bytes]u8 = undefined;
+    var sent: u64 = 0;
+    while (sent < source.content_length) {
+        try checkCanceled(io, canceled);
+        const chunk = chunk_buf[0..@min(chunk_buf.len, source.content_length - sent)];
+        if (try source.reader.readSliceShort(chunk) < chunk.len) return error.UnexpectedEndOfStream;
+        body_writer.writer.writeAll(chunk) catch return mapWriteError(req.connection);
+        sent += chunk.len;
+        if (progress) |reporter| {
+            // Report only bytes that left the TLS and socket buffers.
+            req.connection.?.flush() catch return mapWriteError(req.connection);
+            try reporter.report(io, .{
+                .bytes_transferred = sent,
+                .total_bytes = source.content_length,
+            });
+        }
+    }
+    body_writer.end() catch return mapWriteError(req.connection);
+    req.connection.?.flush() catch return mapWriteError(req.connection);
+}
+
+/// Passes the decoded body to the caller's writer as it arrives. On error the caller closes the connection.
+fn streamToSink(
+    response: *const std.http.Client.Response,
+    body_reader: *std.Io.Reader,
+    decompress: *const std.http.Decompress,
+    content_encoding: std.http.ContentEncoding,
+    sink: *Sink,
+    total_bytes: ?u64,
+    progress: ?ProgressReporter,
+    canceled: ?*const std.atomic.Value(bool),
+) TransferError!void {
+    const req = response.request;
+    const io = req.client.io;
+    var chunk_buf: [stream_chunk_bytes]u8 = undefined;
+    while (true) {
+        try checkCanceled(io, canceled);
+        // Without this bound, readVec would hold decoded bytes back until it has read more input.
+        const pending = body_reader.bufferedLen();
+        const limit = if (pending == 0) chunk_buf.len else @min(pending, chunk_buf.len);
+        var data = [_][]u8{chunk_buf[0..limit]};
+        const len = body_reader.readVec(&data) catch |err| switch (err) {
+            error.EndOfStream => break,
+            error.ReadFailed => return mapBodyReadError(response, content_encoding, decompress, req.connection),
+        };
+        if (len == 0) continue;
+        if (len > sink.max_bytes - sink.written) return error.ResponseTooLarge;
+        try sink.writer.writeAll(chunk_buf[0..len]);
+        sink.written += len;
+        if (progress) |reporter| try reporter.report(io, .{
+            .bytes_transferred = sink.written,
+            .total_bytes = total_bytes,
+        });
+    }
+
+    // A close-delimited body has no framing to check.
+    if (req.response_transfer_encoding == .none and req.response_content_length == null) return;
+    if (content_encoding != .identity) {
+        // The decoder stops at the end of the first compressed member. Reading on consumes the final chunk
+        // and detects a body that was cut or continues with data the writer never received.
+        const trailing = req.reader.interface.discardShort(1) catch
+            return mapBodyReadError(response, .identity, decompress, req.connection);
+        if (trailing != 0) return error.InvalidResponse;
+    }
+    if (req.reader.state != .ready) return error.TruncatedResponse;
 }
 
 fn validateRequest(
@@ -820,8 +1154,8 @@ fn mapBodyReadError(
     }
     if (content_encoding != .identity) {
         switch (decompress.*) {
-            .flate => |flate| if (flate.err != null) return error.InvalidResponse,
-            .zstd => |zstd| if (zstd.err != null) return error.InvalidResponse,
+            .flate => |flate| if (flate.err) |err| return if (err == error.EndOfStream) error.TruncatedResponse else error.InvalidResponse,
+            .zstd => |zstd| if (zstd.err) |err| return if (err == error.EndOfStream) error.TruncatedResponse else error.InvalidResponse,
             .none => {},
         }
     }

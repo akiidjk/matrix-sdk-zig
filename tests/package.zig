@@ -132,6 +132,7 @@ test "identifiers serialize as Matrix strings" {
 
 test {
     _ = @import("http.zig");
+    _ = @import("http_stream.zig");
     _ = @import("retry.zig");
     _ = @import("discovery.zig");
     _ = @import("auth.zig");
