@@ -770,7 +770,7 @@ pub fn restoreRoomKeys(
     const version = status.value.version orelse return error.InvalidState;
 
     switch (try endpoints.downloadRoomKeys(http, allocator, session, version, options.room_id, .{
-        .max_body_bytes = options.max_body_bytes,
+        .max_body_bytes = @min(options.max_body_bytes, backup.default_max_download_bytes),
         .timeout = deadline,
         .retry = options.retry,
     })) {
@@ -804,7 +804,7 @@ pub fn setUpSecretStorage(
 ) FlushError!backup.SetUpOutcome {
     const description_type = try std.mem.concat(allocator, u8, &.{ "m.secret_storage.key.", key.key_id });
     defer allocator.free(description_type);
-    if (key.key_id.len == 0 or !endpoints.isValidPathSegment(description_type)) return .{ .failed = .invalid_request };
+    if (!key.isValid() or !endpoints.isValidPathSegment(description_type)) return .{ .failed = .invalid_request };
 
     const deadline = options.timeout.toDeadline(io);
     if (try self.beginBackup(io, allocator, session, deadline)) |failure| return .{ .failed = failure };
@@ -1318,7 +1318,15 @@ fn dispatchRequest(
         },
     };
     const rejected = kind == .signature_upload and try endpoints.hasSignatureFailures(allocator, response_json);
-    try self.machine.markRequestAsSent(req.id, kind, response_json);
+    self.machine.markRequestAsSent(req.id, kind, response_json) catch |err| switch (err) {
+        // The answer lacks a field that this endpoint requires.
+        error.InvalidJson => {
+            failure.reason = .{ .http = .invalid_response };
+            failed = true;
+            return failure;
+        },
+        else => return err,
+    };
     sent_count.* += 1;
     if (!rejected) return null;
     failure.sent_count = sent_count.*;
