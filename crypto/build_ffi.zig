@@ -1,6 +1,7 @@
 //! Portable host helper that builds the optional `matrix_crypto` Rust cdylib
 //! via Cargo and copies the shared library (plus Windows import library) into
 //! Zig's build cache without relying on a POSIX shell.
+const builtin = @import("builtin");
 const std = @import("std");
 
 pub const Platform = enum {
@@ -159,6 +160,20 @@ pub fn artifactDirPath(
     return std.fs.path.join(allocator, &.{ target_dir, rust_target, profileDirName(profile) });
 }
 
+pub fn resolveTargetDir(
+    allocator: std.mem.Allocator,
+    cache_root: []const u8,
+    cargo_target_dir: ?[]const u8,
+) ![]u8 {
+    if (cargo_target_dir) |override| {
+        // Only honor absolute overrides because build_ffi executes with cwd = crypto/ffi.
+        if (override.len > 0 and std.fs.path.isAbsolute(override)) {
+            return allocator.dupe(u8, override);
+        }
+    }
+    return std.fs.path.join(allocator, &.{ cache_root, "matrix-crypto-cargo" });
+}
+
 pub fn main(init: std.process.Init) !void {
     const arena = init.arena.allocator();
     const args = try init.minimal.args.toSlice(arena);
@@ -193,7 +208,7 @@ pub fn main(init: std.process.Init) !void {
     const out_lib = args[5];
     const out_import = if (args.len == 7) args[6] else null;
 
-    const target_dir = try std.fs.path.join(arena, &.{ cache_root, "matrix-crypto-cargo" });
+    const target_dir = try resolveTargetDir(arena, cache_root, init.environ_map.get("CARGO_TARGET_DIR"));
     var argv_buf: [18][]const u8 = undefined;
     const argv = buildCargoArgv(&argv_buf, platform, rust_target, profile, target_dir);
 
@@ -383,4 +398,20 @@ test "buildCargoArgv passes explicit --target and platform linker flags and comp
     defer allocator.free(dir);
     const expected_dir = "/cache/cargo" ++ std.fs.path.sep_str ++ "x86_64-unknown-linux-gnu" ++ std.fs.path.sep_str ++ "debug";
     try std.testing.expectEqualStrings(expected_dir, dir);
+}
+
+test "resolveTargetDir honors absolute CARGO_TARGET_DIR overrides and falls back to cache_root" {
+    const allocator = std.testing.allocator;
+    const default_expected = "/cache" ++ std.fs.path.sep_str ++ "matrix-crypto-cargo";
+
+    for ([_]?[]const u8{ null, "", "relative/target" }) |override| {
+        const resolved = try resolveTargetDir(allocator, "/cache", override);
+        defer allocator.free(resolved);
+        try std.testing.expectEqualStrings(default_expected, resolved);
+    }
+
+    const abs_override = if (builtin.os.tag == .windows) "C:\\shared\\cargo-target" else "/shared/cargo-target";
+    const resolved = try resolveTargetDir(allocator, "/cache", abs_override);
+    defer allocator.free(resolved);
+    try std.testing.expectEqualStrings(abs_override, resolved);
 }
