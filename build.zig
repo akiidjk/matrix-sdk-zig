@@ -123,6 +123,7 @@ pub fn build(b: *std.Build) void {
         for ([_][2][]const u8{
             .{ "synapse-messaging", "tests/synapse_messaging.zig" },
             .{ "synapse-rooms", "tests/synapse_rooms.zig" },
+            .{ "synapse-media", "tests/synapse_media.zig" },
         }) |scenario| {
             const exe = b.addExecutable(.{ .name = scenario[0], .root_module = b.createModule(.{
                 .root_source_file = b.path(scenario[1]),
@@ -324,6 +325,7 @@ fn addCrypto(
             .{ "synapse-crypto-verification", "tests/synapse_crypto_verification.zig" },
             .{ "synapse-crypto-replay", "tests/synapse_crypto_replay.zig" },
             .{ "synapse-crypto-backup", "tests/synapse_crypto_backup.zig" },
+            .{ "synapse-crypto-media", "tests/synapse_crypto_media.zig" },
         }) |probe| {
             const exe = b.addExecutable(.{ .name = probe[0], .root_module = b.createModule(.{
                 .root_source_file = b.path(probe[1]),
