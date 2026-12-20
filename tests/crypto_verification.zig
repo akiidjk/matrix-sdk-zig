@@ -307,7 +307,7 @@ const Party = struct {
     }
 
     fn masterKey(self: *Party, a: std.mem.Allocator, user: []const u8) ![]const u8 {
-        const identity = try self.machine.userIdentity(allocator, user);
+        const identity = try self.client.userIdentity(std.testing.io, allocator, user);
         defer identity.deinit();
         return a.dupe(u8, (identity.value orelse return error.UnknownIdentity).master_key.?);
     }
@@ -315,7 +315,7 @@ const Party = struct {
     fn trustOf(self: *Party, devices: *?std.json.Parsed([]const crypto.verification.Device), user: []const u8, id: []const u8) !crypto.verification.Device {
         if (devices.*) |old| old.deinit();
         devices.* = null;
-        devices.* = try self.machine.userDevices(allocator, user);
+        devices.* = try self.client.userDevices(std.testing.io, allocator, user);
         for (devices.*.?.value) |entry| if (std.mem.eql(u8, entry.device_id, id)) return entry;
         return error.UnknownDevice;
     }
@@ -353,9 +353,9 @@ test "cross-signing bootstrap uploads an identity once and resets it only after 
     var first = try Party.init(&hub, &http, alice, "ALICE");
     defer first.deinit();
 
-    const empty = try first.machine.crossSigningStatus();
+    const empty = try first.client.crossSigningStatus(std.testing.io);
     try std.testing.expect(!empty.has_master and !empty.has_self_signing and !empty.has_user_signing and !empty.is_complete);
-    const unknown = try first.machine.userIdentity(allocator, alice);
+    const unknown = try first.client.userIdentity(std.testing.io, allocator, alice);
     defer unknown.deinit();
     try std.testing.expect(unknown.value == null);
 
@@ -369,7 +369,7 @@ test "cross-signing bootstrap uploads an identity once and resets it only after 
     }
     hub.reject_signatures = false;
     try first.expectBootstrapped();
-    try std.testing.expect((try first.machine.crossSigningStatus()).is_complete);
+    try std.testing.expect((try first.client.crossSigningStatus(std.testing.io)).is_complete);
     try first.sync();
     const original = try first.masterKey(a, alice);
     var devices: ?std.json.Parsed([]const crypto.verification.Device) = null;
@@ -388,7 +388,7 @@ test "cross-signing bootstrap uploads an identity once and resets it only after 
     const signing_uploads = hub.signing_uploads;
     try std.testing.expectError(error.InvalidState, second.bootstrap(.{}));
     try std.testing.expectEqual(signing_uploads, hub.signing_uploads);
-    try std.testing.expect(!(try second.machine.crossSigningStatus()).has_master);
+    try std.testing.expect(!(try second.client.crossSigningStatus(std.testing.io)).has_master);
 
     // An abandoned reset keeps the old private keys, even across syncs.
     var challenge = try first.bootstrap(.{ .reset = true });
@@ -396,7 +396,7 @@ test "cross-signing bootstrap uploads an identity once and resets it only after 
     try std.testing.expect(challenge == .uia_required);
     try std.testing.expect(challenge.uia_required.supportsFlow(&.{"m.login.password"}));
     try first.sync();
-    try std.testing.expect((try first.machine.crossSigningStatus()).is_complete);
+    try std.testing.expect((try first.client.crossSigningStatus(std.testing.io)).is_complete);
     try std.testing.expectEqualStrings(original, try first.masterKey(a, alice));
     {
         var wrong = try first.bootstrap(.{ .reset = true, .auth = .{ .password = .{
@@ -424,7 +424,7 @@ test "cross-signing bootstrap uploads an identity once and resets it only after 
     const replaced = try first.masterKey(a, alice);
     try std.testing.expect(!std.mem.eql(u8, original, replaced));
     try std.testing.expectEqualStrings(offered["ed25519:".len..], replaced);
-    try std.testing.expect((try first.machine.crossSigningStatus()).is_complete);
+    try std.testing.expect((try first.client.crossSigningStatus(std.testing.io)).is_complete);
     try std.testing.expect((try first.trustOf(&devices, alice, "ALICE")).is_cross_signing_trusted);
 }
 
@@ -490,7 +490,7 @@ test "device and user trust changes are explicit, persistent and signed" {
     try a1.send(try a1.client.setUserTrust(io, allocator, bob, .verify));
     try a1.sync();
     {
-        const identity = try a1.machine.userIdentity(allocator, bob);
+        const identity = try a1.client.userIdentity(std.testing.io, allocator, bob);
         defer identity.deinit();
         try std.testing.expect(identity.value.?.is_verified and !identity.value.?.is_own and !identity.value.?.needs_approval);
         try std.testing.expect((try a1.trustOf(&devices, bob, "BOB")).is_cross_signing_trusted);
@@ -511,7 +511,7 @@ test "device and user trust changes are explicit, persistent and signed" {
     }
     try a1.sync();
     {
-        const identity = try a1.machine.userIdentity(allocator, bob);
+        const identity = try a1.client.userIdentity(std.testing.io, allocator, bob);
         defer identity.deinit();
         try std.testing.expect(!identity.value.?.is_verified and identity.value.?.was_previously_verified);
         try std.testing.expect(identity.value.?.has_verification_violation and identity.value.?.needs_approval);
@@ -519,16 +519,16 @@ test "device and user trust changes are explicit, persistent and signed" {
     try a1.send(try a1.client.setUserTrust(io, allocator, bob, .pin));
     try a1.send(try a1.client.setUserTrust(io, allocator, bob, .withdraw));
     {
-        const identity = try a1.machine.userIdentity(allocator, bob);
+        const identity = try a1.client.userIdentity(std.testing.io, allocator, bob);
         defer identity.deinit();
         try std.testing.expect(!identity.value.?.has_verification_violation and !identity.value.?.needs_approval);
     }
 }
 
 fn expectMatchingAuthStrings(left: *Party, right: *Party, flow: []const u8) !void {
-    const l = try left.machine.verificationState(allocator, right.session.user_id, flow);
+    const l = try left.client.verificationState(std.testing.io, allocator, right.session.user_id, flow);
     defer l.deinit();
-    const r = try right.machine.verificationState(allocator, left.session.user_id, flow);
+    const r = try right.client.verificationState(std.testing.io, allocator, left.session.user_id, flow);
     defer r.deinit();
     try std.testing.expectEqual(Phase.keys_exchanged, l.value.?.phase);
     try std.testing.expectEqual(Phase.keys_exchanged, r.value.?.phase);
@@ -555,14 +555,14 @@ fn exchangeKeys(left: *Party, right: *Party, flow: []const u8, comptime transpor
     try right.expectPhase(l, flow, .received);
     // Out-of-order actions fail instead of returning nothing to send.
     for ([_]crypto.verification.Action{ .start_sas, .accept_sas, .confirm, .mismatch }) |action| {
-        try std.testing.expectError(error.InvalidState, right.machine.verificationAction(allocator, l, flow, action));
+        try std.testing.expectError(error.InvalidState, right.client.verificationAction(std.testing.io, allocator, l, flow, action));
     }
     try right.act(l, flow, .accept_request);
     try sync(left);
     try left.expectPhase(r, flow, .ready);
     try left.act(r, flow, .start_sas);
     try left.expectPhase(r, flow, .started);
-    try std.testing.expectError(error.InvalidState, left.machine.verificationAction(allocator, r, flow, .start_sas));
+    try std.testing.expectError(error.InvalidState, left.client.verificationAction(std.testing.io, allocator, r, flow, .start_sas));
     try sync(right);
     try right.expectPhase(l, flow, .start_received);
     try right.act(l, flow, .accept_sas);
@@ -622,7 +622,7 @@ test "two users verify each other with SAS over to-device messages" {
     try a.sync();
     try a.expectPhase(bob, flow, .done);
     {
-        const state = try a.machine.verificationState(allocator, bob, flow);
+        const state = try a.client.verificationState(std.testing.io, allocator, bob, flow);
         defer state.deinit();
         try std.testing.expect(state.value.?.isDone() and !state.value.?.isCancelled() and state.value.?.we_started);
         try std.testing.expect(!state.value.?.is_self_verification and state.value.?.room_id == null);
@@ -635,13 +635,13 @@ test "two users verify each other with SAS over to-device messages" {
     var devices: ?std.json.Parsed([]const crypto.verification.Device) = null;
     defer if (devices) |list| list.deinit();
     for ([_]struct { *Party, []const u8, []const u8 }{ .{ &a, bob, "BOB" }, .{ &b, alice, "ALICE" } }) |side| {
-        const identity = try side[0].machine.userIdentity(allocator, side[1]);
+        const identity = try side[0].client.userIdentity(std.testing.io, allocator, side[1]);
         defer identity.deinit();
         try std.testing.expect(identity.value.?.is_verified);
         const device = try side[0].trustOf(&devices, side[1], side[2]);
         try std.testing.expect(device.local_trust == .verified and device.is_cross_signing_trusted);
         // The finished flow is gone.
-        const state = try side[0].machine.verificationState(allocator, side[1], flow);
+        const state = try side[0].client.verificationState(std.testing.io, allocator, side[1], flow);
         defer state.deinit();
         try std.testing.expect(state.value == null);
     }
@@ -668,22 +668,22 @@ test "a mismatch and a cancellation reach the other side and verify nothing" {
         .{ .action = .mismatch, .code = "m.mismatched_sas" },
         .{ .action = .cancel, .code = "m.user" },
     }) |case| {
-        var request = try a.machine.requestVerification(allocator, bob, "BOB");
+        var request = try a.client.requestVerification(std.testing.io, allocator, bob, "BOB");
         defer request.deinit(allocator);
         try a.send(try allocator.dupe(u8, request.requests_json));
         try b.sync();
         try exchangeKeys(&a, &b, request.flow_id, .to_device);
         try b.act(alice, request.flow_id, case.action);
-        try std.testing.expectError(error.InvalidState, b.machine.verificationAction(allocator, alice, request.flow_id, .cancel));
+        try std.testing.expectError(error.InvalidState, b.client.verificationAction(std.testing.io, allocator, alice, request.flow_id, .cancel));
         try a.sync();
         for ([_]*Party{ &a, &b }, [_][]const u8{ bob, alice }, [_]bool{ false, true }) |side, other, by_us| {
-            const state = try side.machine.verificationState(allocator, other, request.flow_id);
+            const state = try side.client.verificationState(std.testing.io, allocator, other, request.flow_id);
             defer state.deinit();
             try std.testing.expect(state.value.?.isCancelled());
             try std.testing.expectEqualStrings(case.code, state.value.?.cancel_info.?.code);
             try std.testing.expectEqual(by_us, state.value.?.cancel_info.?.cancelled_by_us);
         }
-        try std.testing.expectError(error.InvalidState, a.machine.verificationAction(allocator, bob, request.flow_id, .confirm));
+        try std.testing.expectError(error.InvalidState, a.client.verificationAction(std.testing.io, allocator, bob, request.flow_id, .confirm));
         var devices: ?std.json.Parsed([]const crypto.verification.Device) = null;
         defer if (devices) |list| list.deinit();
         try std.testing.expect(!(try a.trustOf(&devices, bob, "BOB")).is_verified);
@@ -719,7 +719,7 @@ test "a new device verifies itself against the identity of an existing device" {
         try old.sync();
         try new.sync();
     }
-    const identity = try new.machine.userIdentity(allocator, alice);
+    const identity = try new.client.userIdentity(std.testing.io, allocator, alice);
     defer identity.deinit();
     try std.testing.expect(identity.value.?.is_own and identity.value.?.is_verified);
     var devices: ?std.json.Parsed([]const crypto.verification.Device) = null;
@@ -754,7 +754,7 @@ test "in-room verification follows the room's encryption" {
         // Room keys travel over to-device messages.
         try b.sync();
         try b.syncRoom();
-        try std.testing.expectError(error.InvalidState, a.machine.verificationAction(allocator, bob, flow, .accept_request));
+        try std.testing.expectError(error.InvalidState, a.client.verificationAction(std.testing.io, allocator, bob, flow, .accept_request));
         try b.act(alice, flow, .accept_request);
         try a.sync();
         try a.syncRoom();
@@ -775,7 +775,7 @@ test "in-room verification follows the room's encryption" {
         try a.expectPhase(bob, flow, .done);
         try b.expectPhase(alice, flow, .done);
         try a.sync();
-        const identity = try a.machine.userIdentity(allocator, bob);
+        const identity = try a.client.userIdentity(std.testing.io, allocator, bob);
         defer identity.deinit();
         try std.testing.expect(identity.value.?.is_verified);
         for (hub.room_events.items) |event| {
@@ -977,7 +977,7 @@ test "bootstrap and request delivery check the session and deadline before any c
     try std.testing.expect(room == .failed and room.failed.flush.reason == .session_mismatch);
 
     try std.testing.expectEqual(0, hub.server.requests.load(.acquire));
-    try std.testing.expect(!(try party.machine.crossSigningStatus()).has_master);
+    try std.testing.expect(!(try party.client.crossSigningStatus(std.testing.io)).has_master);
 }
 
 test "verification and bootstrap survive allocation failures without leaking" {
@@ -1009,16 +1009,16 @@ test "verification and bootstrap survive allocation failures without leaking" {
         }
 
         fn inspect(alloc: std.mem.Allocator, party: *Party) !void {
-            (try party.machine.userIdentity(alloc, bob)).deinit();
-            (try party.machine.userDevices(alloc, bob)).deinit();
+            (try party.client.userIdentity(std.testing.io, alloc, bob)).deinit();
+            (try party.client.userDevices(std.testing.io, alloc, bob)).deinit();
             alloc.free(try party.machine.setDeviceTrust(alloc, bob, "BOB", .verified));
             alloc.free(try party.machine.setUserTrust(alloc, bob, .verify));
             alloc.free(try party.machine.roomVerificationContent(alloc, bob));
-            var request = try party.machine.requestVerification(alloc, bob, "BOB");
+            var request = try party.client.requestVerification(std.testing.io, alloc, bob, "BOB");
             defer request.deinit(alloc);
-            (try party.machine.verificationState(alloc, bob, request.flow_id)).deinit();
+            (try party.client.verificationState(std.testing.io, alloc, bob, request.flow_id)).deinit();
             // The next request would cancel this flow and queue cancellations.
-            if (party.machine.verificationAction(alloc, bob, request.flow_id, .cancel)) |requests| {
+            if (party.client.verificationAction(std.testing.io, alloc, bob, request.flow_id, .cancel)) |requests| {
                 alloc.free(requests);
             } else |err| if (err != error.InvalidState) return err;
         }
