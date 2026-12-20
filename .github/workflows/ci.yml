@@ -4,6 +4,8 @@ on:
     branches: [main]
     paths: &code
       - 'src/**'
+      - 'sqlite/**'
+      - 'crypto/**'
       - 'tests/**'
       - 'examples/**'
       - 'infra/**'
@@ -37,3 +39,45 @@ jobs:
       - run: zig build ci -Doptimize=ReleaseSafe
       - if: matrix.os == 'ubuntu-latest' && matrix.zig == '0.17.1'
         run: zig build test-integration
+
+  crypto:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            rust_target: x86_64-unknown-linux-gnu
+          - os: macos-latest
+            rust_target: aarch64-apple-darwin
+          - os: windows-latest
+            rust_target: x86_64-pc-windows-msvc
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+      - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29
+        with:
+          version: '0.17.1'
+          cache-size-limit: 6144
+      - name: Install pinned Rust toolchain
+        working-directory: crypto/ffi
+        run: rustup toolchain install --no-self-update
+      - name: Print Rust version
+        working-directory: crypto/ffi
+        run: rustc --version
+      - name: Run Rust FFI tests
+        working-directory: crypto/ffi
+        run: cargo test --locked --target ${{ matrix.rust_target }} --target-dir ../../.zig-cache/matrix-crypto-cargo
+      - name: Run crypto CI checks (Debug)
+        run: zig build ci -Dcrypto=true
+      - name: Run crypto tests without SQLite
+        run: zig build test-crypto -Dcrypto=true -Dsqlite=false
+      - name: Run crypto tests (ReleaseSafe)
+        run: zig build test-crypto -Dcrypto=true -Doptimize=ReleaseSafe
+      - name: Install crypto artifacts
+        run: zig build install -Dcrypto=true
+      - if: matrix.os == 'ubuntu-latest'
+        name: Run crypto integration tests
+        run: zig build test-integration-crypto -Dcrypto=true

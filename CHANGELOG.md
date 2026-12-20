@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Support native `x86_64` and `aarch64` builds of `matrix_crypto` (`-Dcrypto=true`) across GNU/Linux, macOS, and Windows (GNU and MSVC ABIs) via the portable `crypto/build_ffi.zig` helper (replacing `crypto/build.sh`), expose `matrix_crypto_import_library` on Windows, and add a cross-OS `crypto` job to GitHub Actions CI.
 - Add `matrix_crypto.Outbox` (opt-in bounded encrypted retries and failure classification over `matrix.Outbox` without plaintext fallback) and `matrix_crypto.replay` (two-store sync commit ordering preserving decrypted to-device payloads on commit failures and capturing post-commit flush errors) when `-Dcrypto=true`. Add offline outbox/replay/rotation suites (`tests/crypto_outbox.zig`, `tests/crypto_replay_sqlite.zig`) and a live Synapse replay/rotation probe (`tests/synapse_crypto_replay.zig`).
 - Add M7.3 cross-signing bootstrap/reset (with UIA and forced own-user key query), locked device/user trust inspection and mutation, to-device and in-room SAS verification (`matrix_crypto.verification`), `matrix.uia.UiaAuth.password`, and offline/live Synapse verification suites (`tests/crypto_verification.zig`, `tests/synapse_crypto_verification.zig`).
 - Add `matrix.messages.get` for remote room history, with opt-in retries.
