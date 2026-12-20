@@ -9,6 +9,9 @@ rc_login:
   address:
     per_second: 1
     burst_count: 20
+  account:
+    per_second: 1
+    burst_count: 20
 rc_message:
   per_second: 10
   burst_count: 100

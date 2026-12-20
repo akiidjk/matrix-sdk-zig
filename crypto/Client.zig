@@ -9,6 +9,7 @@ const matrix = @import("matrix");
 const Machine = @import("Machine.zig").Machine;
 const endpoints = @import("endpoints.zig");
 const verification = @import("verification.zig");
+const backup = @import("backup.zig");
 
 machine: *Machine,
 mutex: std.Io.Mutex = .init,
@@ -197,6 +198,9 @@ pub fn processSyncChanges(
 /// Failed requests remain pending in the machine for retry after caller action (e.g. token refresh).
 /// Room messages (in-room verification) go out encrypted unless the server confirms that the room
 /// is not encrypted.
+/// An enabled backup uploads up to 100 room keys last: see `backUpRoomKeys`. If that request fails
+/// (`.kind` is `.keys_backup`), every other request was sent. With `M_WRONG_ROOM_KEYS_VERSION` or
+/// `M_NOT_FOUND`, another client replaced or deleted the backup: use `recover` or `disableBackup`.
 /// Unsupported request kinds return `.failed` with `.unsupported_request` without acknowledging.
 pub fn flushOutgoingRequests(
     self: *Client,
@@ -209,7 +213,7 @@ pub fn flushOutgoingRequests(
     const deadline = options.timeout.toDeadline(io);
     if (try self.begin(io, allocator, session, deadline)) |failure| return .{ .failed = failure };
     defer self.release(io);
-    return self.flushOutgoingRequestsLocked(io, allocator, http, session, deadline, options.max_body_bytes, .send);
+    return self.flushOutgoingRequestsLocked(io, allocator, http, session, deadline, options.max_body_bytes, std.enums.values(Pass));
 }
 
 /// Sends a request array from `setDeviceTrust`, `setUserTrust`, `requestVerification`,
@@ -232,7 +236,7 @@ pub fn sendRequests(
     if (try self.dispatchRequestListWithCount(io, allocator, http, session, requests_json, .{
         .max_body_bytes = options.max_body_bytes,
         .timeout = deadline,
-    }, .send, &sent_count)) |failure| return .{ .failed = failure };
+    }, null, &sent_count)) |failure| return .{ .failed = failure };
     return .{ .flushed = sent_count };
 }
 
@@ -385,7 +389,7 @@ fn sendEncryptedLocked(
     try self.machine.updateTrackedUsers(users_json);
 
     // Queued room messages wait for the next flush: sending one here could recurse.
-    const flush_out = try self.flushOutgoingRequestsLocked(io, allocator, http, session, deadline, options.max_body_bytes, .skip);
+    const flush_out = try self.flushOutgoingRequestsLocked(io, allocator, http, session, deadline, options.max_body_bytes, &.{.keys});
     switch (flush_out) {
         .flushed => {},
         .failed => |failure| return .{ .failed = .{ .flush = failure } },
@@ -478,20 +482,8 @@ pub fn bootstrapCrossSigning(
     if (try self.begin(io, allocator, session, deadline)) |failure| return .{ .failed = failure };
     defer self.release(io);
 
-    const users = try std.json.Stringify.valueAlloc(allocator, &[_][]const u8{session.user_id}, .{});
-    defer allocator.free(users);
-    try self.machine.updateTrackedUsers(users);
-    switch (try self.flushOutgoingRequestsLocked(io, allocator, http, session, deadline, options.max_body_bytes, .skip)) {
-        .flushed => {},
-        .failed => |failure| return .{ .failed = failure },
-    }
-
+    if (try self.refreshOwnKeys(io, allocator, http, session, deadline, options.max_body_bytes)) |failure| return .{ .failed = failure };
     const http_options: endpoints.Options = .{ .max_body_bytes = options.max_body_bytes, .timeout = deadline };
-
-    // Reveals an identity that another device created since the last key query.
-    const query = try self.machine.queryKeys(allocator, users);
-    defer allocator.free(query);
-    if (try self.dispatchRequestList(io, allocator, http, session, query, http_options)) |failure| return .{ .failed = failure };
     if (isDeadlineExpired(io, deadline)) return .{ .failed = try timeoutFlushFailure(allocator, 0) };
 
     const uploads = try self.machine.prepareCrossSigning(allocator, options.reset);
@@ -524,6 +516,29 @@ pub fn bootstrapCrossSigning(
         return .{ .failed = owned };
     }
     return .uploaded;
+}
+
+/// Uploads our device keys and queries those of our own user, which reveals an identity that another
+/// device created since the last key query. Requires the lock.
+fn refreshOwnKeys(
+    self: *Client,
+    io: std.Io,
+    allocator: std.mem.Allocator,
+    http: *matrix.HttpClient,
+    session: *const matrix.auth.Session,
+    deadline: std.Io.Timeout,
+    max_body_bytes: usize,
+) FlushError!?FlushFailure {
+    const users = try std.json.Stringify.valueAlloc(allocator, &[_][]const u8{session.user_id}, .{});
+    defer allocator.free(users);
+    try self.machine.updateTrackedUsers(users);
+    switch (try self.flushOutgoingRequestsLocked(io, allocator, http, session, deadline, max_body_bytes, &.{.keys})) {
+        .flushed => {},
+        .failed => |failure| return failure,
+    }
+    const query = try self.machine.queryKeys(allocator, users);
+    defer allocator.free(query);
+    return self.dispatchRequestList(io, allocator, http, session, query, .{ .max_body_bytes = max_body_bytes, .timeout = deadline });
 }
 
 /// Sends an in-room verification request to another user of `room_id`, encrypted if the room is.
@@ -617,6 +632,437 @@ pub fn verificationAction(self: *Client, io: std.Io, allocator: std.mem.Allocato
     return self.machine.verificationAction(allocator, user_id, flow_id, action);
 }
 
+/// Creates a backup version with a new key and enables it on this device. The key is only in the
+/// crypto store until `setUpSecretStorage` stores it for recovery. If the answer to the creation is
+/// lost, the server keeps an unusable empty version, and the next call returns `.exists`.
+pub fn createBackup(
+    self: *Client,
+    io: std.Io,
+    allocator: std.mem.Allocator,
+    http: *matrix.HttpClient,
+    session: *const matrix.auth.Session,
+    options: backup.ReplaceOptions,
+) FlushError!backup.CreateOutcome {
+    const deadline = options.timeout.toDeadline(io);
+    if (try self.beginBackup(io, allocator, session, deadline)) |failure| return .{ .failed = failure };
+    defer self.release(io);
+
+    if (!options.replace) switch (try endpoints.backupVersion(http, allocator, session, null, .{
+        .max_body_bytes = options.max_body_bytes,
+        .timeout = deadline,
+        .retry = options.retry,
+    })) {
+        .found => |version| return .{ .exists = version },
+        .no_backup => {},
+        .failed => |reason| return .{ .failed = .{ .http = reason } },
+    };
+    const key = try backup.createKey(allocator);
+    defer backup.freeSecret(allocator, key);
+    const info = try self.machine.backupInfo(allocator, key);
+    defer allocator.free(info);
+    switch (try endpoints.createBackupVersion(http, allocator, session, info, .{ .max_body_bytes = options.max_body_bytes, .timeout = deadline })) {
+        .created => |version| {
+            errdefer allocator.free(version);
+            try self.machine.enableBackup(info, version, key);
+            return .{ .created = version };
+        },
+        .failed => |reason| return .{ .failed = .{ .http = reason } },
+    }
+}
+
+/// Fetches the current backup version of the account and checks its signatures.
+pub fn serverBackup(
+    self: *Client,
+    io: std.Io,
+    allocator: std.mem.Allocator,
+    http: *matrix.HttpClient,
+    session: *const matrix.auth.Session,
+    options: endpoints.GetOptions,
+) FlushError!backup.ServerBackupOutcome {
+    const deadline = options.timeout.toDeadline(io);
+    if (try self.beginBackup(io, allocator, session, deadline)) |failure| return .{ .failed = failure };
+    defer self.release(io);
+    switch (try endpoints.backupVersion(http, allocator, session, null, .{
+        .max_body_bytes = options.max_body_bytes,
+        .timeout = deadline,
+        .retry = options.retry,
+    })) {
+        .found => |version| {
+            var owned = version;
+            errdefer owned.deinit(allocator);
+            const trust = self.machine.verifyBackup(version.info_json) catch |err| switch (err) {
+                error.InvalidArgument, error.InvalidJson => null,
+                else => return err,
+            };
+            return .{ .found = .{ .version = version, .verification = trust } };
+        },
+        .no_backup => return .no_backup,
+        .failed => |reason| return .{ .failed = .{ .http = reason } },
+    }
+}
+
+/// Deletes a backup version and every room key in it from the server. Also disables the backup on
+/// this device if it uses that version.
+pub fn deleteBackup(
+    self: *Client,
+    io: std.Io,
+    allocator: std.mem.Allocator,
+    http: *matrix.HttpClient,
+    session: *const matrix.auth.Session,
+    version: []const u8,
+    options: RequestOptions,
+) FlushError!backup.DeleteOutcome {
+    if (!endpoints.isValidPathSegment(version)) return .{ .failed = .invalid_request };
+    const deadline = options.timeout.toDeadline(io);
+    if (try self.beginBackup(io, allocator, session, deadline)) |failure| return .{ .failed = failure };
+    defer self.release(io);
+    const outcome = try endpoints.deleteBackupVersion(http, allocator, session, version, .{ .max_body_bytes = options.max_body_bytes, .timeout = deadline });
+    if (outcome == .failed) return .{ .failed = .{ .http = outcome.failed } };
+    const status = try self.machine.backupStatus(allocator);
+    defer status.deinit();
+    if (status.value.version) |enabled| if (std.mem.eql(u8, enabled, version)) try self.machine.disableBackup();
+    return if (outcome == .deleted) .deleted else .no_backup;
+}
+
+/// Uploads room keys until all of them are in the enabled backup. Returns `error.InvalidState` while
+/// no backup is enabled. After a failure, repeating the call continues with the remaining keys.
+pub fn backUpRoomKeys(
+    self: *Client,
+    io: std.Io,
+    allocator: std.mem.Allocator,
+    http: *matrix.HttpClient,
+    session: *const matrix.auth.Session,
+    options: RequestOptions,
+) FlushError!backup.UploadOutcome {
+    const deadline = options.timeout.toDeadline(io);
+    if (try self.beginBackup(io, allocator, session, deadline)) |failure| return .{ .failed = failure };
+    defer self.release(io);
+    const status = try self.machine.backupStatus(allocator);
+    defer status.deinit();
+    if (status.value.version == null) return error.InvalidState;
+
+    var requests: usize = 0;
+    while (true) : (requests += 1) {
+        switch (try self.flushOutgoingRequestsLocked(io, allocator, http, session, deadline, options.max_body_bytes, &.{.backup})) {
+            .flushed => |count| if (count == 0) return .{ .complete = requests },
+            .failed => |failure| return .{ .failed = .{ .flush = failure } },
+        }
+    }
+}
+
+/// Downloads room keys of the enabled backup, for one room or for all, and imports those that are
+/// better than the known ones. Returns `error.InvalidState` while no backup is enabled, so call
+/// `recover` first. `.http = .response_too_large` asks for a restore room by room.
+pub fn restoreRoomKeys(
+    self: *Client,
+    io: std.Io,
+    allocator: std.mem.Allocator,
+    http: *matrix.HttpClient,
+    session: *const matrix.auth.Session,
+    options: backup.RestoreOptions,
+) FlushError!backup.RestoreOutcome {
+    if (options.room_id) |id| _ = matrix.RoomId.parse(id) catch return .{ .failed = .invalid_request };
+    const deadline = options.timeout.toDeadline(io);
+    if (try self.beginBackup(io, allocator, session, deadline)) |failure| return .{ .failed = failure };
+    defer self.release(io);
+    const status = try self.machine.backupStatus(allocator);
+    defer status.deinit();
+    const version = status.value.version orelse return error.InvalidState;
+
+    switch (try endpoints.downloadRoomKeys(http, allocator, session, version, options.room_id, .{
+        .max_body_bytes = @min(options.max_body_bytes, backup.default_max_download_bytes),
+        .timeout = deadline,
+        .retry = options.retry,
+    })) {
+        .found => |keys_json| {
+            defer allocator.free(keys_json);
+            return .{ .restored = self.machine.importBackup(options.room_id, keys_json) catch |err| switch (err) {
+                error.InvalidJson => return .{ .failed = .{ .http = .invalid_response } },
+                else => return err,
+            } };
+        },
+        .not_found => return .no_backup,
+        .failed => |reason| return .{ .failed = .{ .http = reason } },
+    }
+}
+
+/// Stores the description of `key`, the backup key and the private cross-signing keys that this
+/// device holds, and then makes `key` the default one. Repeat a failed call with the same key.
+///
+/// Returns `.exists` if the account uses another key. With `replace`, that key no longer opens
+/// the secrets stored here, and secrets that this device does not hold become unreachable for other
+/// clients. After creating a backup on an account with secret storage, pass the key returned by
+/// `openSecretStorage` instead.
+pub fn setUpSecretStorage(
+    self: *Client,
+    io: std.Io,
+    allocator: std.mem.Allocator,
+    http: *matrix.HttpClient,
+    session: *const matrix.auth.Session,
+    key: *const backup.RecoveryKey,
+    options: backup.ReplaceOptions,
+) FlushError!backup.SetUpOutcome {
+    const description_type = try std.mem.concat(allocator, u8, &.{ "m.secret_storage.key.", key.key_id });
+    defer allocator.free(description_type);
+    if (!key.isValid() or !endpoints.isValidPathSegment(description_type)) return .{ .failed = .invalid_request };
+
+    const deadline = options.timeout.toDeadline(io);
+    if (try self.beginBackup(io, allocator, session, deadline)) |failure| return .{ .failed = failure };
+    defer self.release(io);
+    const http_options: endpoints.Options = .{ .max_body_bytes = options.max_body_bytes, .timeout = deadline };
+
+    if (!options.replace) switch (try defaultKeyId(http, allocator, session, .{
+        .max_body_bytes = options.max_body_bytes,
+        .timeout = deadline,
+        .retry = options.retry,
+    })) {
+        .found => |id| {
+            if (!std.mem.eql(u8, id, key.key_id)) return .{ .exists = id };
+            allocator.free(id);
+        },
+        .not_found => {},
+        .failed => |reason| return .{ .failed = .{ .http = reason } },
+    };
+
+    if (try putAccountData(http, allocator, session, description_type, key.content_json, http_options)) |failure| return .{ .failed = failure };
+    var stored: std.EnumSet(backup.Secret) = .empty;
+    for (std.enums.values(backup.Secret)) |name| {
+        const secret = try self.machine.exportSecret(allocator, name) orelse continue;
+        defer backup.freeSecret(allocator, secret);
+        const content = try key.encrypt(allocator, name.name(), secret);
+        defer allocator.free(content);
+        if (try putAccountData(http, allocator, session, name.name(), content, http_options)) |failure| return .{ .failed = failure };
+        stored.insert(name);
+    }
+    const default_key = try std.json.Stringify.valueAlloc(allocator, .{ .key = key.key_id }, .{});
+    defer allocator.free(default_key);
+    if (try putAccountData(http, allocator, session, default_key_type, default_key, http_options)) |failure| return .{ .failed = failure };
+    return .{ .stored = stored };
+}
+
+/// Checks `recovery_key` against the description of the account's default key. Refuses malformed
+/// keys before any network access.
+pub fn openSecretStorage(
+    self: *Client,
+    io: std.Io,
+    allocator: std.mem.Allocator,
+    http: *matrix.HttpClient,
+    session: *const matrix.auth.Session,
+    recovery_key: []const u8,
+    options: endpoints.GetOptions,
+) FlushError!backup.OpenOutcome {
+    if (!backup.RecoveryKey.isWellFormed(recovery_key)) return .{ .failed = .wrong_recovery_key };
+    const deadline = options.timeout.toDeadline(io);
+    if (try self.beginBackup(io, allocator, session, deadline)) |failure| return .{ .failed = failure };
+    defer self.release(io);
+    return openStorage(http, allocator, session, recovery_key, .{
+        .max_body_bytes = options.max_body_bytes,
+        .timeout = deadline,
+        .retry = options.retry,
+    });
+}
+
+/// Recovers the secrets of the account on this device with its recovery key: enables the backup,
+/// then imports the private cross-signing keys and uploads their signature of this device. Safe to
+/// repeat. Afterwards, `restoreRoomKeys` makes the encrypted history readable.
+pub fn recover(
+    self: *Client,
+    io: std.Io,
+    allocator: std.mem.Allocator,
+    http: *matrix.HttpClient,
+    session: *const matrix.auth.Session,
+    recovery_key: []const u8,
+    options: endpoints.GetOptions,
+) FlushError!backup.RecoverOutcome {
+    if (!backup.RecoveryKey.isWellFormed(recovery_key)) return .{ .failed = .wrong_recovery_key };
+    const deadline = options.timeout.toDeadline(io);
+    if (try self.beginBackup(io, allocator, session, deadline)) |failure| return .{ .failed = failure };
+    defer self.release(io);
+    const get_options: endpoints.GetOptions = .{ .max_body_bytes = options.max_body_bytes, .timeout = deadline, .retry = options.retry };
+
+    var key = switch (try openStorage(http, allocator, session, recovery_key, get_options)) {
+        .opened => |key| key,
+        .no_secret_storage => return .no_secret_storage,
+        .failed => |failure| return .{ .failed = failure },
+    };
+    defer key.deinit(allocator);
+
+    var recovered: backup.Recovered = .{ .backup = .missing, .cross_signing = .missing };
+    var secrets: std.EnumArray(backup.Secret, []u8) = .initFill(&.{});
+    defer for (secrets.values) |secret| backup.freeSecret(allocator, secret);
+    for (std.enums.values(backup.Secret)) |name| {
+        if (try fetchSecret(http, allocator, session, &key, name, secrets.getPtr(name), get_options)) |failure| return .{ .failed = failure };
+    }
+
+    // First, because the history does not depend on the state of the identity.
+    if (secrets.get(.backup_key).len != 0) switch (try endpoints.backupVersion(http, allocator, session, null, get_options)) {
+        .found => |found| {
+            var version = found;
+            defer version.deinit(allocator);
+            recovered.backup = if (self.machine.enableBackup(version.info_json, version.fields().version, secrets.get(.backup_key)))
+                .recovered
+            else |err| switch (err) {
+                error.InvalidState, error.InvalidArgument, error.InvalidJson => .mismatched,
+                else => return err,
+            };
+        },
+        .no_backup => {},
+        .failed => |reason| return .{ .failed = .{ .http = reason } },
+    };
+
+    for ([_]backup.Secret{ .master, .self_signing, .user_signing }) |name| {
+        if (secrets.get(name).len == 0) return .{ .recovered = recovered };
+    }
+    if (try self.refreshOwnKeys(io, allocator, http, session, deadline, options.max_body_bytes)) |failure| return .{ .failed = .{ .flush = failure } };
+    const identity = try self.machine.userIdentity(allocator, session.user_id);
+    defer identity.deinit();
+    if (identity.value == null) return .{ .recovered = recovered };
+    self.machine.importCrossSigning(.{
+        .master = secrets.get(.master),
+        .self_signing = secrets.get(.self_signing),
+        .user_signing = secrets.get(.user_signing),
+    }) catch |err| switch (err) {
+        error.InvalidState, error.InvalidArgument => {
+            recovered.cross_signing = .mismatched;
+            return .{ .recovered = recovered };
+        },
+        else => return err,
+    };
+
+    const uploads = try self.machine.prepareCrossSigning(allocator, false);
+    defer uploads.deinit();
+    const signature = uploads.value.signature_upload orelse return error.InvalidBackendOutput;
+    var sent_count: usize = 0;
+    if (try self.dispatchRequest(io, allocator, http, session, signature, .{ .max_body_bytes = options.max_body_bytes, .timeout = deadline }, &sent_count)) |failure| {
+        return .{ .failed = .{ .flush = failure } };
+    }
+    recovered.cross_signing = .recovered;
+    return .{ .recovered = recovered };
+}
+
+/// The functions below are the `Machine` functions of the same name, serialized with the other
+/// operations of this client. `disableBackup` leaves the room keys on the server.
+pub fn disableBackup(self: *Client, io: std.Io) (Machine.Error || error{Canceled})!void {
+    try self.lock(io);
+    defer self.release(io);
+    return self.machine.disableBackup();
+}
+
+pub fn backupStatus(self: *Client, io: std.Io, allocator: std.mem.Allocator) StateError!std.json.Parsed(backup.Status) {
+    try self.lock(io);
+    defer self.release(io);
+    return self.machine.backupStatus(allocator);
+}
+
+pub fn exportRoomKeys(self: *Client, io: std.Io, allocator: std.mem.Allocator, room_id: ?[]const u8, passphrase: []const u8, rounds: u32) StateError![]u8 {
+    try self.lock(io);
+    defer self.release(io);
+    return self.machine.exportRoomKeys(allocator, room_id, passphrase, rounds);
+}
+
+pub fn importRoomKeys(self: *Client, io: std.Io, file: []const u8, passphrase: []const u8) (Machine.Error || error{Canceled})!backup.ImportResult {
+    try self.lock(io);
+    defer self.release(io);
+    return self.machine.importRoomKeys(file, passphrase);
+}
+
+const default_key_type = "m.secret_storage.default_key";
+
+/// Owned ID of the default secret storage key. An event without one counts as not found.
+fn defaultKeyId(http: *matrix.HttpClient, allocator: std.mem.Allocator, session: *const matrix.auth.Session, options: endpoints.GetOptions) endpoints.Error!endpoints.LookupOutcome {
+    const outcome = try endpoints.accountData(http, allocator, session, default_key_type, options);
+    if (outcome != .found) return outcome;
+    defer allocator.free(outcome.found);
+    const doc = matrix.parseJson(allocator, outcome.found) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return .{ .failed = .invalid_response },
+    };
+    defer doc.deinit();
+    const id = doc.value.object.get("key") orelse return .not_found;
+    if (id != .string or id.string.len == 0 or !endpoints.isValidPathSegment(id.string)) return .not_found;
+    return .{ .found = try allocator.dupe(u8, id.string) };
+}
+
+fn openStorage(
+    http: *matrix.HttpClient,
+    allocator: std.mem.Allocator,
+    session: *const matrix.auth.Session,
+    recovery_key: []const u8,
+    options: endpoints.GetOptions,
+) FlushError!backup.OpenOutcome {
+    const key_id = switch (try defaultKeyId(http, allocator, session, options)) {
+        .found => |id| id,
+        .not_found => return .no_secret_storage,
+        .failed => |reason| return .{ .failed = .{ .http = reason } },
+    };
+    defer allocator.free(key_id);
+    const event_type = try std.mem.concat(allocator, u8, &.{ "m.secret_storage.key.", key_id });
+    defer allocator.free(event_type);
+    const content = switch (try endpoints.accountData(http, allocator, session, event_type, options)) {
+        .found => |content| content,
+        .not_found => return .{ .failed = .unsupported_secret_storage },
+        .failed => |reason| return .{ .failed = .{ .http = reason } },
+    };
+    defer allocator.free(content);
+    return .{ .opened = backup.RecoveryKey.open(allocator, recovery_key, key_id, content) catch |err| switch (err) {
+        error.CryptoError, error.InvalidArgument => return .{ .failed = .wrong_recovery_key },
+        error.InvalidState, error.InvalidJson => return .{ .failed = .unsupported_secret_storage },
+        else => |other| return other,
+    } };
+}
+
+/// Leaves `out` empty if the secret is not stored, or not for this key.
+fn fetchSecret(
+    http: *matrix.HttpClient,
+    allocator: std.mem.Allocator,
+    session: *const matrix.auth.Session,
+    key: *const backup.RecoveryKey,
+    secret: backup.Secret,
+    out: *[]u8,
+    options: endpoints.GetOptions,
+) FlushError!?backup.Failure {
+    const content = switch (try endpoints.accountData(http, allocator, session, secret.name(), options)) {
+        .found => |content| content,
+        .not_found => return null,
+        .failed => |reason| return .{ .http = reason },
+    };
+    defer allocator.free(content);
+    out.* = key.decrypt(allocator, secret.name(), content) catch |err| switch (err) {
+        error.InvalidState => return null,
+        error.CryptoError, error.InvalidJson => return .{ .invalid_secret = secret },
+        else => |other| return other,
+    };
+    return null;
+}
+
+fn putAccountData(
+    http: *matrix.HttpClient,
+    allocator: std.mem.Allocator,
+    session: *const matrix.auth.Session,
+    event_type: []const u8,
+    content_json: []const u8,
+    options: endpoints.Options,
+) endpoints.Error!?backup.Failure {
+    switch (try endpoints.setAccountData(http, allocator, session, event_type, content_json, options)) {
+        .ok => |body| allocator.free(body),
+        .failed => |reason| return .{ .http = reason },
+    }
+    return null;
+}
+
+/// `begin` with the failure type of the backup functions.
+fn beginBackup(
+    self: *Client,
+    io: std.Io,
+    allocator: std.mem.Allocator,
+    session: *const matrix.auth.Session,
+    deadline: std.Io.Timeout,
+) (error{ Canceled, OutOfMemory } || Machine.Error)!?backup.Failure {
+    var failure = try self.begin(io, allocator, session, deadline) orelse return null;
+    defer failure.deinit(allocator);
+    return if (failure.reason == .session_mismatch) .session_mismatch else .{ .http = .{ .transport = .timeout } };
+}
+
 fn lock(self: *Client, io: std.Io) error{Canceled}!void {
     self.acquire(io, .none) catch |err| switch (err) {
         error.Canceled => return error.Canceled,
@@ -694,7 +1140,19 @@ fn containsString(haystack: []const []u8, needle: []const u8) bool {
     return false;
 }
 
-const RoomMessages = enum { send, skip, only };
+/// Order in which a flush sends requests. Encrypting a room message sends the key requests that are
+/// pending, so they go first. A backup that fails must not hold back anything else.
+const Pass = enum {
+    keys,
+    room_messages,
+    backup,
+
+    fn of(kind: []const u8) Pass {
+        if (std.mem.eql(u8, kind, @tagName(Machine.RequestKind.room_message))) return .room_messages;
+        if (std.mem.eql(u8, kind, @tagName(Machine.RequestKind.keys_backup))) return .backup;
+        return .keys;
+    }
+};
 
 /// Requires the lock.
 fn flushOutgoingRequestsLocked(
@@ -705,15 +1163,12 @@ fn flushOutgoingRequestsLocked(
     session: *const matrix.auth.Session,
     deadline: std.Io.Timeout,
     max_body_bytes: usize,
-    room_messages: RoomMessages,
+    passes: []const Pass,
 ) FlushError!FlushOutcome {
     const requests_json = try self.machine.outgoingRequests(allocator);
     defer allocator.free(requests_json);
 
     const http_opts: endpoints.Options = .{ .max_body_bytes = max_body_bytes, .timeout = deadline };
-    // Encrypting a room message flushes everything else that is pending, so send that first: this
-    // list would otherwise repeat it.
-    const passes: []const RoomMessages = if (room_messages == .send) &.{ .skip, .only } else &.{room_messages};
     var sent_count: usize = 0;
     for (passes) |pass| {
         if (try self.dispatchRequestListWithCount(io, allocator, http, session, requests_json, http_opts, pass, &sent_count)) |failure| {
@@ -733,7 +1188,7 @@ fn dispatchRequestList(
     http_opts: endpoints.Options,
 ) FlushError!?FlushFailure {
     var sent_count: usize = 0;
-    return self.dispatchRequestListWithCount(io, allocator, http, session, requests_json, http_opts, .skip, &sent_count);
+    return self.dispatchRequestListWithCount(io, allocator, http, session, requests_json, http_opts, null, &sent_count);
 }
 
 fn dispatchRequestListWithCount(
@@ -744,7 +1199,8 @@ fn dispatchRequestListWithCount(
     session: *const matrix.auth.Session,
     requests_json: []const u8,
     http_opts: endpoints.Options,
-    room_messages: RoomMessages,
+    /// Null sends every request in the given order.
+    pass: ?Pass,
     sent_count: *usize,
 ) FlushError!?FlushFailure {
     const parsed = std.json.parseFromSlice([]const OutgoingRequest, allocator, requests_json, .{
@@ -756,8 +1212,7 @@ fn dispatchRequestListWithCount(
     defer parsed.deinit();
 
     for (parsed.value) |req| {
-        const is_room_message = std.mem.eql(u8, req.kind, @tagName(Machine.RequestKind.room_message));
-        if (room_messages == if (is_room_message) RoomMessages.skip else RoomMessages.only) continue;
+        if (pass) |wanted| if (Pass.of(req.kind) != wanted) continue;
         if (try self.dispatchRequest(io, allocator, http, session, req, http_opts, sent_count)) |failure| return failure;
     }
     return null;
@@ -838,7 +1293,14 @@ fn dispatchRequest(
                 },
             }
         },
-        .keys_backup, .signing_keys_upload => {
+        .keys_backup => blk: {
+            const version = req.version orelse {
+                failed = true;
+                return failure;
+            };
+            break :blk try endpoints.uploadRoomKeys(http, allocator, session, version, body_json, http_opts);
+        },
+        .signing_keys_upload => {
             failure.reason = .{ .unsupported_request = try allocator.dupe(u8, req.kind) };
             failed = true;
             return failure;
@@ -856,7 +1318,15 @@ fn dispatchRequest(
         },
     };
     const rejected = kind == .signature_upload and try endpoints.hasSignatureFailures(allocator, response_json);
-    try self.machine.markRequestAsSent(req.id, kind, response_json);
+    self.machine.markRequestAsSent(req.id, kind, response_json) catch |err| switch (err) {
+        // The answer lacks a field that this endpoint requires.
+        error.InvalidJson => {
+            failure.reason = .{ .http = .invalid_response };
+            failed = true;
+            return failure;
+        },
+        else => return err,
+    };
     sent_count.* += 1;
     if (!rejected) return null;
     failure.sent_count = sent_count.*;

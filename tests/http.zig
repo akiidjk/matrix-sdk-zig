@@ -1174,6 +1174,40 @@ test "PUT sends its body once with credentials and without redirects" {
     try std.testing.expectEqual(4, server.requests.load(.acquire));
 }
 
+test "DELETE sends one request without a body, retries or redirects" {
+    const io = std.testing.io;
+    const allocator = std.testing.allocator;
+    const handler = struct {
+        fn handle(_: std.Io, target: []const u8, w: *std.Io.Writer, _: *TestServer) !bool {
+            const status = if (std.mem.eql(u8, target, "/busy")) "503 Service Unavailable" else if (std.mem.eql(u8, target, "/moved")) "307 Temporary Redirect\r\nLocation: /ok" else "200 OK";
+            return TestServer.replyJson(w, status, "{}");
+        }
+    }.handle;
+    var server: TestServer = undefined;
+    try server.start(io, handler);
+    defer server.deinit();
+    var client = matrix.HttpClient.init(allocator, io);
+    defer client.deinit();
+
+    const options: matrix.HttpClient.PostOptions = .{
+        .headers = &.{.{ .name = "authorization", .value = "Bearer synthetic" }},
+        .credential_policy = .allow_loopback_http,
+    };
+    var url_buf: [128]u8 = undefined;
+    for ([_][]const u8{ "/ok", "/busy", "/moved" }, [_]u16{ 200, 503, 307 }, 1..) |path, status, requests| {
+        var response = try client.delete(allocator, try server.url(&url_buf, path), options);
+        defer response.deinit(allocator);
+        try std.testing.expectEqual(status, response.status);
+        try std.testing.expectEqualStrings("{}", response.body);
+        try std.testing.expectEqualStrings("DELETE", server.lastMethod());
+        try std.testing.expectEqualStrings("", server.lastBody());
+        try std.testing.expectEqualStrings("Bearer synthetic", server.lastHeader("authorization").?);
+        try std.testing.expectEqual(requests, server.requests.load(.acquire));
+    }
+    try std.testing.expectError(error.InsecureCredentials, client.delete(allocator, try server.url(&url_buf, "/ok"), .{ .headers = options.headers }));
+    try std.testing.expectEqual(3, server.requests.load(.acquire));
+}
+
 test "POST enforces response limits, deadline, cancellation, cleanup and OOM recovery" {
     const io = std.testing.io;
     const allocator = std.testing.allocator;
