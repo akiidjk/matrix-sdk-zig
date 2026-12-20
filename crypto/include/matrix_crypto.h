@@ -23,6 +23,7 @@ enum {
     MATRIX_CRYPTO_ERR_PANIC = 7,
     MATRIX_CRYPTO_ERR_SERIALIZATION = 8,
     MATRIX_CRYPTO_ERR_ROOM_KEY_REQUIRED = 9,
+    MATRIX_CRYPTO_ERR_INVALID_STATE = 10,
 };
 
 enum {
@@ -33,6 +34,32 @@ enum {
     MATRIX_CRYPTO_SIGNATURE_UPLOAD = 5,
     MATRIX_CRYPTO_ROOM_MESSAGE = 6,
     MATRIX_CRYPTO_KEYS_BACKUP = 7,
+    MATRIX_CRYPTO_SIGNING_KEYS_UPLOAD = 8,
+};
+
+/* Device trust values. */
+enum {
+    MATRIX_CRYPTO_DEVICE_VERIFIED = 1,
+    MATRIX_CRYPTO_DEVICE_BLACKLISTED = 2,
+    MATRIX_CRYPTO_DEVICE_IGNORED = 3,
+    MATRIX_CRYPTO_DEVICE_UNSET = 4,
+};
+
+/* User trust operations. */
+enum {
+    MATRIX_CRYPTO_USER_VERIFY = 1,
+    MATRIX_CRYPTO_USER_PIN = 2,
+    MATRIX_CRYPTO_USER_WITHDRAW = 3,
+};
+
+/* Verification actions. */
+enum {
+    MATRIX_CRYPTO_VERIFICATION_ACCEPT_REQUEST = 1,
+    MATRIX_CRYPTO_VERIFICATION_START_SAS = 2,
+    MATRIX_CRYPTO_VERIFICATION_ACCEPT_SAS = 3,
+    MATRIX_CRYPTO_VERIFICATION_CONFIRM = 4,
+    MATRIX_CRYPTO_VERIFICATION_CANCEL = 5,
+    MATRIX_CRYPTO_VERIFICATION_MISMATCH = 6,
 };
 
 typedef struct {
@@ -125,6 +152,14 @@ MatrixCryptoErrorCode matrix_crypto_machine_get_missing_sessions(
     MatrixCryptoMachine *machine, MatrixCryptoSlice users_json,
     MatrixCryptoBytes *out_json, MatrixCryptoError *out_error);
 
+/*
+ * Returns an array with a key query for these users, even if their keys are already known. Changes
+ * nothing until its response is acknowledged.
+ */
+MatrixCryptoErrorCode matrix_crypto_machine_query_keys(
+    MatrixCryptoMachine *machine, MatrixCryptoSlice users_json,
+    MatrixCryptoBytes *out_json, MatrixCryptoError *out_error);
+
 MatrixCryptoErrorCode matrix_crypto_machine_mark_request_as_sent(
     MatrixCryptoMachine *machine, MatrixCryptoSlice request_id,
     MatrixCryptoRequestKind request_kind, MatrixCryptoSlice response_json,
@@ -162,6 +197,101 @@ MatrixCryptoErrorCode matrix_crypto_machine_encrypt_room_event(
 MatrixCryptoErrorCode matrix_crypto_machine_decrypt_room_event(
     MatrixCryptoMachine *machine, MatrixCryptoSlice room_id, MatrixCryptoSlice event_json,
     MatrixCryptoBytes *out_json, MatrixCryptoError *out_error);
+
+/* {"has_master","has_self_signing","has_user_signing","is_complete"}: private keys held here. */
+MatrixCryptoErrorCode matrix_crypto_machine_cross_signing_status(
+    MatrixCryptoMachine *machine, MatrixCryptoBytes *out_json, MatrixCryptoError *out_error);
+
+/*
+ * Returns {"signing_keys_upload":request,"signature_upload":request|null}. Returns
+ * MATRIX_CRYPTO_ERR_INVALID_STATE until the device keys are uploaded and acknowledged. Also query
+ * the keys of our own user first (matrix_crypto_machine_query_keys), or an identity that another
+ * device created since the last query stays unnoticed.
+ *
+ * With reset 0, returns the uploads of the existing identity, or prepares one if the account has
+ * none. If the account has an identity whose private keys are not all held here, returns
+ * MATRIX_CRYPTO_ERR_INVALID_STATE instead of replacing it. With reset 1, always prepares a new one.
+ *
+ * A prepared identity is stored only when signing_keys_upload is acknowledged, and only then
+ * replaces the current one. Until then every call returns the same keys, so the upload can be
+ * repeated with user-interactive authentication. signature_upload is null: call with reset 0 after
+ * the acknowledgement to get it. A call with reset 0 while the current identity is complete, or
+ * freeing the machine, drops a prepared identity.
+ */
+MatrixCryptoErrorCode matrix_crypto_machine_bootstrap_cross_signing(
+    MatrixCryptoMachine *machine, uint8_t reset,
+    MatrixCryptoBytes *out_json, MatrixCryptoError *out_error);
+
+/* Identity object of a tracked user, or JSON null. */
+MatrixCryptoErrorCode matrix_crypto_machine_user_identity(
+    MatrixCryptoMachine *machine, MatrixCryptoSlice user_id,
+    MatrixCryptoBytes *out_json, MatrixCryptoError *out_error);
+
+/* Array of the known devices of a user. Devices removed by a key query are absent. */
+MatrixCryptoErrorCode matrix_crypto_machine_user_devices(
+    MatrixCryptoMachine *machine, MatrixCryptoSlice user_id,
+    MatrixCryptoBytes *out_json, MatrixCryptoError *out_error);
+
+/*
+ * The functions below that return requests hand them out once: keep them until each one is sent
+ * and acknowledged. An unknown user, device or flow, or an operation out of order, returns
+ * MATRIX_CRYPTO_ERR_INVALID_STATE.
+ */
+
+/*
+ * Sets the local trust of a device and returns an array of requests. Verifying one of our own
+ * devices while holding the self-signing key returns a signature upload. The other values do not
+ * revoke published signatures.
+ */
+MatrixCryptoErrorCode matrix_crypto_machine_set_device_trust(
+    MatrixCryptoMachine *machine, MatrixCryptoSlice user_id, MatrixCryptoSlice device_id,
+    uint32_t trust, MatrixCryptoBytes *out_json, MatrixCryptoError *out_error);
+
+/*
+ * Returns an array of requests. Verifying returns a signature upload; another user counts as
+ * verified once a key query returns that signature. Pinning accepts a changed identity.
+ * Withdrawing also drops the requirement that a verified identity stays verified.
+ */
+MatrixCryptoErrorCode matrix_crypto_machine_set_user_trust(
+    MatrixCryptoMachine *machine, MatrixCryptoSlice user_id, uint32_t operation,
+    MatrixCryptoBytes *out_json, MatrixCryptoError *out_error);
+
+/*
+ * Requests SAS verification over to-device messages and returns {"flow_id","requests":[...]}.
+ * An empty device_id asks all our other cross-signed devices and needs our own user_id.
+ */
+MatrixCryptoErrorCode matrix_crypto_machine_request_verification(
+    MatrixCryptoMachine *machine, MatrixCryptoSlice user_id, MatrixCryptoSlice device_id,
+    MatrixCryptoBytes *out_json, MatrixCryptoError *out_error);
+
+/*
+ * In-room verification of another user: send the returned content as m.room.message, then
+ * register the event ID from the server, which becomes the flow ID. Pass decrypted verification
+ * events of the room to the receive function; it ignores unrelated events.
+ */
+MatrixCryptoErrorCode matrix_crypto_machine_room_verification_content(
+    MatrixCryptoMachine *machine, MatrixCryptoSlice user_id,
+    MatrixCryptoBytes *out_json, MatrixCryptoError *out_error);
+MatrixCryptoErrorCode matrix_crypto_machine_request_room_verification(
+    MatrixCryptoMachine *machine, MatrixCryptoSlice user_id, MatrixCryptoSlice room_id,
+    MatrixCryptoSlice event_id, MatrixCryptoError *out_error);
+MatrixCryptoErrorCode matrix_crypto_machine_receive_room_verification_event(
+    MatrixCryptoMachine *machine, MatrixCryptoSlice room_id, MatrixCryptoSlice event_json,
+    MatrixCryptoError *out_error);
+
+/*
+ * State of a flow with user_id, or JSON null. "phase" is requested, received, ready, started,
+ * start_received, accepted, keys_exchanged, confirmed, done or cancelled. Read the result of a
+ * finished flow before the next receive_sync_changes call, which drops it.
+ */
+MatrixCryptoErrorCode matrix_crypto_machine_verification(
+    MatrixCryptoMachine *machine, MatrixCryptoSlice user_id, MatrixCryptoSlice flow_id,
+    MatrixCryptoBytes *out_json, MatrixCryptoError *out_error);
+
+/* Performs a verification action and returns a nonempty array of requests. */
+MatrixCryptoErrorCode matrix_crypto_machine_verification_action(
+    MatrixCryptoMachine *machine, MatrixCryptoSlice user_id, MatrixCryptoSlice flow_id,
+    uint32_t action, MatrixCryptoBytes *out_json, MatrixCryptoError *out_error);
 
 #ifdef __cplusplus
 }
