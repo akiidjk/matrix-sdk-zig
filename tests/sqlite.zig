@@ -4,6 +4,7 @@ const Store = @import("matrix_sqlite").Store;
 const batches = @import("support/sync_batches.zig");
 const oom = @import("support/oom.zig");
 const relations = @import("support/relation_events.zig");
+const space_rooms = @import("support/space_rooms.zig");
 
 const io = std.testing.io;
 const allocator = std.testing.allocator;
@@ -966,6 +967,17 @@ fn expectRelations(database: *const Database, check: *const fn (*const matrix.Re
     var view = try decoded.view();
     defer view.deinit();
     try check(&view);
+}
+
+test "spaces look the same after reopening" {
+    var database = try Database.init();
+    defer database.deinit();
+    try database.fill(&.{space_rooms.tree});
+    var db = try database.open();
+    defer db.close();
+    var loaded = try db.load(allocator);
+    defer loaded.deinit();
+    try space_rooms.expectTree(&loaded);
 }
 
 test "saved relations survive reopening" {
