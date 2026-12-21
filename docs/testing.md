@@ -10,7 +10,9 @@ Run `zig build test-sqlite` for the optional `matrix_sqlite` module. Builds of t
 
 `zig build test` exercises [community event decoding](../tests/community_events.zig), [room requests](../tests/rooms.zig) and [permission predictions](../tests/permissions.zig). Cases include legacy power level formats, creator privileges in room version 12, equal power levels, incomplete state and restricted joins. [Sync tests](../tests/sync_store.zig) check that a redaction strips only the matching current state event. `zig build test-sqlite` checks that the change survives reopening the store.
 
-[Spaces tests](../tests/spaces.zig) cover hierarchy pagination, malformed entries, child order, cycles, shared descendants, depth limits and parent validation. The SQLite suite compares the tree and parents before and after reopening.
+[Spaces tests](../tests/spaces.zig) cover hierarchy pagination, malformed entries, child order, cycles, shared descendants, depth limits and parent validation. The SQLite suite compares the tree and parents before and after reopening and checks that demotions and bans change permission predictions after a restart.
+
+The [communities probe](../tests/synapse_communities.zig) in `zig build test-integration` uses two accounts in v11 and v12 rooms. It compares moderation predictions with Synapse responses, exercises knocking and restricted joins, and compares local Space traversal with the hierarchy endpoint. The isolated Synapse configuration raises join and invitation burst limits to accommodate these transitions.
 
 ## Relations
 
