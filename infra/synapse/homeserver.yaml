@@ -36,6 +36,10 @@ rc_invites:
   per_issuer:
     per_second: 1
     burst_count: 200
+# A synthetic TURN server at a documentation address, so the advanced probe gets credentials.
+turn_uris: ["turn:192.0.2.1:3478?transport=udp", "turns:turn.example.org:5349?transport=tcp"]
+turn_shared_secret: synthetic-turn-secret
+turn_user_lifetime: 1h
 signing_key_path: /data/matrix.test.signing.key
 media_store_path: /data/media_store
 listeners:

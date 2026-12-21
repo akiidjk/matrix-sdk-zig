@@ -6,6 +6,7 @@ rooms=$(realpath "$3")
 media=$(realpath "$4")
 relations=$(realpath "$5")
 communities=$(realpath "$6")
+advanced=$(realpath "$7")
 cd "$(dirname "$0")"
 run_id=$(openssl rand -hex 8)
 export COMPOSE_PROJECT_NAME="matrix-test-$run_id"
@@ -28,3 +29,4 @@ printf '%s\n' "$alice_password" "$bob_password" | "$rooms" "http://$address"
 printf '%s\n' "$alice_password" "$bob_password" | "$media" "http://$address"
 printf '%s\n' "$alice_password" "$bob_password" | "$relations" "http://$address"
 printf '%s\n' "$alice_password" "$bob_password" | "$communities" "http://$address"
+printf '%s\n' "$alice_password" "$bob_password" | "$advanced" "http://$address"

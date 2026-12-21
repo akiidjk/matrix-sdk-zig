@@ -438,6 +438,22 @@ test "roomContext reads the joined room and owns what it returns" {
     try std.testing.expect(ctx.create.?.isCreator("@creator:x"));
 }
 
+test "roomContext counts the joined members of a room without a summary" {
+    var store = SyncStore.init(gpa);
+    defer store.deinit();
+    // Synapse sends a summary only to clients that lazy-load members.
+    try batches.step(&store, null,
+        \\{"next_batch":"1","rooms":{"join":{"!r:x":{"state":{"events":[
+        \\{"type":"m.room.member","state_key":"@alice:x","sender":"@alice:x","event_id":"$a","content":{"membership":"join"}},
+        \\{"type":"m.room.member","state_key":"@bob:x","sender":"@bob:x","event_id":"$b","content":{"membership":"join"}},
+        \\{"type":"m.room.member","state_key":"@carol:x","sender":"@carol:x","event_id":"$c","content":{"membership":"leave"}},
+        \\{"type":"m.room.member","state_key":"@dan:x","sender":"@dan:x","event_id":"$d","content":{}}]}}}}}
+    );
+    var found = try push.roomContext(gpa, store.rooms.getPtr(room_id).?, room_id, try matrix.UserId.parse("@alice:x"));
+    defer found.deinit();
+    try std.testing.expectEqual(2, found.context.member_count.?);
+}
+
 test "roomContext leaves what the room does not show unknown" {
     var store = SyncStore.init(gpa);
     defer store.deinit();

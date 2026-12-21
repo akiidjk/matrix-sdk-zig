@@ -502,9 +502,10 @@ pub const RoomContext = struct {
 };
 
 /// The context of a room in a `SyncStore` of `own_user`. The result is independent of the store and
-/// the arguments. Power levels and creators are read from joined rooms only, because invites carry
-/// unproven state. A room without a power level event leaves them unknown, since a sync filter can
-/// hide the event.
+/// the arguments. Member count, power levels and creators are read from joined rooms only, because
+/// invites carry unproven state. A room without a power level event leaves them unknown, since a sync
+/// filter can hide the event. Without a member count in the room summary, the joined members in the
+/// state are counted, which undercounts when a sync filter drops member events.
 pub fn roomContext(
     allocator: std.mem.Allocator,
     room: *const SyncStore.Room,
@@ -517,17 +518,29 @@ pub fn roomContext(
     var context: Context = .{
         .own_user = UserId.parseHistorical(try a.dupe(u8, own_user.bytes)) catch unreachable,
         .room_id = try a.dupe(u8, room_id),
-        .member_count = if (room.joined_member_count == 0) null else room.joined_member_count,
     };
     if (try decodeState(a, room, "m.room.member", own_user.bytes)) |event| {
         context.display_name = if (event.raw.object.get("content")) |content| stringField(content, "displayname") else null;
     }
     if (room.membership == .join) {
+        context.member_count = if (room.joined_member_count != 0) room.joined_member_count else try countJoined(a, room);
         if (try decodeState(a, room, "m.room.create", "")) |event| context.create = ce.Create.parse(event) catch null;
         const version: ce.RoomVersion = if (context.create) |create| create.room_version else .{ .unknown = "" };
         if (try decodeState(a, room, "m.room.power_levels", "")) |event| context.power_levels = ce.PowerLevels.parse(event, version) catch null;
     }
     return .{ .arena = arena, .context = context };
+}
+
+/// Synapse sends the summary only with lazy-loaded members, and the state then holds them all.
+fn countJoined(a: std.mem.Allocator, room: *const SyncStore.Room) error{OutOfMemory}!?u64 {
+    var count: u64 = 0;
+    for (room.state.keys()) |key| {
+        if (!std.mem.eql(u8, key.event_type, "m.room.member")) continue;
+        const event = try decodeState(a, room, key.event_type, key.state_key) orelse continue;
+        const member = ce.Member.parse(event) catch continue;
+        if (member.membership == .join) count += 1;
+    }
+    return if (count == 0) null else count;
 }
 
 /// Leaks into the arena on purpose.
