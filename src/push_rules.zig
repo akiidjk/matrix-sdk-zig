@@ -1,5 +1,5 @@
-//! Matrix v1.19 push rules: decoding the `m.push_rules` account data and deciding locally which
-//! rule matches an event. The decision is for display: it contacts no push gateway, and the server
+//! Matrix v1.19 push rules: the `/_matrix/client/v3/pushrules/` endpoints, decoding the
+//! `m.push_rules` account data and deciding locally which rule matches an event. The decision is for display: it contacts no push gateway, and the server
 //! keeps its own unread counts.
 //!
 //! `Ruleset`, `Rule` and `Actions` borrow the decoded tree and allocate nothing. Keep the tree alive
@@ -7,10 +7,19 @@
 //!
 //! Matching ignores case for ASCII letters only. Evaluate an encrypted event after decrypting it:
 //! before that, only rules on the `m.room.encrypted` envelope can match.
+//!
+//! Every request function sends one authenticated request, without retries or redirects. A write does
+//! not change a `SyncStore`: the next sync brings the authoritative `m.push_rules`.
 const std = @import("std");
 const ce = @import("community_events.zig");
+const endpoint = @import("endpoint.zig");
 const Event = @import("Event.zig");
+const HttpClient = @import("HttpClient.zig");
+const json = @import("json.zig");
+const rooms = @import("rooms.zig");
+const Session = @import("auth.zig").Session;
 const SyncStore = @import("SyncStore.zig");
+const uri = @import("uri.zig");
 const UserId = @import("UserId.zig");
 const Value = std.json.Value;
 
@@ -23,6 +32,23 @@ pub const Action = union(enum) {
     highlight: bool,
     /// An action or tweak that this SDK does not know, as sent.
     other: Value,
+
+    pub fn jsonStringify(self: Action, w: *std.json.Stringify) std.json.Stringify.Error!void {
+        switch (self) {
+            .notify => try w.write("notify"),
+            .sound => |name| try w.write(.{ .set_tweak = "sound", .value = name }),
+            .highlight => |on| if (on) try w.write(.{ .set_tweak = "highlight" }) else try w.write(.{ .set_tweak = "highlight", .value = false }),
+            .other => |value| try w.write(value),
+        }
+    }
+
+    fn isValid(self: Action) bool {
+        return switch (self) {
+            .notify, .highlight => true,
+            .sound => |name| std.unicode.utf8ValidateSlice(name),
+            .other => |value| value == .string or value == .object,
+        };
+    }
 
     /// Null for the historical actions that the specification says to ignore.
     fn parse(value: Value) ?Action {
@@ -100,6 +126,33 @@ pub const Condition = union(enum) {
     sender_notification_permission: []const u8,
     /// A kind this SDK does not know, or a known one without its parameters. Never matches.
     unknown: Value,
+
+    pub fn jsonStringify(self: Condition, w: *std.json.Stringify) std.json.Stringify.Error!void {
+        const kind = @tagName(self);
+        switch (self) {
+            .event_match => |match| try w.write(.{ .kind = kind, .key = match.key, .pattern = match.pattern }),
+            inline .event_property_is, .event_property_contains => |match| try w.write(.{ .kind = kind, .key = match.key, .value = match.value }),
+            .contains_display_name => try w.write(.{ .kind = kind }),
+            .room_member_count => |is| try w.write(.{ .kind = kind, .is = is }),
+            .sender_notification_permission => |key| try w.write(.{ .kind = kind, .key = key }),
+            .unknown => |value| try w.write(value),
+        }
+    }
+
+    fn isValid(self: Condition) bool {
+        const utf8 = std.unicode.utf8ValidateSlice;
+        return switch (self) {
+            .event_match => |match| utf8(match.key) and utf8(match.pattern),
+            inline .event_property_is, .event_property_contains => |match| utf8(match.key) and switch (match.value) {
+                .string => |string| utf8(string),
+                .bool, .null => true,
+                else => integer(match.value) != null,
+            },
+            .contains_display_name => true,
+            .room_member_count, .sender_notification_permission => |string| utf8(string),
+            .unknown => |value| stringField(value, "kind") != null,
+        };
+    }
 
     fn parse(value: Value) Condition {
         const unknown: Condition = .{ .unknown = value };
@@ -207,6 +260,220 @@ pub const Ruleset = struct {
         return .{ .kind = kind, .items = if (list != null and list.? == .array) list.?.array.items else &.{} };
     }
 };
+
+pub const default_max_body_bytes: usize = 1024 * 1024;
+
+pub const Options = struct {
+    max_body_bytes: usize = default_max_body_bytes,
+    timeout: std.Io.Timeout = HttpClient.default_timeout,
+};
+
+/// As `rooms.Failure`, including which failures can leave a write applied.
+pub const Failure = rooms.Failure;
+/// The result of a write.
+pub const Outcome = rooms.Outcome;
+pub const Error = endpoint.Error;
+
+/// A rule of the `global` ruleset.
+pub const RuleRef = struct {
+    kind: Kind,
+    /// Nonempty UTF-8 without `/`, `\` or NUL, and not `.` or `..`. For a `room` rule the room ID,
+    /// for a `sender` rule the user ID.
+    rule_id: []const u8,
+};
+
+/// Owns the tree that `ruleset` borrows.
+pub const Rules = struct {
+    doc: std.json.Parsed(Value),
+    ruleset: Ruleset,
+
+    pub fn deinit(self: *Rules) void {
+        self.doc.deinit();
+        self.* = undefined;
+    }
+};
+
+pub const RulesOutcome = union(enum) {
+    rules: Rules,
+    failed: Failure,
+
+    pub fn deinit(self: *RulesOutcome, _: std.mem.Allocator) void {
+        switch (self.*) {
+            inline else => |*payload| payload.deinit(),
+        }
+        self.* = undefined;
+    }
+};
+
+/// Owns the tree that `rule` borrows.
+pub const FoundRule = struct {
+    doc: std.json.Parsed(Value),
+    rule: Rule,
+
+    pub fn deinit(self: *FoundRule) void {
+        self.doc.deinit();
+        self.* = undefined;
+    }
+};
+
+pub const RuleOutcome = union(enum) {
+    found: FoundRule,
+    failed: Failure,
+
+    pub fn deinit(self: *RuleOutcome, _: std.mem.Allocator) void {
+        switch (self.*) {
+            inline else => |*payload| payload.deinit(),
+        }
+        self.* = undefined;
+    }
+};
+
+const rules_path = "/_matrix/client/v3/pushrules/";
+
+/// `GET /_matrix/client/v3/pushrules/`.
+pub fn getAll(client: *HttpClient, allocator: std.mem.Allocator, session: Session, options: Options) Error!RulesOutcome {
+    var doc = switch (try fetch(client, allocator, session, rules_path, options)) {
+        .doc => |doc| doc,
+        .failed => |reason| return .{ .failed = reason },
+    };
+    const ruleset = Ruleset.parse(doc.value) catch {
+        doc.deinit();
+        return .{ .failed = .invalid_response };
+    };
+    return .{ .rules = .{ .doc = doc, .ruleset = ruleset } };
+}
+
+/// `GET /_matrix/client/v3/pushrules/global/{kind}/{ruleId}`, which carries whether the rule is
+/// enabled and its actions.
+pub fn get(client: *HttpClient, allocator: std.mem.Allocator, session: Session, ref: RuleRef, options: Options) Error!RuleOutcome {
+    if (!isRuleId(ref.rule_id)) return .{ .failed = .invalid_request };
+    const path = try rulePath(allocator, ref, "");
+    defer allocator.free(path);
+    var doc = switch (try fetch(client, allocator, session, path, options)) {
+        .doc => |doc| doc,
+        .failed => |reason| return .{ .failed = reason },
+    };
+    const rule = Rule.parse(ref.kind, doc.value) orelse {
+        doc.deinit();
+        return .{ .failed = .invalid_response };
+    };
+    return .{ .found = .{ .doc = doc, .rule = rule } };
+}
+
+/// Slices are borrowed for the duration of the call.
+pub const PutRequest = struct {
+    kind: Kind,
+    /// As `RuleRef.rule_id`, and not starting with `.`, which is reserved for predefined rules.
+    rule_id: []const u8,
+    actions: []const Action,
+    /// Only for `override` and `underride` rules. Without any, the rule matches every event.
+    conditions: []const Condition = &.{},
+    /// Required for `content` rules, and only for them.
+    pattern: ?[]const u8 = null,
+    /// Place the rule just above this user-defined rule of the same kind.
+    before: ?[]const u8 = null,
+    /// Place the rule just below this user-defined rule of the same kind.
+    after: ?[]const u8 = null,
+};
+
+/// `PUT /_matrix/client/v3/pushrules/global/{kind}/{ruleId}`. Creates or replaces a user rule.
+pub fn put(client: *HttpClient, allocator: std.mem.Allocator, session: Session, request: PutRequest, options: Options) Error!Outcome {
+    if (!isValidPut(request)) return .{ .failed = .invalid_request };
+    var path: std.Io.Writer.Allocating = .init(allocator);
+    defer path.deinit();
+    writePutPath(&path.writer, request) catch return error.OutOfMemory;
+    const takes_conditions = request.kind == .override or request.kind == .underride;
+    return perform(client, allocator, session, .put, path.written(), .{
+        .actions = request.actions,
+        .conditions = if (takes_conditions) request.conditions else null,
+        .pattern = request.pattern,
+    }, options);
+}
+
+/// `DELETE /_matrix/client/v3/pushrules/global/{kind}/{ruleId}`. Predefined rules cannot be deleted.
+pub fn delete(client: *HttpClient, allocator: std.mem.Allocator, session: Session, ref: RuleRef, options: Options) Error!Outcome {
+    if (!isUserRuleId(ref.rule_id)) return .{ .failed = .invalid_request };
+    const path = try rulePath(allocator, ref, "");
+    defer allocator.free(path);
+    return perform(client, allocator, session, .delete, path, null, options);
+}
+
+/// `PUT /_matrix/client/v3/pushrules/global/{kind}/{ruleId}/enabled`.
+pub fn setEnabled(client: *HttpClient, allocator: std.mem.Allocator, session: Session, ref: RuleRef, enabled: bool, options: Options) Error!Outcome {
+    if (!isRuleId(ref.rule_id)) return .{ .failed = .invalid_request };
+    const path = try rulePath(allocator, ref, "/enabled");
+    defer allocator.free(path);
+    return perform(client, allocator, session, .put, path, .{ .enabled = enabled }, options);
+}
+
+/// `PUT /_matrix/client/v3/pushrules/global/{kind}/{ruleId}/actions`.
+pub fn setActions(client: *HttpClient, allocator: std.mem.Allocator, session: Session, ref: RuleRef, actions: []const Action, options: Options) Error!Outcome {
+    if (!isRuleId(ref.rule_id)) return .{ .failed = .invalid_request };
+    for (actions) |action| if (!action.isValid()) return .{ .failed = .invalid_request };
+    const path = try rulePath(allocator, ref, "/actions");
+    defer allocator.free(path);
+    return perform(client, allocator, session, .put, path, .{ .actions = actions }, options);
+}
+
+fn isRuleId(rule_id: []const u8) bool {
+    if (rule_id.len == 0 or std.mem.findAny(u8, rule_id, "/\\\x00") != null) return false;
+    // Proxies remove dot segments, even percent-encoded ones, which would change the endpoint.
+    if (std.mem.eql(u8, rule_id, ".") or std.mem.eql(u8, rule_id, "..")) return false;
+    return std.unicode.utf8ValidateSlice(rule_id);
+}
+
+fn isUserRuleId(rule_id: []const u8) bool {
+    return isRuleId(rule_id) and rule_id[0] != '.';
+}
+
+fn isValidPut(request: PutRequest) bool {
+    if (!isUserRuleId(request.rule_id)) return false;
+    for ([_]?[]const u8{ request.before, request.after }) |other| if (other) |rule_id| if (!isUserRuleId(rule_id)) return false;
+    if ((request.pattern != null) != (request.kind == .content)) return false;
+    if (request.pattern) |pattern| if (!std.unicode.utf8ValidateSlice(pattern)) return false;
+    if (request.kind != .override and request.kind != .underride and request.conditions.len != 0) return false;
+    for (request.conditions) |condition| if (!condition.isValid()) return false;
+    for (request.actions) |action| if (!action.isValid()) return false;
+    return true;
+}
+
+fn rulePath(allocator: std.mem.Allocator, ref: RuleRef, attribute: []const u8) error{OutOfMemory}![]u8 {
+    return std.fmt.allocPrint(allocator, rules_path ++ "global/{s}/{f}{s}", .{ @tagName(ref.kind), uri.escaped(ref.rule_id), attribute });
+}
+
+fn writePutPath(w: *std.Io.Writer, request: PutRequest) std.Io.Writer.Error!void {
+    try w.print(rules_path ++ "global/{s}/{f}", .{ @tagName(request.kind), uri.escaped(request.rule_id) });
+    var separator: u8 = '?';
+    if (request.before) |rule_id| {
+        try w.print("{c}before={f}", .{ separator, uri.escaped(rule_id) });
+        separator = '&';
+    }
+    if (request.after) |rule_id| try w.print("{c}after={f}", .{ separator, uri.escaped(rule_id) });
+}
+
+fn perform(client: *HttpClient, allocator: std.mem.Allocator, session: Session, method: endpoint.Method, path: []const u8, value: anytype, options: Options) Error!Outcome {
+    return endpoint.perform(Outcome, client, allocator, session, method, path, value, .{ .max_body_bytes = options.max_body_bytes, .timeout = options.timeout });
+}
+
+const Fetched = union(enum) {
+    doc: std.json.Parsed(Value),
+    failed: Failure,
+};
+
+/// A GET whose 200 response is JSON.
+fn fetch(client: *HttpClient, allocator: std.mem.Allocator, session: Session, path: []const u8, options: Options) Error!Fetched {
+    var result = try endpoint.send(Failure, client, allocator, session, .get, path, "", .{ .max_body_bytes = options.max_body_bytes, .timeout = options.timeout });
+    const response = switch (result) {
+        .ok => |*response| response,
+        .failed => |reason| return .{ .failed = reason },
+    };
+    defer response.deinit(allocator);
+    const doc = json.parse(Value, allocator, response.body) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return .{ .failed = .invalid_response },
+    };
+    return .{ .doc = doc };
+}
 
 /// What evaluation knows besides the event. A condition that needs an unknown value does not match.
 pub const Context = struct {
