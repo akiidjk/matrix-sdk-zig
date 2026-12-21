@@ -9,7 +9,6 @@ const endpoint = @import("endpoint.zig");
 const HttpClient = @import("HttpClient.zig");
 const identifiers = @import("identifiers.zig");
 const json = @import("json.zig");
-const secret = @import("secret.zig");
 const ServerName = @import("ServerName.zig");
 const Session = @import("auth.zig").Session;
 const sync = @import("sync.zig");
@@ -199,8 +198,8 @@ pub fn create(client: *HttpClient, allocator: std.mem.Allocator, session: Sessio
         .invite = if (request.invite.len != 0) request.invite else null,
         .initial_state = if (request.initial_state.len != 0) RawObjects{ .items = request.initial_state } else null,
         .room_version = request.room_version,
-        .creation_content = if (request.creation_content) |bytes| RawObject{ .bytes = bytes } else null,
-        .power_level_content_override = if (request.power_level_content_override) |bytes| RawObject{ .bytes = bytes } else null,
+        .creation_content = if (request.creation_content) |bytes| json.RawObject{ .bytes = bytes } else null,
+        .power_level_content_override = if (request.power_level_content_override) |bytes| json.RawObject{ .bytes = bytes } else null,
     });
     defer allocator.free(body);
     return requestRoomId(client, allocator, session, "/_matrix/client/v3/createRoom", body, options);
@@ -210,10 +209,10 @@ fn isValidCreate(allocator: std.mem.Allocator, request: CreateRequest) error{Out
     if (!isText(request.name) or !isText(request.topic) or !isText(request.room_alias_name)) return false;
     if (request.room_alias_name) |name| if (name.len == 0 or std.mem.findAny(u8, name, ":\x00") != null) return false;
     for (request.invite) |user| _ = UserId.parseHistorical(user) catch return false;
-    for (request.initial_state) |event| if (!try isObject(allocator, event)) return false;
+    for (request.initial_state) |event| if (!try json.isObject(allocator, event)) return false;
     if (request.room_version) |version| if (version.len == 0 or version.len > 32 or !isText(version)) return false;
     for ([_]?[]const u8{ request.creation_content, request.power_level_content_override }) |optional| {
-        if (optional) |bytes| if (!try isObject(allocator, bytes)) return false;
+        if (optional) |bytes| if (!try json.isObject(allocator, bytes)) return false;
     }
     return true;
 }
@@ -388,7 +387,7 @@ pub fn getState(client: *HttpClient, allocator: std.mem.Allocator, session: Sess
         .failed => |reason| return .{ .failed = reason },
     };
     errdefer response.deinit(allocator);
-    if (!try isObject(allocator, response.body)) {
+    if (!try json.isObject(allocator, response.body)) {
         response.deinit(allocator);
         return .{ .failed = .invalid_response };
     }
@@ -411,7 +410,7 @@ pub const PutStateRequest = struct {
 /// `PUT /_matrix/client/v3/rooms/{roomId}/state/{eventType}/{stateKey}`. Repeating it after an
 /// unknown result can send a second state event.
 pub fn putState(client: *HttpClient, allocator: std.mem.Allocator, session: Session, request: PutStateRequest, options: Options) Error!EventOutcome {
-    if (!isValidState(request.room_id, request.event_type, request.state_key) or !try isObject(allocator, request.content))
+    if (!isValidState(request.room_id, request.event_type, request.state_key) or !try json.isObject(allocator, request.content))
         return .{ .failed = .invalid_request };
     const path = try statePath(allocator, request.room_id, request.event_type, request.state_key);
     defer allocator.free(path);
@@ -515,7 +514,7 @@ pub fn setReadMarkers(client: *HttpClient, allocator: std.mem.Allocator, session
 /// `POST /_matrix/client/v3/user/{userId}/filter` for the session's user.
 /// `filter` is a JSON object sent unchanged.
 pub fn uploadFilter(client: *HttpClient, allocator: std.mem.Allocator, session: Session, filter: []const u8, options: Options) Error!FilterOutcome {
-    if (!try isObject(allocator, filter)) return .{ .failed = .invalid_request };
+    if (!try json.isObject(allocator, filter)) return .{ .failed = .invalid_request };
     const path = try std.fmt.allocPrint(allocator, "/_matrix/client/v3/user/{f}/filter", .{uri.escaped(session.user_id)});
     defer allocator.free(path);
     var result = try send(client, allocator, session, .post, path, filter, options);
@@ -546,12 +545,6 @@ fn isText(optional: ?[]const u8) bool {
     return std.unicode.utf8ValidateSlice(optional orelse return true);
 }
 
-fn isObject(allocator: std.mem.Allocator, bytes: []const u8) error{OutOfMemory}!bool {
-    const doc = try parse(std.json.Value, allocator, bytes) orelse return false;
-    defer doc.deinit();
-    return doc.value == .object;
-}
-
 /// Null when `bytes` is not a `T`.
 fn parse(comptime T: type, allocator: std.mem.Allocator, bytes: []const u8) error{OutOfMemory}!?std.json.Parsed(T) {
     return json.parse(T, allocator, bytes) catch |err| switch (err) {
@@ -559,15 +552,6 @@ fn parse(comptime T: type, allocator: std.mem.Allocator, bytes: []const u8) erro
         else => null,
     };
 }
-
-/// A validated JSON object, written without decoding.
-const RawObject = struct {
-    bytes: []const u8,
-
-    pub fn jsonStringify(self: RawObject, w: *std.json.Stringify) std.json.Stringify.Error!void {
-        try w.print("{s}", .{self.bytes});
-    }
-};
 
 /// Validated JSON objects, written without decoding.
 const RawObjects = struct {
@@ -599,66 +583,14 @@ fn requestRoomId(client: *HttpClient, allocator: std.mem.Allocator, session: Ses
     return .{ .room_id = try allocator.dupe(u8, id) };
 }
 
-/// Sends `value` as JSON to an endpoint that answers with an empty object.
-fn perform(client: *HttpClient, allocator: std.mem.Allocator, session: Session, method: Method, path: []const u8, value: anytype, options: Options) Error!Outcome {
-    const body = try stringify(allocator, value);
-    defer allocator.free(body);
-    var result = try send(client, allocator, session, method, path, body, options);
-    const response = switch (result) {
-        .ok => |*response| response,
-        .failed => |reason| return .{ .failed = reason },
-    };
-    defer response.deinit(allocator);
-    const doc = try parse(struct {}, allocator, response.body) orelse return .{ .failed = .invalid_response };
-    doc.deinit();
-    return .done;
+fn perform(client: *HttpClient, allocator: std.mem.Allocator, session: Session, method: endpoint.Method, path: []const u8, value: anytype, options: Options) Error!Outcome {
+    return endpoint.perform(Outcome, client, allocator, session, method, path, value, requestOptions(options));
 }
 
-const Method = enum { get, post, put };
+fn send(client: *HttpClient, allocator: std.mem.Allocator, session: Session, method: endpoint.Method, path: []const u8, body: []const u8, options: Options) Error!endpoint.Result(Failure) {
+    return endpoint.send(Failure, client, allocator, session, method, path, body, requestOptions(options));
+}
 
-const Result = union(enum) {
-    /// Status 200.
-    ok: HttpClient.Response,
-    failed: Failure,
-};
-
-/// `path` is already percent-encoded.
-fn send(client: *HttpClient, allocator: std.mem.Allocator, session: Session, method: Method, path: []const u8, body: []const u8, options: Options) Error!Result {
-    const target = endpoint.url(allocator, session.base_url, session.scheme_policy, path) catch |err| switch (err) {
-        error.OutOfMemory => return error.OutOfMemory,
-        error.InvalidBaseUrl => return .{ .failed = .invalid_base_url },
-        error.InsecureBaseUrl => return .{ .failed = .insecure_base_url },
-    };
-    defer allocator.free(target);
-    if (!secret.isValidToken(session.access_token)) return .{ .failed = .invalid_access_token };
-    const auth_header = try endpoint.formatBearerHeader(allocator, session.access_token);
-    defer secret.freeSecret(allocator, auth_header);
-
-    const headers: []const HttpClient.Header = &.{.{ .name = "authorization", .value = auth_header }};
-    const post_options: HttpClient.PostOptions = .{
-        .content_type = HttpClient.json_content_type,
-        .max_body_bytes = options.max_body_bytes,
-        .timeout = options.timeout,
-        .headers = headers,
-        .credential_policy = endpoint.credentialPolicy(session.scheme_policy),
-    };
-    var response = (switch (method) {
-        .get => client.get(allocator, target, .{
-            .max_body_bytes = options.max_body_bytes,
-            .timeout = options.timeout,
-            .headers = headers,
-            .credential_policy = post_options.credential_policy,
-        }),
-        .post => client.post(allocator, target, body, post_options),
-        .put => client.put(allocator, target, body, post_options),
-    }) catch |err| switch (err) {
-        error.OutOfMemory => return error.OutOfMemory,
-        error.Canceled => return error.Canceled,
-        error.ConcurrencyUnavailable => return error.ConcurrencyUnavailable,
-        error.ResponseTooLarge => return .{ .failed = .response_too_large },
-        else => return .{ .failed = .{ .transport = transport_error.map(err) } },
-    };
-    if (response.status == 200) return .{ .ok = response };
-    defer response.deinit(allocator);
-    return .{ .failed = try transport_error.statusFailure(Failure, allocator, response) };
+fn requestOptions(options: Options) endpoint.Options {
+    return .{ .max_body_bytes = options.max_body_bytes, .timeout = options.timeout };
 }

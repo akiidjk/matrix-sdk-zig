@@ -20,6 +20,24 @@ pub fn parse(comptime T: type, allocator: std.mem.Allocator, input: []const u8) 
     });
 }
 
+pub fn isObject(allocator: std.mem.Allocator, bytes: []const u8) error{OutOfMemory}!bool {
+    const doc = parse(std.json.Value, allocator, bytes) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return false,
+    };
+    defer doc.deinit();
+    return doc.value == .object;
+}
+
+/// A validated JSON value, written without decoding.
+pub const RawObject = struct {
+    bytes: []const u8,
+
+    pub fn jsonStringify(self: RawObject, w: *std.json.Stringify) std.json.Stringify.Error!void {
+        try w.print("{s}", .{self.bytes});
+    }
+};
+
 // The typed parser skips unknown fields, including duplicate keys inside them.
 // Keep only the keys of open objects during the depth check.
 fn checkValue(scanner: *std.json.Scanner, allocator: std.mem.Allocator, limit: usize) Error!void {
@@ -77,6 +95,35 @@ pub const Unsigned = struct {
             else => unreachable,
         };
         return .{ .value = std.fmt.parseUnsigned(u64, text, 10) catch return error.UnexpectedToken };
+    }
+};
+
+/// A number token with a finite value.
+pub const Finite = struct {
+    value: f64,
+
+    pub fn jsonParse(allocator: std.mem.Allocator, source: anytype, options: std.json.ParseOptions) std.json.ParseError(@TypeOf(source.*))!Finite {
+        if (try source.peekNextTokenType() != .number) return error.UnexpectedToken;
+        const number = switch (try source.nextAllocMax(allocator, .alloc_if_needed, options.max_value_len.?)) {
+            inline .number, .allocated_number => |bytes| bytes,
+            else => unreachable,
+        };
+        const value = std.fmt.parseFloat(f64, number) catch return error.UnexpectedToken;
+        if (!std.math.isFinite(value)) return error.UnexpectedToken;
+        return .{ .value = value };
+    }
+};
+
+/// A string, or null for any other value.
+pub const LenientString = struct {
+    bytes: ?[]const u8 = null,
+
+    pub fn jsonParse(allocator: std.mem.Allocator, source: anytype, options: std.json.ParseOptions) std.json.ParseError(@TypeOf(source.*))!LenientString {
+        if (try source.peekNextTokenType() != .string) {
+            try source.skipValue();
+            return .{};
+        }
+        return .{ .bytes = try std.json.innerParse([]const u8, allocator, source, options) };
     }
 };
 
