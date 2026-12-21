@@ -1,5 +1,6 @@
 const std = @import("std");
 const matrix = @import("matrix");
+const oom = @import("support/oom.zig");
 const permissions = matrix.permissions;
 const Action = permissions.Action;
 const Decision = permissions.Decision;
@@ -526,7 +527,7 @@ test "a check releases everything when allocation fails" {
     const doc = try matrix.parseJson(std.testing.allocator, "{\"ban\":40}");
     defer doc.deinit();
     const actions = [_]Action{ .{ .kick = user(bob) }, .{ .set_power_levels = doc.value } };
-    for (actions) |action| try std.testing.checkAllAllocationFailures(std.testing.allocator, struct {
+    for (actions) |action| try oom.sweep(struct {
         fn run(gpa: std.mem.Allocator, room: *const SyncStore.Room, wanted: Action) !void {
             try std.testing.expectEqual(Decision.allowed, try permissions.check(gpa, room, user(alice), user(alice), wanted));
         }
