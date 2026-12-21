@@ -15,6 +15,27 @@ rc_login:
 rc_message:
   per_second: 10
   burst_count: 100
+# The communities probe creates rooms, joins, knocks and invites far more often than the defaults allow.
+rc_room_creation:
+  per_second: 1
+  burst_count: 50
+rc_joins:
+  local:
+    per_second: 1
+    burst_count: 200
+rc_joins_per_room:
+  per_second: 1
+  burst_count: 200
+rc_invites:
+  per_room:
+    per_second: 1
+    burst_count: 200
+  per_user:
+    per_second: 1
+    burst_count: 200
+  per_issuer:
+    per_second: 1
+    burst_count: 200
 signing_key_path: /data/matrix.test.signing.key
 media_store_path: /data/media_store
 listeners:

@@ -8,6 +8,16 @@ M1 provides offline protocol types. M2 adds the reusable HTTP GET transport (`Ht
 - Raw client adds discovery, authentication and HTTP. Use caller-supplied std.Io and a reusable std.http.Client with a thread-safe allocator. Preserve HTTP status, Matrix errcode and relevant metadata separately from local errors. Discover supported login flows, including OAuth, SSO, legacy login and existing tokens.
 - Client owns one account and device session. Serialize state mutations and run independent work concurrently. Expose bounded, cancellable updates and coherent snapshots for lagging consumers. Never call subscribers under internal locks. Distinguish SDK support, build options, server capabilities, permissions and experiments.
 
+## Communities
+
+`community_events` decodes borrowed views of room creation, membership, join rules, power levels and Space links. The caller keeps the source event tree alive. Pass the room version from the create event when decoding power levels because older rooms accept different number formats.
+
+`rooms` sends membership, moderation and state requests directly to the homeserver. A successful write acknowledges the request. The next sync supplies the authoritative room state.
+
+`spaces.walk` expands each joined Space once at its shallowest reachable depth. It preserves repeated links and marks depth cutoffs. Use `spaces.hierarchy` to request server pages for rooms outside the local view. Keep the same filters when passing the next page token. `spaces.parents` accepts a parent claim when the joined parent lists the child or the sender can publish that link there. Missing membership can prevent local validation.
+
+A timeline redaction in a sync batch strips the matching current state event after state selection. SQLite persists that change with the checkpoint. A redaction recovered only by history backfill does not change current state, so a link can remain visible until the server supplies fresh state. Stored timeline rows retain their original content.
+
 ## Optional crypto
 
 `-Dcrypto=true` exposes the experimental `matrix_crypto` module and builds the Matrix Rust SDK crypto backend behind [a C ABI](crypto/include/matrix_crypto.h). The module owns a current-thread Tokio runtime per machine and supports memory and SQLite crypto stores. The SDK and crypto SQLite databases are separate. A caller passes sync changes to the crypto machine and drives its key uploads, queries, claims and to-device sends. It must serialize calls on each machine and open each crypto store directory once. The default build has no Rust dependency.

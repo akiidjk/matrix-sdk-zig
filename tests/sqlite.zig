@@ -4,6 +4,7 @@ const Store = @import("matrix_sqlite").Store;
 const batches = @import("support/sync_batches.zig");
 const oom = @import("support/oom.zig");
 const relations = @import("support/relation_events.zig");
+const space_rooms = @import("support/space_rooms.zig");
 
 const io = std.testing.io;
 const allocator = std.testing.allocator;
@@ -59,6 +60,33 @@ test "reopening after every batch restores the same state" {
         var loaded = try db.load(allocator);
         defer loaded.deinit();
         try batches.expectSameStore(&expected, &loaded);
+    }
+}
+
+test "redacted state stays redacted after reopening" {
+    var database = try Database.init();
+    defer database.deinit();
+    var expected = matrix.SyncStore.init(allocator);
+    defer expected.deinit();
+    // `fill` reopens the database, so the first redaction meets restored state.
+    for (comptime [_][]const u8{
+        batches.space,
+        batches.joined("s2", "{\"state_after\":{\"events\":[]},\"timeline\":{\"events\":[" ++ batches.redaction("$x", "$c1") ++ "]}}"),
+        batches.joined("s3", "{\"timeline\":{\"events\":[" ++ batches.name("$n1", "secret") ++ "," ++ batches.redaction("$y", "$n1") ++ "]}}"),
+    }) |body| {
+        try database.fill(&.{body});
+        try batches.step(&expected, expected.next_batch, body);
+    }
+    var db = try database.open();
+    defer db.close();
+    var loaded = try db.load(allocator);
+    defer loaded.deinit();
+    try batches.expectSameStore(&expected, &loaded);
+    const room = loaded.room("!r").?;
+    for ([_]?matrix.sync.RawEvent{ room.stateEvent("m.space.child", "!child:x"), room.stateEvent("m.room.name", "") }) |raw| {
+        var event = try raw.?.decode(allocator);
+        defer event.deinit();
+        try std.testing.expectEqual(0, event.value.raw.object.get("content").?.object.count());
     }
 }
 
@@ -941,6 +969,17 @@ fn expectRelations(database: *const Database, check: *const fn (*const matrix.Re
     try check(&view);
 }
 
+test "spaces look the same after reopening" {
+    var database = try Database.init();
+    defer database.deinit();
+    try database.fill(&.{space_rooms.tree});
+    var db = try database.open();
+    defer db.close();
+    var loaded = try db.load(allocator);
+    defer loaded.deinit();
+    try space_rooms.expectTree(&loaded);
+}
+
 test "saved relations survive reopening" {
     var database = try Database.init();
     defer database.deinit();
@@ -992,4 +1031,37 @@ fn joinEvents(comptime events: []const []const u8) []const u8 {
     var joined: []const u8 = events[0];
     for (events[1..]) |event| joined = joined ++ "," ++ event;
     return joined;
+}
+
+test "reopening reflects demotion and ban in room permissions" {
+    const fixtures = space_rooms;
+    const actor = "@mod:x";
+    const target = "@guest:x";
+    const levels = comptime fixtures.event("m.room.power_levels", "", alice.user_id, "1", "{\"users\":{\"@mod:x\":50}}");
+    const initial = comptime fixtures.batch("p1", "join", &.{fixtures.room("!room:x", &.{
+        fixtures.room_create,                                                            levels,
+        fixtures.event("m.room.member", actor, actor, "1", "{\"membership\":\"join\"}"), fixtures.event("m.room.member", target, target, "1", "{\"membership\":\"join\"}"),
+    })});
+    const demotion = comptime fixtures.batch("p2", "join", &.{fixtures.room("!room:x", &.{
+        fixtures.event("m.room.power_levels", "", alice.user_id, "2", "{\"users\":{}}"),
+    })});
+    const ban = comptime fixtures.batch("p3", "join", &.{fixtures.room("!room:x", &.{
+        fixtures.event("m.room.member", target, alice.user_id, "3", "{\"membership\":\"ban\"}"),
+    })});
+    var database = try Database.init();
+    defer database.deinit();
+    const own = try matrix.UserId.parse(alice.user_id);
+    const mod = try matrix.UserId.parse(actor);
+    const guest = try matrix.UserId.parse(target);
+    for ([_][]const u8{ initial, demotion, ban }, 0..) |body, i| {
+        try database.fill(&.{body});
+        var db = try database.open();
+        defer db.close();
+        var loaded = try db.load(allocator);
+        defer loaded.deinit();
+        const room = loaded.room("!room:x").?;
+        const Decision = matrix.permissions.Decision;
+        try std.testing.expectEqual(if (i == 0) Decision.allowed else Decision.denied, try matrix.permissions.check(allocator, room, own, mod, .{ .kick = guest }));
+        try std.testing.expectEqual(if (i == 2) Decision.denied else Decision.allowed, try matrix.permissions.check(allocator, room, own, guest, .{ .send_message = "m.room.message" }));
+    }
 }
