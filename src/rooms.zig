@@ -1,4 +1,5 @@
-//! Matrix v1.19 room creation, membership, typing, receipts, read markers and filter upload.
+//! Matrix v1.19 room creation, membership, moderation, member and state access, typing, receipts,
+//! read markers and filter upload.
 //!
 //! Every function sends one authenticated request, without retries or redirects. It validates its
 //! input before connecting and zeroes the temporary `Authorization` header buffer before freeing it.
@@ -11,6 +12,7 @@ const json = @import("json.zig");
 const secret = @import("secret.zig");
 const ServerName = @import("ServerName.zig");
 const Session = @import("auth.zig").Session;
+const sync = @import("sync.zig");
 const transport_error = @import("transport_error.zig");
 const uri = @import("uri.zig");
 const UserId = @import("UserId.zig");
@@ -73,6 +75,63 @@ pub const RoomOutcome = union(enum) {
     }
 };
 
+pub const EventOutcome = union(enum) {
+    /// Validated with `EventId.parse`.
+    event_id: []u8,
+    failed: Failure,
+
+    pub fn deinit(self: *EventOutcome, allocator: std.mem.Allocator) void {
+        switch (self.*) {
+            .event_id => |id| allocator.free(id),
+            .failed => |*reason| reason.deinit(),
+        }
+        self.* = undefined;
+    }
+};
+
+pub const StateOutcome = union(enum) {
+    /// The content JSON object of the state event, as the server sent it.
+    content: []u8,
+    failed: Failure,
+
+    pub fn deinit(self: *StateOutcome, allocator: std.mem.Allocator) void {
+        switch (self.*) {
+            .content => |bytes| allocator.free(bytes),
+            .failed => |*reason| reason.deinit(),
+        }
+        self.* = undefined;
+    }
+};
+
+/// Owns the response body and the events that borrow it.
+pub const Members = struct {
+    body: []u8,
+    doc: std.json.Parsed(MembersDoc),
+
+    const MembersDoc = struct { chunk: []const sync.RawEvent };
+
+    /// `m.room.member` events, undecoded until `RawEvent.decode`. Valid until `deinit`.
+    pub fn events(self: *const Members) []const sync.RawEvent {
+        return self.doc.value.chunk;
+    }
+};
+
+pub const MembersOutcome = union(enum) {
+    members: Members,
+    failed: Failure,
+
+    pub fn deinit(self: *MembersOutcome, allocator: std.mem.Allocator) void {
+        switch (self.*) {
+            .members => |*found| {
+                found.doc.deinit();
+                allocator.free(found.body);
+            },
+            .failed => |*reason| reason.deinit(),
+        }
+        self.* = undefined;
+    }
+};
+
 pub const FilterOutcome = union(enum) {
     /// Pass it to `sync.Options.filter` or `SyncClient.NextOptions.filter`.
     filter_id: []u8,
@@ -99,6 +158,9 @@ pub const Visibility = enum { public, private };
 /// For `CreateRequest.initial_state`. The room is encrypted from the start, so `send.sendText` refuses it.
 pub const encryption_state = "{\"type\":\"m.room.encryption\",\"state_key\":\"\",\"content\":{\"algorithm\":\"m.megolm.v1.aes-sha2\"}}";
 
+/// For `CreateRequest.creation_content`, so that the room is a Space.
+pub const space_creation_content = "{\"type\":\"m.space\"}";
+
 /// Null fields are omitted, so the server applies its default. Slices are borrowed for the duration of the call.
 pub const CreateRequest = struct {
     name: ?[]const u8 = null,
@@ -113,6 +175,12 @@ pub const CreateRequest = struct {
     invite: []const []const u8 = &.{},
     /// One JSON object per state event, sent unchanged.
     initial_state: []const []const u8 = &.{},
+    /// Identifier of at most 32 characters. The server picks its default version when null.
+    room_version: ?[]const u8 = null,
+    /// A JSON object merged into `m.room.create`, for example `space_creation_content`. Sent unchanged.
+    creation_content: ?[]const u8 = null,
+    /// A JSON object merged into the initial `m.room.power_levels`. Sent unchanged.
+    power_level_content_override: ?[]const u8 = null,
 };
 
 /// `POST /_matrix/client/v3/createRoom`. Repeating it after an unknown result can create a second room.
@@ -127,6 +195,9 @@ pub fn create(client: *HttpClient, allocator: std.mem.Allocator, session: Sessio
         .is_direct = if (request.is_direct) true else null,
         .invite = if (request.invite.len != 0) request.invite else null,
         .initial_state = if (request.initial_state.len != 0) RawObjects{ .items = request.initial_state } else null,
+        .room_version = request.room_version,
+        .creation_content = if (request.creation_content) |bytes| RawObject{ .bytes = bytes } else null,
+        .power_level_content_override = if (request.power_level_content_override) |bytes| RawObject{ .bytes = bytes } else null,
     });
     defer allocator.free(body);
     return requestRoomId(client, allocator, session, "/_matrix/client/v3/createRoom", body, options);
@@ -137,6 +208,10 @@ fn isValidCreate(allocator: std.mem.Allocator, request: CreateRequest) error{Out
     if (request.room_alias_name) |name| if (name.len == 0 or std.mem.findAny(u8, name, ":\x00") != null) return false;
     for (request.invite) |user| _ = UserId.parseHistorical(user) catch return false;
     for (request.initial_state) |event| if (!try isObject(allocator, event)) return false;
+    if (request.room_version) |version| if (version.len == 0 or version.len > 32 or !isText(version)) return false;
+    for ([_]?[]const u8{ request.creation_content, request.power_level_content_override }) |optional| {
+        if (optional) |bytes| if (!try isObject(allocator, bytes)) return false;
+    }
     return true;
 }
 
@@ -151,9 +226,21 @@ pub const JoinRequest = struct {
 /// `POST /_matrix/client/v3/join/{roomIdOrAlias}`.
 pub fn join(client: *HttpClient, allocator: std.mem.Allocator, session: Session, request: JoinRequest, options: Options) Error!RoomOutcome {
     if (!isValidJoin(request)) return .{ .failed = .invalid_request };
+    return joinOrKnock(client, allocator, session, "join", request, options);
+}
+
+pub const KnockRequest = JoinRequest;
+
+/// `POST /_matrix/client/v3/knock/{roomIdOrAlias}`. The room must allow knocking.
+pub fn knock(client: *HttpClient, allocator: std.mem.Allocator, session: Session, request: KnockRequest, options: Options) Error!RoomOutcome {
+    if (!isValidJoin(request)) return .{ .failed = .invalid_request };
+    return joinOrKnock(client, allocator, session, "knock", request, options);
+}
+
+fn joinOrKnock(client: *HttpClient, allocator: std.mem.Allocator, session: Session, action: []const u8, request: JoinRequest, options: Options) Error!RoomOutcome {
     var path: std.Io.Writer.Allocating = .init(allocator);
     defer path.deinit();
-    writeJoinPath(&path.writer, request) catch return error.OutOfMemory;
+    writeJoinPath(&path.writer, action, request) catch return error.OutOfMemory;
     const body = try stringify(allocator, .{ .reason = request.reason });
     defer allocator.free(body);
     return requestRoomId(client, allocator, session, path.written(), body, options);
@@ -165,8 +252,8 @@ fn isValidJoin(request: JoinRequest) bool {
     return isText(request.reason);
 }
 
-fn writeJoinPath(w: *std.Io.Writer, request: JoinRequest) std.Io.Writer.Error!void {
-    try w.print("/_matrix/client/v3/join/{f}", .{uri.escaped(request.room)});
+fn writeJoinPath(w: *std.Io.Writer, action: []const u8, request: JoinRequest) std.Io.Writer.Error!void {
+    try w.print("/_matrix/client/v3/{s}/{f}", .{ action, uri.escaped(request.room) });
     for (request.via, 0..) |server, i| try w.print("{s}via={f}", .{ if (i == 0) "?" else "&", uri.escaped(server) });
 }
 
@@ -192,6 +279,154 @@ pub fn invite(client: *HttpClient, allocator: std.mem.Allocator, session: Sessio
     const path = try std.fmt.allocPrint(allocator, rooms_path ++ "{f}/invite", .{uri.escaped(request.room_id)});
     defer allocator.free(path);
     return perform(client, allocator, session, .post, path, .{ .user_id = request.user_id, .reason = request.reason }, options);
+}
+
+pub const ModerationRequest = struct {
+    room_id: []const u8,
+    /// Must pass `UserId.parseHistorical`.
+    user_id: []const u8,
+    reason: ?[]const u8 = null,
+};
+
+/// `POST /_matrix/client/v3/rooms/{roomId}/kick`. Needs the power level to kick.
+pub fn kick(client: *HttpClient, allocator: std.mem.Allocator, session: Session, request: ModerationRequest, options: Options) Error!Outcome {
+    return moderate(client, allocator, session, "kick", request, options);
+}
+
+/// `POST /_matrix/client/v3/rooms/{roomId}/ban`. Needs the power level to ban.
+pub fn ban(client: *HttpClient, allocator: std.mem.Allocator, session: Session, request: ModerationRequest, options: Options) Error!Outcome {
+    return moderate(client, allocator, session, "ban", request, options);
+}
+
+/// `POST /_matrix/client/v3/rooms/{roomId}/unban`. Needs the power level to ban.
+pub fn unban(client: *HttpClient, allocator: std.mem.Allocator, session: Session, request: ModerationRequest, options: Options) Error!Outcome {
+    return moderate(client, allocator, session, "unban", request, options);
+}
+
+fn moderate(client: *HttpClient, allocator: std.mem.Allocator, session: Session, action: []const u8, request: ModerationRequest, options: Options) Error!Outcome {
+    if (!isRoomId(request.room_id) or !isText(request.reason)) return .{ .failed = .invalid_request };
+    _ = UserId.parseHistorical(request.user_id) catch return .{ .failed = .invalid_request };
+    const path = try std.fmt.allocPrint(allocator, rooms_path ++ "{f}/{s}", .{ uri.escaped(request.room_id), action });
+    defer allocator.free(path);
+    return perform(client, allocator, session, .post, path, .{ .user_id = request.user_id, .reason = request.reason }, options);
+}
+
+pub const Membership = enum { join, invite, knock, leave, ban };
+
+pub const MembersRequest = struct {
+    room_id: []const u8,
+    /// Nonempty sync or `/messages` token. The server uses the current state when null.
+    at: ?[]const u8 = null,
+    /// Only members with this membership.
+    membership: ?Membership = null,
+    /// Only members without this membership.
+    not_membership: ?Membership = null,
+};
+
+/// `GET /_matrix/client/v3/rooms/{roomId}/members`. The default `Options.max_body_bytes` can be
+/// too small for a large room.
+pub fn members(client: *HttpClient, allocator: std.mem.Allocator, session: Session, request: MembersRequest, options: Options) Error!MembersOutcome {
+    if (!isRoomId(request.room_id)) return .{ .failed = .invalid_request };
+    if (request.at) |token| if (token.len == 0) return .{ .failed = .invalid_request };
+    var path: std.Io.Writer.Allocating = .init(allocator);
+    defer path.deinit();
+    writeMembersPath(&path.writer, request) catch return error.OutOfMemory;
+    var result = try send(client, allocator, session, .get, path.written(), "", options);
+    const response = switch (result) {
+        .ok => |*response| response,
+        .failed => |reason| return .{ .failed = reason },
+    };
+    errdefer response.deinit(allocator);
+    const doc = try parse(Members.MembersDoc, allocator, response.body) orelse {
+        response.deinit(allocator);
+        return .{ .failed = .invalid_response };
+    };
+    const body = response.body;
+    response.body = &.{}; // Now owned by the outcome.
+    response.deinit(allocator);
+    return .{ .members = .{ .body = body, .doc = doc } };
+}
+
+fn writeMembersPath(w: *std.Io.Writer, request: MembersRequest) std.Io.Writer.Error!void {
+    try w.print(rooms_path ++ "{f}/members", .{uri.escaped(request.room_id)});
+    var separator: u8 = '?';
+    if (request.at) |token| {
+        try w.print("{c}at={f}", .{ separator, uri.escaped(token) });
+        separator = '&';
+    }
+    if (request.membership) |kind| {
+        try w.print("{c}membership={s}", .{ separator, @tagName(kind) });
+        separator = '&';
+    }
+    if (request.not_membership) |kind| try w.print("{c}not_membership={s}", .{ separator, @tagName(kind) });
+}
+
+pub const StateRequest = struct {
+    room_id: []const u8,
+    /// Nonempty.
+    event_type: []const u8,
+    state_key: []const u8 = "",
+};
+
+/// `GET /_matrix/client/v3/rooms/{roomId}/state/{eventType}/{stateKey}`. The server answers 404
+/// `M_NOT_FOUND` when the room has no such state.
+pub fn getState(client: *HttpClient, allocator: std.mem.Allocator, session: Session, request: StateRequest, options: Options) Error!StateOutcome {
+    if (!isValidState(request.room_id, request.event_type, request.state_key)) return .{ .failed = .invalid_request };
+    const path = try statePath(allocator, request.room_id, request.event_type, request.state_key);
+    defer allocator.free(path);
+    var result = try send(client, allocator, session, .get, path, "", options);
+    const response = switch (result) {
+        .ok => |*response| response,
+        .failed => |reason| return .{ .failed = reason },
+    };
+    errdefer response.deinit(allocator);
+    if (!try isObject(allocator, response.body)) {
+        response.deinit(allocator);
+        return .{ .failed = .invalid_response };
+    }
+    const body = response.body;
+    response.body = &.{}; // Now owned by the outcome.
+    response.deinit(allocator);
+    return .{ .content = body };
+}
+
+pub const PutStateRequest = struct {
+    room_id: []const u8,
+    /// Nonempty.
+    event_type: []const u8,
+    state_key: []const u8 = "",
+    /// A JSON object, sent unchanged.
+    content: []const u8,
+};
+
+/// `PUT /_matrix/client/v3/rooms/{roomId}/state/{eventType}/{stateKey}`. Repeating it after an
+/// unknown result can send a second state event.
+pub fn putState(client: *HttpClient, allocator: std.mem.Allocator, session: Session, request: PutStateRequest, options: Options) Error!EventOutcome {
+    if (!isValidState(request.room_id, request.event_type, request.state_key) or !try isObject(allocator, request.content))
+        return .{ .failed = .invalid_request };
+    const path = try statePath(allocator, request.room_id, request.event_type, request.state_key);
+    defer allocator.free(path);
+    var result = try send(client, allocator, session, .put, path, request.content, options);
+    const response = switch (result) {
+        .ok => |*response| response,
+        .failed => |reason| return .{ .failed = reason },
+    };
+    defer response.deinit(allocator);
+    const doc = try parse(struct { event_id: json.String }, allocator, response.body) orelse return .{ .failed = .invalid_response };
+    defer doc.deinit();
+    const id = doc.value.event_id.bytes;
+    if (!isEventId(id)) return .{ .failed = .invalid_response };
+    return .{ .event_id = try allocator.dupe(u8, id) };
+}
+
+fn isValidState(room_id: []const u8, event_type: []const u8, state_key: []const u8) bool {
+    return isRoomId(room_id) and event_type.len != 0 and isText(event_type) and isText(state_key);
+}
+
+/// The state key is left out when empty, as the specification allows.
+fn statePath(allocator: std.mem.Allocator, room_id: []const u8, event_type: []const u8, state_key: []const u8) error{OutOfMemory}![]u8 {
+    if (state_key.len == 0) return std.fmt.allocPrint(allocator, rooms_path ++ "{f}/state/{f}", .{ uri.escaped(room_id), uri.escaped(event_type) });
+    return std.fmt.allocPrint(allocator, rooms_path ++ "{f}/state/{f}/{f}", .{ uri.escaped(room_id), uri.escaped(event_type), uri.escaped(state_key) });
 }
 
 pub const Typing = struct {
@@ -310,6 +545,15 @@ fn parse(comptime T: type, allocator: std.mem.Allocator, bytes: []const u8) erro
     };
 }
 
+/// A validated JSON object, written without decoding.
+const RawObject = struct {
+    bytes: []const u8,
+
+    pub fn jsonStringify(self: RawObject, w: *std.json.Stringify) std.json.Stringify.Error!void {
+        try w.print("{s}", .{self.bytes});
+    }
+};
+
 /// Validated JSON objects, written without decoding.
 const RawObjects = struct {
     items: []const []const u8,
@@ -355,7 +599,7 @@ fn perform(client: *HttpClient, allocator: std.mem.Allocator, session: Session, 
     return .done;
 }
 
-const Method = enum { post, put };
+const Method = enum { get, post, put };
 
 const Result = union(enum) {
     /// Status 200.
@@ -375,14 +619,21 @@ fn send(client: *HttpClient, allocator: std.mem.Allocator, session: Session, met
     const auth_header = try endpoint.formatBearerHeader(allocator, session.access_token);
     defer secret.freeSecret(allocator, auth_header);
 
+    const headers: []const HttpClient.Header = &.{.{ .name = "authorization", .value = auth_header }};
     const post_options: HttpClient.PostOptions = .{
         .content_type = HttpClient.json_content_type,
         .max_body_bytes = options.max_body_bytes,
         .timeout = options.timeout,
-        .headers = &.{.{ .name = "authorization", .value = auth_header }},
+        .headers = headers,
         .credential_policy = endpoint.credentialPolicy(session.scheme_policy),
     };
     var response = (switch (method) {
+        .get => client.get(allocator, target, .{
+            .max_body_bytes = options.max_body_bytes,
+            .timeout = options.timeout,
+            .headers = headers,
+            .credential_policy = post_options.credential_policy,
+        }),
         .post => client.post(allocator, target, body, post_options),
         .put => client.put(allocator, target, body, post_options),
     }) catch |err| switch (err) {

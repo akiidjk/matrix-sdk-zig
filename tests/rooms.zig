@@ -8,12 +8,15 @@ const token = "synthetic_tok_access";
 const api = "/_matrix/client/v3/";
 const room_id = "!r/a:example.org";
 const room_path = api ++ "rooms/%21r%2Fa%3Aexample.org";
+const default_body = "{\"room_id\":\"!new:example.org\",\"filter_id\":\"66 6\",\"event_id\":\"$new:example.org\",\"chunk\":[{\"type\":\"m.room.member\",\"state_key\":\"@b:x\"}]}";
 
 /// The first path segment selects a failure.
 fn handle(_: std.Io, target: []const u8, w: *std.Io.Writer, state: *TestServer) !bool {
     if (!std.mem.eql(u8, state.lastHeader("authorization") orelse "", "Bearer " ++ token))
         return TestServer.replyJson(w, "401 Unauthorized", "{\"errcode\":\"M_UNKNOWN_TOKEN\",\"error\":\"Invalid token\"}");
-    if (!std.mem.eql(u8, state.lastHeader("content-type") orelse "", "application/json")) return error.UnexpectedContentType;
+    const reads = std.mem.eql(u8, state.lastMethod(), "GET");
+    if (!reads and !std.mem.eql(u8, state.lastHeader("content-type") orelse "", "application/json")) return error.UnexpectedContentType;
+    if (reads and state.lastHeader("content-type") != null) return error.UnexpectedContentType;
     if (std.mem.startsWith(u8, target, "/forbidden")) return TestServer.replyJson(w, "403 Forbidden", "{\"errcode\":\"M_FORBIDDEN\",\"error\":\"No\"}");
     if (std.mem.startsWith(u8, target, "/missing")) return TestServer.replyJson(w, "404 Not Found", "{\"errcode\":\"M_NOT_FOUND\",\"error\":\"No\"}");
     if (std.mem.startsWith(u8, target, "/limited")) {
@@ -23,8 +26,8 @@ fn handle(_: std.Io, target: []const u8, w: *std.Io.Writer, state: *TestServer) 
     }
     if (std.mem.startsWith(u8, target, "/gateway")) return TestServer.replyJson(w, "502 Bad Gateway", "oops");
     if (std.mem.startsWith(u8, target, "/array")) return TestServer.replyJson(w, "200 OK", "[]");
-    if (std.mem.startsWith(u8, target, "/wrong-type")) return TestServer.replyJson(w, "200 OK", "{\"room_id\":[33],\"filter_id\":7}");
-    if (std.mem.startsWith(u8, target, "/wrong-id")) return TestServer.replyJson(w, "200 OK", "{\"room_id\":\"#a:x\",\"filter_id\":\"{}\"}");
+    if (std.mem.startsWith(u8, target, "/wrong-type")) return TestServer.replyJson(w, "200 OK", "{\"room_id\":[33],\"filter_id\":7,\"event_id\":[1],\"chunk\":7}");
+    if (std.mem.startsWith(u8, target, "/wrong-id")) return TestServer.replyJson(w, "200 OK", "{\"room_id\":\"#a:x\",\"filter_id\":\"{}\",\"event_id\":\"x\",\"chunk\":{}}");
     if (std.mem.startsWith(u8, target, "/long")) return TestServer.replyJson(w, "200 OK", "{\"extra\":\"" ++ @as([200]u8, @splat('x')) ++ "\"}");
     if (std.mem.startsWith(u8, target, "/drop")) return false;
     if (std.mem.startsWith(u8, target, "/redirect")) {
@@ -35,7 +38,7 @@ fn handle(_: std.Io, target: []const u8, w: *std.Io.Writer, state: *TestServer) 
         state.stall();
         return false;
     }
-    return TestServer.replyJson(w, "200 OK", "{\"room_id\":\"!new:example.org\",\"filter_id\":\"66 6\"}");
+    return TestServer.replyJson(w, "200 OK", default_body);
 }
 
 const Fixture = struct {
@@ -90,6 +93,13 @@ const Call = enum {
     receipt,
     read_markers,
     filter,
+    knock,
+    kick,
+    ban,
+    unban,
+    members,
+    get_state,
+    put_state,
 
     /// Returns null on success.
     fn run(call: Call, fixture: *Fixture, session: matrix.auth.Session, allocator: std.mem.Allocator, options: rooms.Options) rooms.Error!?rooms.Failure {
@@ -103,6 +113,13 @@ const Call = enum {
             .receipt => failure(allocator, try rooms.sendReceipt(http, allocator, session, .{ .room_id = room_id, .event_id = "$e" }, options)),
             .read_markers => failure(allocator, try rooms.setReadMarkers(http, allocator, session, .{ .room_id = room_id, .fully_read = "$e" }, options)),
             .filter => failure(allocator, try rooms.uploadFilter(http, allocator, session, "{}", options)),
+            .knock => failure(allocator, try rooms.knock(http, allocator, session, .{ .room = room_id }, options)),
+            .kick => failure(allocator, try rooms.kick(http, allocator, session, .{ .room_id = room_id, .user_id = "@b:x" }, options)),
+            .ban => failure(allocator, try rooms.ban(http, allocator, session, .{ .room_id = room_id, .user_id = "@b:x" }, options)),
+            .unban => failure(allocator, try rooms.unban(http, allocator, session, .{ .room_id = room_id, .user_id = "@b:x" }, options)),
+            .members => failure(allocator, try rooms.members(http, allocator, session, .{ .room_id = room_id }, options)),
+            .get_state => failure(allocator, try rooms.getState(http, allocator, session, .{ .room_id = room_id, .event_type = "m.room.topic" }, options)),
+            .put_state => failure(allocator, try rooms.putState(http, allocator, session, .{ .room_id = room_id, .event_type = "m.room.topic", .content = "{}" }, options)),
         };
     }
 
@@ -233,6 +250,115 @@ test "uploadFilter sends the filter unchanged and returns its ID" {
     try fixture.expectRequest("POST", api ++ "user/%40alice%2Fb%3Aexample.org/filter", filter);
 }
 
+test "create sends the version, creation content and power level override unchanged" {
+    const allocator = std.testing.allocator;
+    var fixture: Fixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+
+    var space = try rooms.create(&fixture.client, allocator, fixture.session, .{
+        .room_version = "11",
+        .creation_content = rooms.space_creation_content,
+        .power_level_content_override = " {\"events_default\":100,\"users\":{}}",
+    }, .{});
+    defer space.deinit(allocator);
+    try std.testing.expectEqualStrings("!new:example.org", space.room_id);
+    try fixture.expectRequest("POST", api ++ "createRoom", "{\"room_version\":\"11\",\"creation_content\":{\"type\":\"m.space\"}," ++
+        "\"power_level_content_override\": {\"events_default\":100,\"users\":{}}}");
+}
+
+test "knock encodes the room and via servers" {
+    const allocator = std.testing.allocator;
+    var fixture: Fixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+
+    var by_id = try rooms.knock(&fixture.client, allocator, fixture.session, .{ .room = room_id }, .{});
+    defer by_id.deinit(allocator);
+    try std.testing.expectEqualStrings("!new:example.org", by_id.room_id);
+    try fixture.expectRequest("POST", api ++ "knock/%21r%2Fa%3Aexample.org", "{}");
+    var by_alias = try rooms.knock(&fixture.client, allocator, fixture.session, .{
+        .room = "#a b:example.org",
+        .via = &.{ "one.example", "[::1]:8448" },
+        .reason = "let me \"in\"",
+    }, .{});
+    defer by_alias.deinit(allocator);
+    try fixture.expectRequest("POST", api ++ "knock/%23a%20b%3Aexample.org?via=one.example&via=%5B%3A%3A1%5D%3A8448", "{\"reason\":\"let me \\\"in\\\"\"}");
+}
+
+test "kick, ban and unban send the user and optional reason" {
+    const allocator = std.testing.allocator;
+    var fixture: Fixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const http = &fixture.client;
+
+    inline for (.{ .{ rooms.kick, "/kick" }, .{ rooms.ban, "/ban" }, .{ rooms.unban, "/unban" } }) |action| {
+        var plain = try action[0](http, allocator, fixture.session, .{ .room_id = room_id, .user_id = "@b:x" }, .{});
+        defer plain.deinit(allocator);
+        try std.testing.expect(plain == .done);
+        try fixture.expectRequest("POST", room_path ++ action[1], "{\"user_id\":\"@b:x\"}");
+        var reasoned = try action[0](http, allocator, fixture.session, .{ .room_id = room_id, .user_id = "@Bob/c:example.org", .reason = "spam \"x\"" }, .{});
+        defer reasoned.deinit(allocator);
+        try std.testing.expect(reasoned == .done);
+        try fixture.expectRequest("POST", room_path ++ action[1], "{\"user_id\":\"@Bob/c:example.org\",\"reason\":\"spam \\\"x\\\"\"}");
+    }
+}
+
+test "members sends only the chosen filters and keeps the events undecoded" {
+    const allocator = std.testing.allocator;
+    var fixture: Fixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const http = &fixture.client;
+
+    var all = try rooms.members(http, allocator, fixture.session, .{ .room_id = room_id }, .{});
+    defer all.deinit(allocator);
+    try std.testing.expectEqual(1, all.members.events().len);
+    try std.testing.expectEqualStrings("{\"type\":\"m.room.member\",\"state_key\":\"@b:x\"}", all.members.events()[0].bytes);
+    try fixture.expectRequest("GET", room_path ++ "/members", "");
+
+    var filtered = try rooms.members(http, allocator, fixture.session, .{ .room_id = room_id, .at = "t1 2", .membership = .join }, .{});
+    defer filtered.deinit(allocator);
+    try fixture.expectRequest("GET", room_path ++ "/members?at=t1%202&membership=join", "");
+    var excluded = try rooms.members(http, allocator, fixture.session, .{ .room_id = room_id, .membership = .knock, .not_membership = .ban }, .{});
+    defer excluded.deinit(allocator);
+    try fixture.expectRequest("GET", room_path ++ "/members?membership=knock&not_membership=ban", "");
+    var left = try rooms.members(http, allocator, fixture.session, .{ .room_id = room_id, .not_membership = .leave }, .{});
+    defer left.deinit(allocator);
+    try fixture.expectRequest("GET", room_path ++ "/members?not_membership=leave", "");
+}
+
+test "state is read and written under an encoded type and state key" {
+    const allocator = std.testing.allocator;
+    var fixture: Fixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const http = &fixture.client;
+
+    var topic = try rooms.getState(http, allocator, fixture.session, .{ .room_id = room_id, .event_type = "m.room.topic" }, .{});
+    defer topic.deinit(allocator);
+    try std.testing.expectEqualStrings(default_body, topic.content);
+    try fixture.expectRequest("GET", room_path ++ "/state/m.room.topic", "");
+    var child = try rooms.getState(http, allocator, fixture.session, .{ .room_id = room_id, .event_type = "m.space.child", .state_key = "!c/d:x" }, .{});
+    defer child.deinit(allocator);
+    try fixture.expectRequest("GET", room_path ++ "/state/m.space.child/%21c%2Fd%3Ax", "");
+
+    var set_topic = try rooms.putState(http, allocator, fixture.session, .{ .room_id = room_id, .event_type = "m.room.topic", .content = "{\"topic\":\"t\"}" }, .{});
+    defer set_topic.deinit(allocator);
+    try std.testing.expectEqualStrings("$new:example.org", set_topic.event_id);
+    try fixture.expectRequest("PUT", room_path ++ "/state/m.room.topic", "{\"topic\":\"t\"}");
+    var set_child = try rooms.putState(http, allocator, fixture.session, .{
+        .room_id = room_id,
+        .event_type = "m.space.child",
+        .state_key = "!c:x",
+        .content = " {\"via\":[\"x\"],\"order\":1.0}",
+    }, .{});
+    defer set_child.deinit(allocator);
+    try std.testing.expectEqualStrings("$new:example.org", set_child.event_id);
+    try fixture.expectRequest("PUT", room_path ++ "/state/m.space.child/%21c%3Ax", " {\"via\":[\"x\"],\"order\":1.0}");
+}
+
 test "every endpoint classifies failures after one attempt" {
     const allocator = std.testing.allocator;
     var fixture: Fixture = undefined;
@@ -275,7 +401,7 @@ test "every endpoint classifies failures after one attempt" {
         try std.testing.expectEqualStrings("M_UNKNOWN_TOKEN", reason.matrix_error.value.errcode);
         requests += 1;
     }
-    for ([_]Call{ .create, .join, .filter }) |call| for ([_][]const u8{ "/wrong-type", "/wrong-id", "/long" }) |path| {
+    for ([_]Call{ .create, .join, .knock, .filter, .members, .put_state }) |call| for ([_][]const u8{ "/wrong-type", "/wrong-id", "/long" }) |path| {
         try fixture.usePath(path);
         var reason = (try call.run(&fixture, fixture.session, allocator, .{})).?;
         defer reason.deinit();
@@ -306,6 +432,14 @@ test "invalid requests and sessions are refused before connecting" {
         .{ .invite = &.{ "@b:x", "b" } },
         .{ .initial_state = &.{"[]"} },
         .{ .initial_state = &.{"{}],\"preset\":\"public_chat\",\"x\":[{}"} },
+        .{ .room_version = "" },
+        .{ .room_version = "\xff" },
+        .{ .room_version = "123456789012345678901234567890123" },
+        .{ .creation_content = "[]" },
+        .{ .creation_content = "{" },
+        .{ .creation_content = "{}],\"preset\":\"public_chat\",\"x\":[{}" },
+        .{ .power_level_content_override = "1" },
+        .{ .power_level_content_override = "{} {}" },
     }) |invalid| try expectRefused(allocator, rooms.create(http, allocator, session, invalid, .{}));
     for ([_]rooms.JoinRequest{
         .{ .room = "" },
@@ -314,6 +448,39 @@ test "invalid requests and sessions are refused before connecting" {
         .{ .room = room_id, .via = &.{"bad host"} },
         .{ .room = room_id, .reason = "\xff" },
     }) |invalid| try expectRefused(allocator, rooms.join(http, allocator, session, invalid, .{}));
+    for ([_]rooms.JoinRequest{
+        .{ .room = "" },
+        .{ .room = "@a:example.org" },
+        .{ .room = "#a" },
+        .{ .room = room_id, .via = &.{"bad host"} },
+        .{ .room = room_id, .reason = "\xff" },
+    }) |invalid| try expectRefused(allocator, rooms.knock(http, allocator, session, invalid, .{}));
+    for ([_]rooms.ModerationRequest{
+        .{ .room_id = "", .user_id = "@b:x" },
+        .{ .room_id = "#a:x", .user_id = "@b:x" },
+        .{ .room_id = room_id, .user_id = "b" },
+        .{ .room_id = room_id, .user_id = "@b:x", .reason = "\xff" },
+    }) |invalid| {
+        try expectRefused(allocator, rooms.kick(http, allocator, session, invalid, .{}));
+        try expectRefused(allocator, rooms.ban(http, allocator, session, invalid, .{}));
+        try expectRefused(allocator, rooms.unban(http, allocator, session, invalid, .{}));
+    }
+    for ([_]rooms.MembersRequest{ .{ .room_id = "" }, .{ .room_id = room_id, .at = "" } }) |invalid|
+        try expectRefused(allocator, rooms.members(http, allocator, session, invalid, .{}));
+    for ([_]rooms.StateRequest{
+        .{ .room_id = "", .event_type = "m.room.topic" },
+        .{ .room_id = room_id, .event_type = "" },
+        .{ .room_id = room_id, .event_type = "\xff" },
+        .{ .room_id = room_id, .event_type = "t", .state_key = "\xff" },
+    }) |invalid| try expectRefused(allocator, rooms.getState(http, allocator, session, invalid, .{}));
+    for ([_]rooms.PutStateRequest{
+        .{ .room_id = "", .event_type = "t", .content = "{}" },
+        .{ .room_id = room_id, .event_type = "", .content = "{}" },
+        .{ .room_id = room_id, .event_type = "t", .state_key = "\xff", .content = "{}" },
+        .{ .room_id = room_id, .event_type = "t", .content = "" },
+        .{ .room_id = room_id, .event_type = "t", .content = "[]" },
+        .{ .room_id = room_id, .event_type = "t", .content = "{} {}" },
+    }) |invalid| try expectRefused(allocator, rooms.putState(http, allocator, session, invalid, .{}));
     try expectRefused(allocator, rooms.leave(http, allocator, session, "#a:x", null, .{}));
     try expectRefused(allocator, rooms.leave(http, allocator, session, room_id, "\xff", .{}));
     try expectRefused(allocator, rooms.invite(http, allocator, session, .{ .room_id = "r", .user_id = "@b:x" }, .{}));
@@ -369,6 +536,12 @@ test "requests honor their deadline and cancellation" {
     var typing = try std.testing.io.concurrent(rooms.setTyping, .{ &fixture.client, allocator, fixture.session, rooms.Typing{ .room_id = room_id, .typing = true }, rooms.Options{} });
     try fixture.server.expectCanceledAfterStall(&typing, allocator);
     try fixture.server.releaseStall();
+    var listed = try std.testing.io.concurrent(rooms.members, .{ &fixture.client, allocator, fixture.session, rooms.MembersRequest{ .room_id = room_id }, rooms.Options{} });
+    try fixture.server.expectCanceledAfterStall(&listed, allocator);
+    try fixture.server.releaseStall();
+    var written = try std.testing.io.concurrent(rooms.putState, .{ &fixture.client, allocator, fixture.session, rooms.PutStateRequest{ .room_id = room_id, .event_type = "t", .content = "{}" }, rooms.Options{} });
+    try fixture.server.expectCanceledAfterStall(&written, allocator);
+    try fixture.server.releaseStall();
 }
 
 test "requests clean up after every allocation failure" {
@@ -389,8 +562,22 @@ test "requests clean up after every allocation failure" {
     try fixture.usePath("");
     try oom.sweep(struct {
         fn run(allocator: std.mem.Allocator, target: *Fixture) !void {
-            var created = try rooms.create(&target.client, allocator, target.session, .{ .name = "n", .initial_state = &.{rooms.encryption_state} }, .{});
+            var created = try rooms.create(&target.client, allocator, target.session, .{
+                .name = "n",
+                .initial_state = &.{rooms.encryption_state},
+                .room_version = "11",
+                .creation_content = rooms.space_creation_content,
+                .power_level_content_override = "{}",
+            }, .{});
             created.deinit(allocator);
+            var knocked = try rooms.knock(&target.client, allocator, target.session, .{ .room = "#a:x", .via = &.{"x"}, .reason = "r" }, .{});
+            knocked.deinit(allocator);
+            var listed = try rooms.members(&target.client, allocator, target.session, .{ .room_id = room_id, .at = "t", .membership = .join, .not_membership = .ban }, .{});
+            listed.deinit(allocator);
+            var read = try rooms.getState(&target.client, allocator, target.session, .{ .room_id = room_id, .event_type = "t", .state_key = "k" }, .{});
+            read.deinit(allocator);
+            var written = try rooms.putState(&target.client, allocator, target.session, .{ .room_id = room_id, .event_type = "t", .state_key = "k", .content = "{}" }, .{});
+            written.deinit(allocator);
             var joined = try rooms.join(&target.client, allocator, target.session, .{ .room = "#a:x", .via = &.{"x"}, .reason = "r" }, .{});
             joined.deinit(allocator);
         }
