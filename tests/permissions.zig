@@ -117,6 +117,30 @@ test "messages and state need membership and the level of the event type" {
     try f.expect(.allowed, bob, .{ .send_state = .{ .event_type = "m.room.third_party_invite", .state_key = "token" } });
 }
 
+test "types that are special as state follow their own rules as messages" {
+    inline for (.{ .{ "1", true }, .{ "5", true }, .{ "6", false }, .{ "11", false } }) |case| {
+        errdefer std.debug.print("version {s}\n", .{case[0]});
+        var f = try Fixture.init(.join, &.{
+            create(case[0], ""), member(alice, "join"), member(bob, "join"), member(carol, "leave"),
+            levels(
+                \\{"invite":30,"events":{"m.room.third_party_invite":10,"m.room.power_levels":20},"users":{"@alice:x":30,"@bob:x":15,"@carol:x":100}}
+            ),
+        });
+        defer f.deinit();
+        try f.expect(.denied, alice, .{ .send_message = "m.room.create" });
+        // Membership without a state key names nobody.
+        try f.expect(.denied, alice, .{ .send_message = "m.room.member" });
+        try f.expect(if (case[1]) .denied else .allowed, alice, .{ .send_message = "m.room.aliases" });
+        try f.expect(.allowed, alice, .{ .send_message = "m.room.third_party_invite" });
+        try f.expect(.denied, bob, .{ .send_message = "m.room.third_party_invite" });
+        try f.expect(.denied, carol, .{ .send_message = "m.room.third_party_invite" });
+        // Even a sufficient level leaves the content to decide.
+        try f.expect(.unknown, alice, .{ .send_message = "m.room.power_levels" });
+        try f.expect(.denied, bob, .{ .send_message = "m.room.power_levels" });
+        try f.expect(.denied, carol, .{ .send_message = "m.room.power_levels" });
+    }
+}
+
 test "invite, kick, ban and unban compare levels at the thresholds" {
     var f = try Fixture.init(.join, &.{
         create("11", ""),          member(alice, "join"),       member(bob, "join"),         member("@peer:x", "join"),
@@ -212,6 +236,30 @@ test "only the server can tell whether a restricted join will be authorized" {
     try f.expect(.unknown, bob, .join);
     try f.expect(.allowed, carol, .join);
     try f.expect(.denied, "@bad:x", .join);
+}
+
+test "allow entries that cannot be satisfied leave a restricted room invite-only" {
+    inline for (.{ .{ "8", "restricted" }, .{ "10", "knock_restricted" } }) |case| {
+        var f = try Fixture.init(.join, &.{
+            create(case[0], ""), member(bob, "leave"), member(carol, "invite"),
+            event("m.room.join_rules", "", "{\"join_rule\":\"" ++ case[1] ++
+                "\",\"allow\":[1,{},{\"type\":\"m.room_membership\"},{\"type\":\"m.room_membership\",\"room_id\":\"bad\"}," ++
+                "{\"type\":\"org.example\",\"room_id\":\"!other:x\"}]}"),
+        });
+        defer f.deinit();
+        try f.expect(.denied, bob, .join);
+        try f.expect(.allowed, carol, .join);
+    }
+}
+
+test "knocking needs room version 7 even when the join rule is unknown" {
+    inline for (.{ .{ "1", Decision.denied }, .{ "6", Decision.denied }, .{ "7", Decision.unknown } }) |case| {
+        inline for (comptime [_][]const u8{ event("m.room.topic", "", "{}"), event("m.room.join_rules", "", "{}") }) |state| {
+            var f = try Fixture.init(.join, &.{ create(case[0], ""), member(bob, "leave"), state });
+            defer f.deinit();
+            try f.expect(case[1], bob, .knock);
+        }
+    }
 }
 
 test "leave needs a membership to give up" {
@@ -331,9 +379,11 @@ test "notification levels are protected from room version 6 and strings accepted
 }
 
 test "aliases state belongs to its server until room version 6" {
-    inline for (.{ .{ "5", Decision.allowed }, .{ "6", Decision.denied } }) |case| {
-        var f = try Fixture.init(.join, &.{ create(case[0], ""), member(bob, "join"), levels("{}") });
+    inline for (.{ .{ "1", Decision.allowed }, .{ "5", Decision.allowed }, .{ "6", Decision.denied } }) |case| {
+        var f = try Fixture.init(.join, &.{ create(case[0], ""), member(bob, "join"), member(carol, "leave"), levels("{}") });
         defer f.deinit();
+        // The old rules allow aliases before they look at the membership of the sender.
+        try f.expect(case[1], carol, .{ .send_state = .{ .event_type = "m.room.aliases", .state_key = "x" } });
         try f.expect(case[1], bob, .{ .send_state = .{ .event_type = "m.room.aliases", .state_key = "x" } });
         try f.expect(.denied, bob, .{ .send_state = .{ .event_type = "m.room.aliases", .state_key = "y" } });
     }
@@ -412,6 +462,19 @@ test "a redacted create event hides the room version before 11, other redacted s
     try g.expect(.allowed, bob, message);
     try g.expect(.allowed, alice, .{ .kick = user(bob) });
     try g.expect(.allowed, bob, .join);
+}
+
+test "only an object in redacted_because marks the create event as redacted" {
+    inline for (.{ .{ "null", Decision.allowed }, .{ "false", Decision.allowed }, .{ "\"$r\"", Decision.allowed }, .{ "[]", Decision.allowed }, .{ "{}", Decision.unknown } }) |case| {
+        errdefer std.debug.print("{s}\n", .{case[0]});
+        var f = try Fixture.init(.join, &.{
+            "{\"type\":\"m.room.create\",\"state_key\":\"\",\"sender\":\"@alice:x\",\"event_id\":\"$c\",\"content\":{\"creator\":\"@alice:x\"},\"unsigned\":{\"redacted_because\":" ++ case[0] ++ "}}",
+            levels("{}"),
+        });
+        defer f.deinit();
+        // Without a room version the room has version 1.
+        try f.expect(case[1], alice, message);
+    }
 }
 
 test "invites and knocks decide only what the own user may do" {

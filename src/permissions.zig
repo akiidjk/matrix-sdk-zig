@@ -31,7 +31,8 @@ pub const Decision = enum {
 
 pub const Action = union(enum) {
     /// The type of a message event. In encrypted rooms this is `m.room.encrypted`.
-    /// Prefer `redact` for `m.room.redaction`.
+    /// Prefer `redact` for `m.room.redaction`. At most unknown for `m.room.power_levels`, whose
+    /// content decides.
     send_message: []const u8,
     /// Always unknown for `m.room.member`, which the membership actions cover. For
     /// `m.room.power_levels` this ignores the content, unlike `set_power_levels`.
@@ -107,7 +108,17 @@ const Rules = struct {
         const actor = self.actor;
         switch (action) {
             .send_message => |event_type| {
+                // The authorization rules go by type, also without a state key.
+                const Special = enum { @"m.room.create", @"m.room.member", @"m.room.aliases", @"m.room.third_party_invite", @"m.room.power_levels" };
+                const special = std.meta.stringToEnum(Special, event_type);
+                if (special) |kind| switch (kind) {
+                    .@"m.room.create", .@"m.room.member" => return .denied,
+                    .@"m.room.aliases" => if (self.version <= 5) return .denied,
+                    .@"m.room.third_party_invite" => return self.mayInvite(),
+                    .@"m.room.power_levels" => {},
+                };
                 const send = all(&.{ try self.isJoined(), self.reaches(self.eventLevel(event_type, false)) });
+                if (special == .@"m.room.power_levels") return all(&.{ send, .unknown });
                 if (!std.mem.eql(u8, event_type, "m.room.redaction")) return send;
                 // Redacting own events needs no further level, but the target is not known here.
                 return all(&.{ send, any(&.{ self.reaches(self.level("redactLevel")), .unknown }) });
@@ -122,8 +133,9 @@ const Rules = struct {
                 if (std.meta.stringToEnum(Special, state.event_type)) |special| switch (special) {
                     .@"m.room.create" => return .denied,
                     .@"m.room.member" => return .unknown,
+                    // These versions do not require the sender to be joined.
                     .@"m.room.aliases" => if (self.version <= 5) return .of(std.mem.eql(u8, state.state_key, actor.server.bytes)),
-                    .@"m.room.third_party_invite" => return all(&.{ try self.isJoined(), self.reaches(self.level("inviteLevel")) }),
+                    .@"m.room.third_party_invite" => return self.mayInvite(),
                 };
                 const foreign = std.mem.startsWith(u8, state.state_key, "@") and !std.mem.eql(u8, state.state_key, actor.bytes);
                 return all(&.{ .of(!foreign), try self.isJoined(), self.reaches(self.eventLevel(state.event_type, true)) });
@@ -135,10 +147,11 @@ const Rules = struct {
             }),
             .join => return all(&.{ (try self.isIn(actor, &.{.ban})).not(), try self.joinRuleAdmits() }),
             .knock => {
+                if (self.version < 7) return .denied;
                 const outside = (try self.isIn(actor, &.{ .ban, .invite, .join })).not();
                 const rule = try self.joinRule() orelse return all(&.{ outside, .unknown });
                 return all(&.{ outside, .of(switch (rule.rule) {
-                    .knock => self.version >= 7,
+                    .knock => true,
                     .knock_restricted => self.version >= 10,
                     else => false,
                 }) });
@@ -169,6 +182,10 @@ const Rules = struct {
         if (self.create.federate) return .allowed;
         const creator = self.create.sender orelse return .unknown;
         return .of(std.mem.eql(u8, creator.server.bytes, self.actor.server.bytes));
+    }
+
+    fn mayInvite(self: Rules) !Decision {
+        return all(&.{ try self.isJoined(), self.reaches(self.level("inviteLevel")) });
     }
 
     fn isJoined(self: Rules) !Decision {
@@ -216,7 +233,7 @@ const Rules = struct {
         };
         if (self.version < since) return .denied;
         // Meeting a condition also takes a server that vouches for the user.
-        const conditional = (rule.rule == .restricted or rule.rule == .knock_restricted) and rule.allow.len != 0;
+        const conditional = (rule.rule == .restricted or rule.rule == .knock_restricted) and rule.allowedRooms().count() != 0;
         return any(&.{ try self.isIn(self.actor, &.{ .invite, .join }), if (conditional) .unknown else .denied });
     }
 
@@ -315,7 +332,8 @@ fn same(a: UserId, b: UserId) bool {
 
 fn isRedacted(event: Event) bool {
     const unsigned = event.raw.object.get("unsigned") orelse return false;
-    return unsigned == .object and unsigned.object.contains("redacted_because");
+    if (unsigned != .object) return false;
+    return (unsigned.object.get("redacted_because") orelse return false) == .object;
 }
 
 /// Null when absent or malformed. Allocations stay in the arena.
