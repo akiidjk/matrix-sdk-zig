@@ -125,6 +125,7 @@ pub fn build(b: *std.Build) void {
             .{ "synapse-rooms", "tests/synapse_rooms.zig" },
             .{ "synapse-media", "tests/synapse_media.zig" },
             .{ "synapse-relations", "tests/synapse_relations.zig" },
+            .{ "synapse-communities", "tests/synapse_communities.zig" },
         }) |scenario| {
             const exe = b.addExecutable(.{ .name = scenario[0], .root_module = b.createModule(.{
                 .root_source_file = b.path(scenario[1]),
