@@ -1295,6 +1295,36 @@ test "encrypted relations keep m.relates_to in cleartext and reconcile after dec
     try std.testing.expect(redacted.content(edit_id) == null);
 }
 
+test "call events cross an encrypted room and decode after decryption" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var env: RelationRoom = .{};
+    try env.start(io, allocator);
+    defer env.deinit(allocator);
+
+    const calls = matrix.calls;
+    const invite: calls.Content = .{
+        .call_id = "c1",
+        .party_id = "p1",
+        .message = .{ .invite = .{ .offer = .{ .type = "offer", .sdp = "v=0 192.0.2.1" }, .lifetime_ms = 90000 } },
+    };
+    const content = try calls.toJsonAlloc(allocator, invite);
+    defer allocator.free(content);
+    allocator.free(try env.send(io, allocator, invite.eventType(), "t-call", content));
+
+    try std.testing.expectEqual(1, env.server.room_events.items.len);
+    const raw = env.server.room_events.items[0];
+    try std.testing.expect(std.mem.find(u8, raw, "192.0.2.1") == null);
+    try std.testing.expect(std.mem.find(u8, raw, "m.call") == null);
+
+    try env.shareKeysWithBob(io, allocator);
+    var decrypted = try env.bob_client.decryptRoomEvent(allocator, room_id, .{ .bytes = raw });
+    defer decrypted.deinit(allocator);
+    const call = (try calls.Call.parse(try matrix.Event.fromValue(decrypted.event))).?;
+    try std.testing.expectEqualStrings("c1", call.call_id);
+    try std.testing.expectEqualStrings("v=0 192.0.2.1", call.body.invite.offer.sdp);
+}
+
 test "decryption takes m.relates_to from the cleartext content only" {
     const allocator = std.testing.allocator;
     const io = std.testing.io;

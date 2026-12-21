@@ -1,4 +1,4 @@
-//! Matrix v1.19 call signaling: the `m.call.*` events. The SDK has no WebRTC stack, call state
+//! Matrix v1.19 call signaling: the `m.call.*` events and TURN server credentials. The SDK has no WebRTC stack, call state
 //! machine or timer, and does not parse SDP or ICE candidates.
 //!
 //! Session descriptions and candidates reveal network addresses. Do not log them. The `format` methods
@@ -7,8 +7,14 @@
 //! `Call` and its views borrow the decoded event and allocate nothing. Timestamps and IDs in an event
 //! come from the sender and are not to be trusted.
 const std = @import("std");
+const endpoint = @import("endpoint.zig");
 const Event = @import("Event.zig");
+const HttpClient = @import("HttpClient.zig");
+const json = @import("json.zig");
+const rooms = @import("rooms.zig");
+const secret = @import("secret.zig");
 const send = @import("send.zig");
+const Session = @import("auth.zig").Session;
 const UserId = @import("UserId.zig");
 const Value = std.json.Value;
 
@@ -445,12 +451,107 @@ pub fn newId(io: std.Io) [32]u8 {
     return send.newTransactionId(io);
 }
 
+pub const default_max_body_bytes: usize = 64 * 1024;
+
+pub const Options = struct {
+    max_body_bytes: usize = default_max_body_bytes,
+    timeout: std.Io.Timeout = HttpClient.default_timeout,
+};
+
+pub const Failure = rooms.Failure;
+pub const Error = endpoint.Error;
+
+/// Owns short-lived credentials. `deinit` zeroes them.
+pub const TurnServer = struct {
+    username: []u8,
+    password: []u8,
+    /// `turn:` and `turns:` URIs.
+    uris: []const []u8,
+    ttl_seconds: u64,
+
+    pub fn deinit(self: *TurnServer, allocator: std.mem.Allocator) void {
+        secret.freeSecret(allocator, self.username);
+        secret.freeSecret(allocator, self.password);
+        for (self.uris) |turn_uri| secret.freeSecret(allocator, turn_uri);
+        allocator.free(self.uris);
+        self.* = undefined;
+    }
+
+    pub fn format(self: TurnServer, w: *std.Io.Writer) std.Io.Writer.Error!void {
+        try w.print("TurnServer{{ ttl_seconds={d}, [REDACTED] }}", .{self.ttl_seconds});
+    }
+};
+
+pub const TurnOutcome = union(enum) {
+    server: TurnServer,
+    /// The homeserver offers no TURN server.
+    unconfigured,
+    failed: Failure,
+
+    pub fn deinit(self: *TurnOutcome, allocator: std.mem.Allocator) void {
+        switch (self.*) {
+            .server => |*server| server.deinit(allocator),
+            .failed => |*reason| reason.deinit(),
+            .unconfigured => {},
+        }
+        self.* = undefined;
+    }
+};
+
+/// `GET /_matrix/client/v3/voip/turnServer`. Never retries or follows redirects. Zeroes the temporary
+/// buffers that held the credentials or the access token. Caller owns the returned outcome and must
+/// call `deinit`.
+pub fn getTurnServer(client: *HttpClient, allocator: std.mem.Allocator, session: Session, options: Options) Error!TurnOutcome {
+    var zeroing: secret.ZeroingAllocator = .{ .child = allocator };
+    const temporary = zeroing.allocator();
+    var result = try endpoint.send(Failure, client, allocator, session, .get, "/_matrix/client/v3/voip/turnServer", "", .{
+        .max_body_bytes = options.max_body_bytes,
+        .timeout = options.timeout,
+        .response_allocator = temporary,
+    });
+    const response = switch (result) {
+        .ok => |*response| response,
+        .failed => |reason| return .{ .failed = reason },
+    };
+    defer response.deinit(temporary);
+    const doc = json.parse(Value, temporary, response.body) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return .{ .failed = .invalid_response },
+    };
+    defer doc.deinit();
+    if (doc.value != .object) return .{ .failed = .invalid_response };
+    // Synapse answers an empty object when it has no TURN server.
+    if (doc.value.object.count() == 0) return .unconfigured;
+    const username = stringField(doc.value, "username") orelse return .{ .failed = .invalid_response };
+    const password = stringField(doc.value, "password") orelse return .{ .failed = .invalid_response };
+    const ttl = unsignedField(doc.value, "ttl") orelse return .{ .failed = .invalid_response };
+    const list = doc.value.object.get("uris") orelse return .{ .failed = .invalid_response };
+    if (list != .array) return .{ .failed = .invalid_response };
+    for (list.array.items) |item| if (item != .string) return .{ .failed = .invalid_response };
+
+    const owned_username = try allocator.dupe(u8, username);
+    errdefer secret.freeSecret(allocator, owned_username);
+    const owned_password = try allocator.dupe(u8, password);
+    errdefer secret.freeSecret(allocator, owned_password);
+    const uris = try allocator.alloc([]u8, list.array.items.len);
+    var copied: usize = 0;
+    errdefer {
+        for (uris[0..copied]) |turn_uri| secret.freeSecret(allocator, turn_uri);
+        allocator.free(uris);
+    }
+    for (uris, list.array.items) |*copy, item| {
+        copy.* = try allocator.dupe(u8, item.string);
+        copied += 1;
+    }
+    return .{ .server = .{ .username = owned_username, .password = owned_password, .uris = uris, .ttl_seconds = ttl } };
+}
+
 test "fuzz call events" {
     try std.testing.fuzz({}, struct {
         fn run(_: void, smith: *std.testing.Smith) !void {
             var bytes: [1024]u8 = undefined;
             const input = bytes[0..smith.slice(&bytes)];
-            const doc = @import("json.zig").parse(Value, std.testing.allocator, input) catch return;
+            const doc = json.parse(Value, std.testing.allocator, input) catch return;
             defer doc.deinit();
             const event = Event.fromValue(doc.value) catch return;
             const call = (Call.parse(event) catch return) orelse return;

@@ -46,6 +46,8 @@ pub const Method = enum { get, post, put, delete };
 pub const Options = struct {
     max_body_bytes: usize,
     timeout: std.Io.Timeout,
+    /// For the response, when it must be zeroed. Failures always use the main allocator.
+    response_allocator: ?std.mem.Allocator = null,
 };
 
 pub const Error = error{ Canceled, ConcurrencyUnavailable, OutOfMemory };
@@ -59,7 +61,8 @@ pub fn Result(comptime Failure: type) type {
 }
 
 /// One authenticated request without retries or redirects. `path` is already percent-encoded.
-/// `get` and `delete` send no body. The response is allocated with `allocator`.
+/// `get` and `delete` send no body. A successful response is freed with `options.response_allocator`,
+/// or with `allocator` without one.
 pub fn send(
     comptime Failure: type,
     client: *HttpClient,
@@ -88,16 +91,17 @@ pub fn send(
         .headers = headers,
         .credential_policy = credentialPolicy(session.scheme_policy),
     };
+    const response_allocator = options.response_allocator orelse allocator;
     var response = (switch (method) {
-        .get => client.get(allocator, target, .{
+        .get => client.get(response_allocator, target, .{
             .max_body_bytes = options.max_body_bytes,
             .timeout = options.timeout,
             .headers = headers,
             .credential_policy = post_options.credential_policy,
         }),
-        .post => client.post(allocator, target, body, post_options),
-        .put => client.put(allocator, target, body, post_options),
-        .delete => client.delete(allocator, target, post_options),
+        .post => client.post(response_allocator, target, body, post_options),
+        .put => client.put(response_allocator, target, body, post_options),
+        .delete => client.delete(response_allocator, target, post_options),
     }) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         error.Canceled => return error.Canceled,
@@ -106,7 +110,7 @@ pub fn send(
         else => return .{ .failed = .{ .transport = transport_error.map(err) } },
     };
     if (response.status == 200) return .{ .ok = response };
-    defer response.deinit(allocator);
+    defer response.deinit(response_allocator);
     return .{ .failed = try transport_error.statusFailure(Failure, allocator, response) };
 }
 

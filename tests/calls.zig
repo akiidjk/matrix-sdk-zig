@@ -236,3 +236,147 @@ test "encoding cleans up after every allocation failure" {
         }
     }.run, .{});
 }
+
+const TestServer = @import("support/TestServer.zig");
+const token = "synthetic-token";
+const turn_path = "/_matrix/client/v3/voip/turnServer";
+const turn_body = "{\"username\":\"1:@alice:x\",\"password\":\"synthetic-turn-password\",\"uris\":[\"turn:192.0.2.1:3478?transport=udp\",\"turns:turn.example.org\"],\"ttl\":86400}";
+
+fn handle(_: std.Io, target: []const u8, w: *std.Io.Writer, state: *TestServer) !bool {
+    if (!std.mem.eql(u8, state.lastMethod(), "GET")) return error.UnexpectedMethod;
+    if (!std.mem.eql(u8, state.lastHeader("authorization") orelse "", "Bearer " ++ token)) return error.MissingToken;
+    if (std.mem.startsWith(u8, target, "/none")) return TestServer.replyJson(w, "200 OK", "{}");
+    if (std.mem.startsWith(u8, target, "/forbidden")) return TestServer.replyJson(w, "403 Forbidden", "{\"errcode\":\"M_FORBIDDEN\",\"error\":\"No\"}");
+    if (std.mem.startsWith(u8, target, "/partial")) return TestServer.replyJson(w, "200 OK", "{\"username\":\"u\",\"password\":\"p\",\"ttl\":1}");
+    if (std.mem.startsWith(u8, target, "/nouris")) return TestServer.replyJson(w, "200 OK", "{\"username\":\"u\",\"password\":\"p\",\"ttl\":1,\"uris\":\"turn:x\"}");
+    if (std.mem.startsWith(u8, target, "/ttl")) return TestServer.replyJson(w, "200 OK", "{\"username\":\"u\",\"password\":\"p\",\"ttl\":-1,\"uris\":[]}");
+    if (std.mem.startsWith(u8, target, "/redirect")) {
+        try w.writeAll("HTTP/1.1 302 Found\r\nLocation: /elsewhere\r\nContent-Length: 0\r\n\r\n");
+        return true;
+    }
+    if (std.mem.startsWith(u8, target, "/stall")) {
+        state.stall();
+        return false;
+    }
+    return TestServer.replyJson(w, "200 OK", turn_body);
+}
+
+const Fixture = struct {
+    server: TestServer,
+    client: matrix.HttpClient,
+    session: matrix.auth.Session,
+
+    fn init(self: *Fixture) !void {
+        try self.server.start(std.testing.io, handle);
+        errdefer self.server.deinit();
+        self.client = .init(gpa, std.testing.io);
+        errdefer self.client.deinit();
+        self.session = try self.newSession("");
+    }
+
+    fn deinit(self: *Fixture) void {
+        self.session.deinit(gpa);
+        self.client.deinit();
+        self.server.deinit();
+    }
+
+    fn newSession(self: *Fixture, prefix: []const u8) !matrix.auth.Session {
+        var buf: [128]u8 = undefined;
+        return .init(gpa, .{
+            .base_url = try self.server.url(&buf, prefix),
+            .scheme_policy = .allow_loopback_http,
+            .user_id = "@alice:x",
+            .access_token = token,
+        });
+    }
+
+    fn usePath(self: *Fixture, prefix: []const u8) !void {
+        const session = try self.newSession(prefix);
+        self.session.deinit(gpa);
+        self.session = session;
+    }
+};
+
+test "getTurnServer returns owned, redacted credentials" {
+    var fixture: Fixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    var outcome = try calls.getTurnServer(&fixture.client, gpa, fixture.session, .{});
+    defer outcome.deinit(gpa);
+    try std.testing.expectEqualStrings(turn_path, fixture.server.lastTarget());
+    const server = outcome.server;
+    try std.testing.expectEqualStrings("1:@alice:x", server.username);
+    try std.testing.expectEqualStrings("synthetic-turn-password", server.password);
+    try std.testing.expectEqual(2, server.uris.len);
+    try std.testing.expectEqualStrings("turns:turn.example.org", server.uris[1]);
+    try std.testing.expectEqual(86400, server.ttl_seconds);
+    var out: std.Io.Writer.Allocating = .init(gpa);
+    defer out.deinit();
+    try out.writer.print("{f}", .{server});
+    for ([_][]const u8{ "synthetic-turn-password", "@alice", "192.0.2.1" }) |secret|
+        try std.testing.expect(std.mem.indexOf(u8, out.written(), secret) == null);
+}
+
+test "getTurnServer leaves no copy of the credentials in freed memory" {
+    var fixture: Fixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const memory = try gpa.alloc(u8, 1024 * 1024);
+    defer gpa.free(memory);
+    @memset(memory, 0);
+    var fixed = std.heap.FixedBufferAllocator.init(memory);
+    var outcome = try calls.getTurnServer(&fixture.client, fixed.allocator(), fixture.session, .{});
+    try std.testing.expect(std.mem.indexOf(u8, memory, "synthetic-turn-password") != null);
+    outcome.deinit(fixed.allocator());
+    try std.testing.expect(std.mem.indexOf(u8, memory, "synthetic-turn-password") == null);
+}
+
+test "getTurnServer tells an unconfigured server from failures" {
+    var fixture: Fixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    try fixture.usePath("/none");
+    var none = try calls.getTurnServer(&fixture.client, gpa, fixture.session, .{});
+    defer none.deinit(gpa);
+    try std.testing.expect(none == .unconfigured);
+    const Failed = struct { []const u8, std.meta.Tag(calls.Failure) };
+    for ([_]Failed{
+        .{ "/forbidden", .matrix_error },
+        .{ "/partial", .invalid_response },
+        .{ "/nouris", .invalid_response },
+        .{ "/ttl", .invalid_response },
+        .{ "/redirect", .http_status },
+    }) |case| {
+        try fixture.usePath(case[0]);
+        var outcome = try calls.getTurnServer(&fixture.client, gpa, fixture.session, .{});
+        defer outcome.deinit(gpa);
+        try std.testing.expectEqual(case[1], std.meta.activeTag(outcome.failed));
+    }
+    try std.testing.expectEqual(6, fixture.server.requests.load(.acquire));
+
+    try fixture.usePath("/stall");
+    var timed = try calls.getTurnServer(&fixture.client, gpa, fixture.session, .{
+        .timeout = .{ .duration = .{ .raw = .fromMilliseconds(150), .clock = .awake } },
+    });
+    defer timed.deinit(gpa);
+    try std.testing.expectEqual(.timeout, timed.failed.transport);
+    try fixture.server.releaseStall();
+    var future = try std.testing.io.concurrent(calls.getTurnServer, .{ &fixture.client, gpa, fixture.session, calls.Options{} });
+    try fixture.server.expectCanceledAfterStall(&future, gpa);
+    try fixture.server.releaseStall();
+}
+
+test "getTurnServer cleans up after every allocation failure" {
+    var fixture: Fixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    for ([_][]const u8{ "", "/none", "/forbidden" }) |prefix| {
+        try fixture.usePath(prefix);
+        try oom.sweep(struct {
+            fn run(allocator: std.mem.Allocator, target: *Fixture) !void {
+                var outcome = try calls.getTurnServer(&target.client, allocator, target.session, .{});
+                outcome.deinit(allocator);
+            }
+        }.run, .{&fixture});
+    }
+}

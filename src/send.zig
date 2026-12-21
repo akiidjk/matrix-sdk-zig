@@ -1,6 +1,7 @@
-//! Matrix v1.19 `PUT /_matrix/client/v3/rooms/{roomId}/send/m.room.message/{txnId}`,
+//! Matrix v1.19 `PUT /_matrix/client/v3/rooms/{roomId}/send/{eventType}/{txnId}` for messages and calls,
 //! guarded by `GET /_matrix/client/v3/rooms/{roomId}/state/m.room.encryption/`.
 const std = @import("std");
+const calls = @import("calls.zig");
 const endpoint = @import("endpoint.zig");
 const HttpClient = @import("HttpClient.zig");
 const identifiers = @import("identifiers.zig");
@@ -34,6 +35,14 @@ pub const MediaMessage = struct {
     transaction_id: []const u8,
     /// Must pass `MediaContent.validate`, with a plain source and no encrypted thumbnail.
     content: media_events.MediaContent,
+};
+
+/// Slices are borrowed for the duration of the call.
+pub const CallMessage = struct {
+    room_id: []const u8,
+    /// As in `TextMessage`.
+    transaction_id: []const u8,
+    content: calls.Content,
 };
 
 pub const Options = struct {
@@ -148,7 +157,7 @@ pub fn sendText(
     };
     const content = try std.json.Stringify.valueAlloc(allocator, .{ .msgtype = msgtype, .body = message.body }, .{});
     defer allocator.free(content);
-    return sendContent(client, allocator, message.room_id, message.transaction_id, content, options);
+    return sendContent(client, allocator, message_path, message.room_id, message.transaction_id, content, options);
 }
 
 /// Sends one unencrypted media message, such as `m.image`, that refers to media uploaded with
@@ -169,7 +178,30 @@ pub fn sendMedia(
         error.InvalidMediaEvent => return .{ .failed = .invalid_request },
     };
     defer allocator.free(content);
-    return sendContent(client, allocator, message.room_id, message.transaction_id, content, options);
+    return sendContent(client, allocator, message_path, message.room_id, message.transaction_id, content, options);
+}
+
+/// Sends one call event, such as `m.call.invite`. Has the contract of `sendText`, including its
+/// refusal of encrypted rooms: there, pass `calls.toJsonAlloc` to
+/// `matrix_crypto.Client.sendEncryptedEvent`.
+pub fn sendCall(
+    client: *SyncClient,
+    allocator: std.mem.Allocator,
+    message: CallMessage,
+    options: Options,
+) Error!Outcome {
+    if (!isValid(.{ .room_id = message.room_id, .transaction_id = message.transaction_id, .body = "" }))
+        return .{ .failed = .invalid_request };
+    const content = calls.toJsonAlloc(allocator, message.content) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.InvalidCall => return .{ .failed = .invalid_request },
+    };
+    defer allocator.free(content);
+    // The types hold only unreserved characters.
+    const path = switch (message.content.message) {
+        inline else => |_, tag| "/send/m.call." ++ @tagName(tag) ++ "/",
+    };
+    return sendContent(client, allocator, path, message.room_id, message.transaction_id, content, options);
 }
 
 fn hasKeys(content: media_events.MediaContent) bool {
@@ -179,11 +211,14 @@ fn hasKeys(content: media_events.MediaContent) bool {
     return source == .encrypted;
 }
 
-/// Sends validated, serialized `m.room.message` content if neither the store nor the server knows the
-/// room as encrypted.
+const message_path = "/send/m.room.message/";
+
+/// Sends validated, serialized content to `send_path`, `/send/{eventType}/`, if neither the store nor
+/// the server knows the room as encrypted.
 fn sendContent(
     client: *SyncClient,
     allocator: std.mem.Allocator,
+    send_path: []const u8,
     room_id: []const u8,
     transaction_id: []const u8,
     content: []const u8,
@@ -216,7 +251,7 @@ fn sendContent(
     // A concurrent sync may have learned more during the check.
     if (try storeRefusal(client, room_id)) |reason| return .{ .failed = reason };
 
-    const target = try roomUrl(allocator, rooms_url, room_id, "/send/m.room.message/", transaction_id);
+    const target = try roomUrl(allocator, rooms_url, room_id, send_path, transaction_id);
     defer allocator.free(target);
     var response = client.http.put(allocator, target, content, .{
         .content_type = HttpClient.json_content_type,
