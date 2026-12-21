@@ -1,4 +1,4 @@
-//! Takes alice and bob through membership, moderation, knocking, Spaces and restricted joins on the
+//! Takes alice and bob through membership, moderation, creator privileges, knocking, Spaces and restricted joins on the
 //! disposable Synapse started by `infra/synapse/check.sh`, in room versions 11 and 12.
 //! Every SDK call allocates from one arena per scenario, which is freed at its end.
 const std = @import("std");
@@ -36,7 +36,7 @@ pub fn main(init: std.process.Init) !void {
     defer bob.deinit();
 
     for ([_][]const u8{ "11", "12" }) |version| {
-        inline for (.{ moderation, knocking, spaces, restricted }) |scenario| {
+        inline for (.{ moderation, creatorPower, knocking, spaces, restricted }) |scenario| {
             var arena: std.heap.ArenaAllocator = .init(init.gpa);
             defer arena.deinit();
             const run: Run = .{ .a = arena.allocator(), .alice = &alice, .bob = &bob, .version = version };
@@ -402,6 +402,7 @@ fn spaces(run: Run) !void {
     try run.link(space, last, "c", false);
     try run.link(subspace, deep, "a", false);
     try run.expectHierarchyMatchesWalk(space, &.{ space, child, subspace, deep, last }, .{});
+    try pagedHierarchy(run, space, &.{ space, child, subspace, deep, last });
     try run.expectHierarchyMatchesWalk(space, &.{ space, child, subspace, last }, .{ .max_depth = 1 });
     try run.expectHierarchyMatchesWalk(space, &.{ space, child }, .{ .suggested_only = true });
     // Bob sees only the rooms he could join: the public spaces, not the private rooms below them.
@@ -484,4 +485,59 @@ fn restricted(run: Run) !void {
         if (left != .done) return error.LeaveFailed;
     }
     try run.expectJoinRefused(run.bob, child);
+}
+
+fn creatorPower(run: Run) !void {
+    const v12 = std.mem.eql(u8, run.version, "12");
+    const room = try run.create(.{
+        .preset = .private_chat,
+        .power_level_content_override = if (v12)
+            \\{"users":{"@bob:matrix.test":100}}
+        else
+            \\{"users":{"@alice:matrix.test":100,"@bob:matrix.test":100}}
+        ,
+    });
+    try run.invite(room);
+    try run.join(run.bob, room);
+    try run.syncMember(run.alice, room, bob_id, .join);
+    const target = try matrix.UserId.parse(bob_id);
+    const stored = run.alice.syncer.store.room(room).?;
+    const event = try stored.stateEvent("m.room.power_levels", "").?.decode(run.a);
+    const levels = try ce.PowerLevels.parse(event.value, ce.RoomVersion.parse(run.version));
+    try std.testing.expectEqual(100, levels.userLevel(bob_id));
+    try expectDecision(if (v12) .allowed else .denied, try run.predict(run.alice, room, alice_id, .{ .kick = target }));
+    const result = try rooms.kick(run.alice.http, run.a, run.alice.session, .{ .room_id = room, .user_id = bob_id }, options);
+    if (v12) {
+        try std.testing.expect(result == .done);
+    } else {
+        try expectRefused(result, 403, "M_FORBIDDEN");
+    }
+}
+
+fn pagedHierarchy(run: Run, space: []const u8, expected: []const []const u8) !void {
+    var request: spaces_api.HierarchyRequest = .{ .room_id = space, .limit = 2 };
+    var seen: usize = 0;
+    for (0..expected.len + 1) |page_index| {
+        const out = try spaces_api.hierarchy(run.alice.http, run.a, run.alice.session, request, .{ .timeout = timeout });
+        if (out != .page) return error.HierarchyFailed;
+        try std.testing.expectEqual(0, out.page.malformed_rooms);
+        try std.testing.expect(out.page.rooms.len <= 2);
+        for (out.page.rooms) |room| {
+            try std.testing.expect(seen < expected.len);
+            try std.testing.expectEqualStrings(expected[seen], room.room_id.bytes);
+            if (seen == 0) {
+                try std.testing.expect(room.isSpace());
+                try std.testing.expectEqual(.public, room.join_rule);
+                try std.testing.expectEqual(3, room.children.len);
+                try std.testing.expectEqualStrings(expected[1], room.children[0].room_id.bytes);
+            }
+            seen += 1;
+        }
+        request.from = out.page.next_batch orelse {
+            try std.testing.expect(page_index > 0);
+            try std.testing.expectEqual(expected.len, seen);
+            return;
+        };
+    }
+    return error.HierarchyDidNotTerminate;
 }
