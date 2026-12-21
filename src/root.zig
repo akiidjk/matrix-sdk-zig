@@ -37,6 +37,7 @@ pub const community_events = @import("community_events.zig");
 pub const spaces = @import("spaces.zig");
 pub const permissions = @import("permissions.zig");
 pub const search = @import("search.zig");
+pub const push_rules = @import("push_rules.zig");
 pub const media = @import("media.zig");
 const json = @import("json.zig");
 pub const JsonError = json.Error;
