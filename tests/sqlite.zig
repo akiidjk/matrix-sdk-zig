@@ -1032,3 +1032,36 @@ fn joinEvents(comptime events: []const []const u8) []const u8 {
     for (events[1..]) |event| joined = joined ++ "," ++ event;
     return joined;
 }
+
+test "reopening reflects demotion and ban in room permissions" {
+    const fixtures = space_rooms;
+    const actor = "@mod:x";
+    const target = "@guest:x";
+    const levels = comptime fixtures.event("m.room.power_levels", "", alice.user_id, "1", "{\"users\":{\"@mod:x\":50}}");
+    const initial = comptime fixtures.batch("p1", "join", &.{fixtures.room("!room:x", &.{
+        fixtures.room_create,                                                            levels,
+        fixtures.event("m.room.member", actor, actor, "1", "{\"membership\":\"join\"}"), fixtures.event("m.room.member", target, target, "1", "{\"membership\":\"join\"}"),
+    })});
+    const demotion = comptime fixtures.batch("p2", "join", &.{fixtures.room("!room:x", &.{
+        fixtures.event("m.room.power_levels", "", alice.user_id, "2", "{\"users\":{}}"),
+    })});
+    const ban = comptime fixtures.batch("p3", "join", &.{fixtures.room("!room:x", &.{
+        fixtures.event("m.room.member", target, alice.user_id, "3", "{\"membership\":\"ban\"}"),
+    })});
+    var database = try Database.init();
+    defer database.deinit();
+    const own = try matrix.UserId.parse(alice.user_id);
+    const mod = try matrix.UserId.parse(actor);
+    const guest = try matrix.UserId.parse(target);
+    for ([_][]const u8{ initial, demotion, ban }, 0..) |body, i| {
+        try database.fill(&.{body});
+        var db = try database.open();
+        defer db.close();
+        var loaded = try db.load(allocator);
+        defer loaded.deinit();
+        const room = loaded.room("!room:x").?;
+        const Decision = matrix.permissions.Decision;
+        try std.testing.expectEqual(if (i == 0) Decision.allowed else Decision.denied, try matrix.permissions.check(allocator, room, own, mod, .{ .kick = guest }));
+        try std.testing.expectEqual(if (i == 2) Decision.denied else Decision.allowed, try matrix.permissions.check(allocator, room, own, guest, .{ .send_message = "m.room.message" }));
+    }
+}
