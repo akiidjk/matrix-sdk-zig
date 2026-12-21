@@ -110,6 +110,12 @@ pub const Members = struct {
 
     const MembersDoc = struct { chunk: []const sync.RawEvent };
 
+    pub fn deinit(self: *Members, allocator: std.mem.Allocator) void {
+        self.doc.deinit();
+        allocator.free(self.body);
+        self.* = undefined;
+    }
+
     /// `m.room.member` events, undecoded until `RawEvent.decode`. Valid until `deinit`.
     pub fn events(self: *const Members) []const sync.RawEvent {
         return self.doc.value.chunk;
@@ -122,10 +128,7 @@ pub const MembersOutcome = union(enum) {
 
     pub fn deinit(self: *MembersOutcome, allocator: std.mem.Allocator) void {
         switch (self.*) {
-            .members => |*found| {
-                found.doc.deinit();
-                allocator.free(found.body);
-            },
+            .members => |*found| found.deinit(allocator),
             .failed => |*reason| reason.deinit(),
         }
         self.* = undefined;
@@ -337,9 +340,13 @@ pub fn members(client: *HttpClient, allocator: std.mem.Allocator, session: Sessi
         .failed => |reason| return .{ .failed = reason },
     };
     errdefer response.deinit(allocator);
-    const doc = try parse(Members.MembersDoc, allocator, response.body) orelse {
-        response.deinit(allocator);
-        return .{ .failed = .invalid_response };
+    // Like sync, so that a malformed event, such as one with duplicate keys, stays isolated in its `RawEvent`.
+    const doc = std.json.parseFromSlice(Members.MembersDoc, allocator, response.body, .{ .ignore_unknown_fields = true }) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => {
+            response.deinit(allocator);
+            return .{ .failed = .invalid_response };
+        },
     };
     const body = response.body;
     response.body = &.{}; // Now owned by the outcome.
@@ -363,8 +370,9 @@ fn writeMembersPath(w: *std.Io.Writer, request: MembersRequest) std.Io.Writer.Er
 
 pub const StateRequest = struct {
     room_id: []const u8,
-    /// Nonempty.
+    /// Nonempty UTF-8 without NUL, and not `.` or `..`.
     event_type: []const u8,
+    /// UTF-8 without NUL, and not `.` or `..`. Empty for the usual single state event.
     state_key: []const u8 = "",
 };
 
@@ -392,8 +400,9 @@ pub fn getState(client: *HttpClient, allocator: std.mem.Allocator, session: Sess
 
 pub const PutStateRequest = struct {
     room_id: []const u8,
-    /// Nonempty.
+    /// As `StateRequest.event_type`.
     event_type: []const u8,
+    /// As `StateRequest.state_key`.
     state_key: []const u8 = "",
     /// A JSON object, sent unchanged.
     content: []const u8,
@@ -420,7 +429,13 @@ pub fn putState(client: *HttpClient, allocator: std.mem.Allocator, session: Sess
 }
 
 fn isValidState(room_id: []const u8, event_type: []const u8, state_key: []const u8) bool {
-    return isRoomId(room_id) and event_type.len != 0 and isText(event_type) and isText(state_key);
+    return isRoomId(room_id) and event_type.len != 0 and isSegment(event_type) and isSegment(state_key);
+}
+
+/// UTF-8 without NUL, and not `.` or `..`, which proxies remove from paths even when percent-encoded.
+fn isSegment(segment: []const u8) bool {
+    if (std.mem.findScalar(u8, segment, 0) != null) return false;
+    return !std.mem.eql(u8, segment, ".") and !std.mem.eql(u8, segment, "..") and std.unicode.utf8ValidateSlice(segment);
 }
 
 /// The state key is left out when empty, as the specification allows.

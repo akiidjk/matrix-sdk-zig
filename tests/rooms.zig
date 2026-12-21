@@ -10,6 +10,9 @@ const room_id = "!r/a:example.org";
 const room_path = api ++ "rooms/%21r%2Fa%3Aexample.org";
 const default_body = "{\"room_id\":\"!new:example.org\",\"filter_id\":\"66 6\",\"event_id\":\"$new:example.org\",\"chunk\":[{\"type\":\"m.room.member\",\"state_key\":\"@b:x\"}]}";
 
+/// A member event with a duplicate key next to a valid one.
+const dupes_body = "{\"chunk\":[{\"type\":\"m.room.member\",\"state_key\":\"@a:x\",\"state_key\":\"@c:x\"},{\"type\":\"m.room.member\",\"state_key\":\"@b:x\"}]}";
+
 /// The first path segment selects a failure.
 fn handle(_: std.Io, target: []const u8, w: *std.Io.Writer, state: *TestServer) !bool {
     if (!std.mem.eql(u8, state.lastHeader("authorization") orelse "", "Bearer " ++ token))
@@ -29,6 +32,7 @@ fn handle(_: std.Io, target: []const u8, w: *std.Io.Writer, state: *TestServer) 
     if (std.mem.startsWith(u8, target, "/wrong-type")) return TestServer.replyJson(w, "200 OK", "{\"room_id\":[33],\"filter_id\":7,\"event_id\":[1],\"chunk\":7}");
     if (std.mem.startsWith(u8, target, "/wrong-id")) return TestServer.replyJson(w, "200 OK", "{\"room_id\":\"#a:x\",\"filter_id\":\"{}\",\"event_id\":\"x\",\"chunk\":{}}");
     if (std.mem.startsWith(u8, target, "/long")) return TestServer.replyJson(w, "200 OK", "{\"extra\":\"" ++ @as([200]u8, @splat('x')) ++ "\"}");
+    if (std.mem.startsWith(u8, target, "/dupes")) return TestServer.replyJson(w, "200 OK", dupes_body);
     if (std.mem.startsWith(u8, target, "/drop")) return false;
     if (std.mem.startsWith(u8, target, "/redirect")) {
         try w.writeAll("HTTP/1.1 307 Temporary Redirect\r\nLocation: /elsewhere\r\nContent-Length: 0\r\n\r\n");
@@ -329,6 +333,19 @@ test "members sends only the chosen filters and keeps the events undecoded" {
     try fixture.expectRequest("GET", room_path ++ "/members?not_membership=leave", "");
 }
 
+test "members keeps a member with duplicate keys apart from its siblings" {
+    const allocator = std.testing.allocator;
+    var fixture: Fixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    try fixture.usePath("/dupes");
+
+    var listed = try rooms.members(&fixture.client, allocator, fixture.session, .{ .room_id = room_id }, .{});
+    defer listed.deinit(allocator);
+    try std.testing.expectEqual(2, listed.members.events().len);
+    try std.testing.expectEqualStrings("{\"type\":\"m.room.member\",\"state_key\":\"@b:x\"}", listed.members.events()[1].bytes);
+}
+
 test "state is read and written under an encoded type and state key" {
     const allocator = std.testing.allocator;
     var fixture: Fixture = undefined;
@@ -472,6 +489,12 @@ test "invalid requests and sessions are refused before connecting" {
         .{ .room_id = room_id, .event_type = "" },
         .{ .room_id = room_id, .event_type = "\xff" },
         .{ .room_id = room_id, .event_type = "t", .state_key = "\xff" },
+        .{ .room_id = room_id, .event_type = "." },
+        .{ .room_id = room_id, .event_type = ".." },
+        .{ .room_id = room_id, .event_type = "a\x00" },
+        .{ .room_id = room_id, .event_type = "t", .state_key = "." },
+        .{ .room_id = room_id, .event_type = "t", .state_key = ".." },
+        .{ .room_id = room_id, .event_type = "t", .state_key = "a\x00" },
     }) |invalid| try expectRefused(allocator, rooms.getState(http, allocator, session, invalid, .{}));
     for ([_]rooms.PutStateRequest{
         .{ .room_id = "", .event_type = "t", .content = "{}" },
@@ -480,6 +503,12 @@ test "invalid requests and sessions are refused before connecting" {
         .{ .room_id = room_id, .event_type = "t", .content = "" },
         .{ .room_id = room_id, .event_type = "t", .content = "[]" },
         .{ .room_id = room_id, .event_type = "t", .content = "{} {}" },
+        .{ .room_id = room_id, .event_type = ".", .content = "{}" },
+        .{ .room_id = room_id, .event_type = "..", .content = "{}" },
+        .{ .room_id = room_id, .event_type = "a\x00", .content = "{}" },
+        .{ .room_id = room_id, .event_type = "t", .state_key = ".", .content = "{}" },
+        .{ .room_id = room_id, .event_type = "t", .state_key = "..", .content = "{}" },
+        .{ .room_id = room_id, .event_type = "t", .state_key = "a\x00", .content = "{}" },
     }) |invalid| try expectRefused(allocator, rooms.putState(http, allocator, session, invalid, .{}));
     try expectRefused(allocator, rooms.leave(http, allocator, session, "#a:x", null, .{}));
     try expectRefused(allocator, rooms.leave(http, allocator, session, room_id, "\xff", .{}));
@@ -580,6 +609,19 @@ test "requests clean up after every allocation failure" {
             written.deinit(allocator);
             var joined = try rooms.join(&target.client, allocator, target.session, .{ .room = "#a:x", .via = &.{"x"}, .reason = "r" }, .{});
             joined.deinit(allocator);
+        }
+    }.run, .{&fixture});
+}
+
+test "members cleans up after every allocation failure with duplicate keys" {
+    var fixture: Fixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    try fixture.usePath("/dupes");
+    try oom.sweep(struct {
+        fn run(allocator: std.mem.Allocator, target: *Fixture) !void {
+            var listed = try rooms.members(&target.client, allocator, target.session, .{ .room_id = room_id }, .{});
+            listed.deinit(allocator);
         }
     }.run, .{&fixture});
 }
