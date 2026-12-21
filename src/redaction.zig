@@ -44,13 +44,21 @@ pub fn apply(arena: Allocator, event: RawEvent, redaction: RawEvent, version: ?u
     const fields = try parse(Object, arena, event) orelse return null;
     const kind = try string(arena, fields, "type") orelse return null;
     const content = try retainedContent(arena, kind, fields, version orelse newest_version);
-    const result = try render(arena, fields, content, redaction.bytes, version);
-    // Hostile content of the redaction must not make the state event undecodable.
-    _ = json.parse(std.json.Value, arena, result.bytes) catch |err| switch (err) {
+    const marker = if (try isDecodableMarker(arena, redaction)) redaction.bytes else "{}";
+    return try render(arena, fields, content, marker, version);
+}
+
+/// Hostile content of the redaction must not make the state event undecodable.
+/// Checked at its final depth, without the retained fields, which can be undecodable on their own.
+fn isDecodableMarker(arena: Allocator, redaction: RawEvent) Error!bool {
+    const wrapped = try std.mem.concat(arena, u8, &.{ "{\"unsigned\":{\"redacted_because\":", redaction.bytes, "}}" });
+    // An empty struct checks nesting and duplicate keys without building a tree.
+    const checked = json.parse(struct {}, arena, wrapped) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
-        else => return try render(arena, fields, content, "{}", version),
+        else => return false,
     };
-    return result;
+    checked.deinit();
+    return true;
 }
 
 fn render(arena: Allocator, fields: Object, content: []const u8, redacted_because: []const u8, version: ?u8) Error!RawEvent {

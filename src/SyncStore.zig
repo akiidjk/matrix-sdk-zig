@@ -431,11 +431,14 @@ const Stage = struct {
         for (writes.items) |write| {
             if (std.mem.eql(u8, write.key.event_type, create_key.event_type) and write.key.state_key.len == 0) create = write.event;
         }
-        const version = try redaction.roomVersion(self.arena, create);
+        // `Changes` keeps `self.arena`, so temporary allocations go elsewhere.
+        var lookup = std.heap.ArenaAllocator.init(self.store.allocator);
+        defer lookup.deinit();
+        const version = try redaction.roomVersion(lookup.allocator(), create);
         var targets: std.array_hash_map.String(RawEvent) = .empty;
         for (redactions) |raw| {
-            const id = try redaction.target(self.arena, raw, version) orelse continue;
-            try targets.put(self.arena, id, raw);
+            const id = try redaction.target(lookup.allocator(), raw, version) orelse continue;
+            try targets.put(lookup.allocator(), id, raw);
         }
         if (targets.count() == 0) return;
 
@@ -456,12 +459,17 @@ const Stage = struct {
     }
 
     fn redacted(self: *Stage, raw: RawEvent, targets: std.array_hash_map.String(RawEvent), version: ?u8) !?RawEvent {
+        // Freed per event, so scanning a large room does not add up.
+        var scratch = std.heap.ArenaAllocator.init(self.store.allocator);
+        defer scratch.deinit();
         const Envelope = struct { event_id: json.String };
-        const envelope = std.json.parseFromSliceLeaky(Envelope, self.arena, raw.bytes, .{ .ignore_unknown_fields = true }) catch |err| switch (err) {
+        const envelope = std.json.parseFromSliceLeaky(Envelope, scratch.allocator(), raw.bytes, .{ .ignore_unknown_fields = true }) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             else => return null,
         };
-        return redaction.apply(self.arena, raw, targets.get(envelope.event_id.bytes) orelse return null, version);
+        const because = targets.get(envelope.event_id.bytes) orelse return null;
+        const event = try redaction.apply(scratch.allocator(), raw, because, version) orelse return null;
+        return .{ .bytes = try self.arena.dupe(u8, event.bytes) };
     }
 
     /// Copies writes for the store. The originals outlive the commit for `Changes`.

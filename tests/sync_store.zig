@@ -396,6 +396,128 @@ test "undecodable content neither blocks a redaction nor spoils its result" {
     try expectChild(&store, "$c2", false);
 }
 
+fn nested(comptime depth: usize) []const u8 {
+    return comptime &(@as([depth]u8, @splat('[')) ++ @as([depth]u8, @splat(']')));
+}
+
+fn redactedMarker(arena: std.mem.Allocator, event: matrix.sync.RawEvent) !std.json.ObjectMap {
+    // The standard parser has no nesting limit.
+    const value = try std.json.parseFromSliceLeaky(std.json.Value, arena, event.bytes, .{});
+    return value.object.get("unsigned").?.object.get("redacted_because").?.object;
+}
+
+test "deep retained content does not discard a valid redaction marker" {
+    const deep = comptime nested(200);
+    const deep_create = "{\"type\":\"m.room.create\",\"state_key\":\"\",\"event_id\":\"$create\",\"content\":{\"room_version\":\"11\",\"x\":" ++ deep ++ "}}";
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var store = SyncStore.init(std.testing.allocator);
+    defer store.deinit();
+    try step(&store, null, comptime joined("s1", "{\"state\":{\"events\":[" ++ deep_create ++ "]}}"));
+    try step(&store, "s1", comptime timelineOf("s2", redaction("$x", "$create")));
+    const event = store.room("!r").?.stateEvent("m.room.create", "").?;
+    try std.testing.expect(std.mem.containsAtLeast(u8, event.bytes, 1, deep));
+    const marker = try redactedMarker(arena.allocator(), event);
+    try std.testing.expectEqualStrings("$x", (marker.get("event_id") orelse return error.MarkerDropped).string);
+}
+
+test "a hostile redaction leaves an empty marker" {
+    // The reason sits four levels deep in the redacted event, whose limit is 128.
+    const cases = [_]struct { reason: []const u8, kept: bool }{
+        .{ .reason = nested(124), .kept = true },
+        .{ .reason = nested(125), .kept = false },
+        .{ .reason = nested(200), .kept = false },
+        .{ .reason = "{\"a\":1,\"a\":2}", .kept = false },
+        .{ .reason = "[{\"a\":1,\"\\u0061\":2}]", .kept = false },
+    };
+    const gpa = std.testing.allocator;
+    for (cases) |case| {
+        errdefer std.debug.print("reason: {s}\n", .{case.reason});
+        var arena = std.heap.ArenaAllocator.init(gpa);
+        defer arena.deinit();
+        var store = SyncStore.init(gpa);
+        defer store.deinit();
+        try step(&store, null, space);
+        try stepRoom(&store, "s2", try std.mem.concat(arena.allocator(), u8, &.{
+            "{\"timeline\":{\"events\":[{\"type\":\"m.room.redaction\",\"event_id\":\"$x\",\"content\":{\"redacts\":\"$c1\",\"reason\":",
+            case.reason,
+            "}}]}}",
+        }));
+        try expectChild(&store, "$c1", false);
+        const marker = try redactedMarker(arena.allocator(), store.room("!r").?.stateEvent("m.space.child", "!child:x").?);
+        try std.testing.expectEqual(case.kept, marker.count() != 0);
+    }
+}
+
+test "only an object marks a create event without a version as redacted" {
+    const v1 = "{\"aliases\":[]}";
+    const cases = [_]struct { marker: []const u8, kept: []const u8 }{
+        .{ .marker = "null", .kept = v1 },
+        .{ .marker = "1", .kept = v1 },
+        .{ .marker = "\"$x\"", .kept = v1 },
+        .{ .marker = "[]", .kept = v1 },
+        .{ .marker = "{}", .kept = "{}" },
+    };
+    const gpa = std.testing.allocator;
+    for (cases) |case| {
+        errdefer std.debug.print("marker: {s}\n", .{case.marker});
+        const room = try std.mem.concat(gpa, u8, &.{
+            "{\"state\":{\"events\":[{\"type\":\"m.room.create\",\"state_key\":\"\",\"content\":{},\"unsigned\":{\"redacted_because\":",
+            case.marker,
+            "}},{\"type\":\"m.room.aliases\",\"state_key\":\"x\",\"event_id\":\"$t\",\"content\":{\"aliases\":[]}}]},\"timeline\":{\"events\":[",
+            comptime redaction("$x", "$t"),
+            "]}}",
+        });
+        defer gpa.free(room);
+        var store = SyncStore.init(gpa);
+        defer store.deinit();
+        try stepRoom(&store, "s1", room);
+        var event = try store.room("!r").?.stateEvent("m.room.aliases", "x").?.decode(gpa);
+        defer event.deinit();
+        const kept = try std.json.Stringify.valueAlloc(gpa, event.value.raw.object.get("content").?, .{});
+        defer gpa.free(kept);
+        try std.testing.expectEqualStrings(case.kept, kept);
+    }
+}
+
+test "changes do not retain the memory used to apply redactions" {
+    const gpa = std.testing.allocator;
+    const numbers = try gpa.alloc(u8, 2000);
+    defer gpa.free(numbers);
+    for (numbers, 0..) |*byte, index| byte.* = if (index % 2 == 0) ',' else '1';
+    const room = try std.mem.concat(gpa, u8, &.{
+        "{\"timeline\":{\"events\":[{\"type\":\"m.room.redaction\",\"event_id\":\"$x\",\"content\":{\"redacts\":\"$c1\",\"reason\":[1",
+        numbers,
+        "]}}]}}",
+    });
+    defer gpa.free(room);
+    const body = try std.mem.concat(gpa, u8, &.{ "{\"next_batch\":\"s2\",\"rooms\":{\"join\":{\"!r\":", room, "}}}" });
+    defer gpa.free(body);
+
+    // A small and a large room: neither the marker nor the scan of unrelated state may add up.
+    var retained: [2]usize = undefined;
+    for (&retained, [_]usize{ 0, 5000 }) |*capacity, unrelated| {
+        var store = SyncStore.init(gpa);
+        defer store.deinit();
+        try step(&store, null, space);
+        for (0..unrelated) |index| {
+            var buffer: [16]u8 = undefined;
+            const state_key = try std.fmt.bufPrint(&buffer, "{d}", .{index});
+            // The escape makes decoding the event ID allocate.
+            try store.restoreState("!r", .{
+                .key = .{ .event_type = "x", .state_key = state_key },
+                .event = .{ .bytes = "{\"type\":\"x\",\"event_id\":\"\\u0024unrelated\",\"content\":{}}" },
+            });
+        }
+        var applied = try apply(&store, "s1", body);
+        defer applied.deinit();
+        try expectChild(&store, "$c1", false);
+        capacity.* = applied.changes.arena.queryCapacity();
+    }
+    try std.testing.expectEqual(retained[0], retained[1]);
+    try std.testing.expect(retained[0] < 4 * body.len);
+}
+
 test "redacting the create event of an old room keeps its redaction format" {
     var store = SyncStore.init(std.testing.allocator);
     defer store.deinit();
@@ -408,7 +530,10 @@ test "redacting the create event of an old room keeps its redaction format" {
 }
 
 test "a failed redaction leaves the store unchanged and can be retried" {
-    const body = comptime timelineOf("s2", name("$n2", "two") ++ "," ++ redaction("$x", "$n2") ++ "," ++ redaction("$y", "$c1"));
+    const body = comptime timelineOf("s2", name("$n2", "two") ++ "," ++ redaction("$x", "$n2") ++ "," ++ redaction("$y", "$c1") ++ "," ++
+        // Covers the fallback for a hostile redaction.
+        "{\"type\":\"x\",\"state_key\":\"\",\"event_id\":\"$h\",\"content\":{}}," ++
+        "{\"type\":\"m.room.redaction\",\"event_id\":\"$z\",\"content\":{\"redacts\":\"$h\",\"a\":1,\"a\":2}}");
     var fail_index: usize = 0;
     while (true) : (fail_index += 1) {
         var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{});
