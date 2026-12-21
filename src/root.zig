@@ -34,6 +34,7 @@ pub const messages = @import("messages.zig");
 pub const relations = @import("relations.zig");
 pub const rooms = @import("rooms.zig");
 pub const community_events = @import("community_events.zig");
+pub const permissions = @import("permissions.zig");
 pub const media = @import("media.zig");
 const json = @import("json.zig");
 pub const JsonError = json.Error;
