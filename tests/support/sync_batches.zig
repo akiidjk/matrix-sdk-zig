@@ -36,6 +36,23 @@ pub fn message(comptime id: []const u8) []const u8 {
     return "{\"type\":\"m.room.message\",\"event_id\":\"" ++ id ++ "\",\"content\":{\"msgtype\":\"m.text\",\"body\":\"synthetic\"}}";
 }
 
+pub fn create(comptime version: []const u8) []const u8 {
+    return "{\"type\":\"m.room.create\",\"state_key\":\"\",\"event_id\":\"$create\",\"content\":{\"room_version\":\"" ++ version ++ "\"}}";
+}
+
+/// `m.space.child` for `!child:x`.
+pub fn child(comptime id: []const u8) []const u8 {
+    return "{\"type\":\"m.space.child\",\"state_key\":\"!child:x\",\"event_id\":\"" ++ id ++ "\",\"content\":{\"via\":[\"x\"]}}";
+}
+
+/// Names `target` in both places, as servers do for compatibility.
+pub fn redaction(comptime id: []const u8, comptime target: []const u8) []const u8 {
+    return "{\"type\":\"m.room.redaction\",\"event_id\":\"" ++ id ++ "\",\"redacts\":\"" ++ target ++ "\",\"content\":{\"redacts\":\"" ++ target ++ "\"}}";
+}
+
+/// A version 11 room with one Space child.
+pub const space = joined("s1", "{\"state\":{\"events\":[" ++ create("11") ++ "," ++ child("$c1") ++ "]}}");
+
 pub const initial = joined("s1", "{\"summary\":{\"m.heroes\":[\"@b:x\"],\"m.joined_member_count\":2},\"state\":{\"events\":[" ++ name("$n1", "one") ++
     "]},\"timeline\":{\"limited\":true,\"prev_batch\":\"p0\",\"events\":[" ++ message("$m1") ++ "]},\"unread_notifications\":{\"notification_count\":3}," ++
     "\"account_data\":{\"events\":[{\"type\":\"m.tag\",\"content\":{}}]}}");

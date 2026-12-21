@@ -10,6 +10,10 @@ const message = batches.message;
 const initial = batches.initial;
 const history = batches.history;
 const expectSameStore = batches.expectSameStore;
+const create = batches.create;
+const child = batches.child;
+const redaction = batches.redaction;
+const space = batches.space;
 
 fn expectName(store: *const SyncStore, expected: []const u8) !void {
     var event = try store.room("!r").?.stateEvent("m.room.name", "").?.decode(std.testing.allocator);
@@ -183,6 +187,257 @@ test "a failed apply leaves the store unchanged and can be retried" {
         try std.testing.expectEqual(failing.allocated_bytes, failing.freed_bytes);
     }
     try std.testing.expect(fail_index > 20);
+}
+
+fn expectChild(store: *const SyncStore, event_id: []const u8, linked: bool) !void {
+    var event = try store.room("!r").?.stateEvent("m.space.child", "!child:x").?.decode(std.testing.allocator);
+    defer event.deinit();
+    try std.testing.expectEqualStrings(event_id, event.value.event_id.?.bytes);
+    try std.testing.expectEqual(linked, event.value.raw.object.get("content").?.object.contains("via"));
+}
+
+fn timelineOf(comptime next_batch: []const u8, comptime events: []const u8) []const u8 {
+    return joined(next_batch, "{\"timeline\":{\"events\":[" ++ events ++ "]}}");
+}
+
+fn stateAfter(comptime state: []const u8, comptime events: []const u8) []const u8 {
+    return joined("s2", "{\"state_after\":{\"events\":[" ++ state ++ "]},\"timeline\":{\"events\":[" ++ events ++ "]}}");
+}
+
+test "a redaction strips the current state event it names" {
+    var store = SyncStore.init(std.testing.allocator);
+    defer store.deinit();
+    try step(&store, null, space);
+    try expectChild(&store, "$c1", true);
+    var applied = try apply(&store, "s1", comptime timelineOf("s2", redaction("$x", "$c1")));
+    defer applied.deinit();
+    try expectChild(&store, "$c1", false);
+    // Reported as a write, so a persistent store follows.
+    const change = applied.changes.rooms[0];
+    try std.testing.expectEqual(1, change.timeline.len);
+    try std.testing.expectEqual(1, change.state.len);
+    const write = change.state[0];
+    try std.testing.expectEqualStrings("!child:x", write.key.state_key);
+    try std.testing.expectEqualStrings(store.room("!r").?.stateEvent("m.space.child", "!child:x").?.bytes, write.event.bytes);
+    var event = try write.event.decode(std.testing.allocator);
+    defer event.deinit();
+    const because = event.value.raw.object.get("unsigned").?.object.get("redacted_because").?;
+    try std.testing.expectEqualStrings("$x", because.object.get("event_id").?.string);
+}
+
+test "a redaction affects only the event that ends up current" {
+    const cases = comptime [_]struct { body: []const u8, id: []const u8, linked: bool }{
+        .{ .body = timelineOf("s2", child("$c2") ++ "," ++ redaction("$x", "$c2")), .id = "$c2", .linked = false },
+        // The target was already replaced, or is replaced later.
+        .{ .body = timelineOf("s2", child("$c2") ++ "," ++ redaction("$x", "$c1")), .id = "$c2", .linked = true },
+        .{ .body = timelineOf("s2", redaction("$x", "$c1") ++ "," ++ child("$c2")), .id = "$c2", .linked = true },
+        .{ .body = timelineOf("s2", redaction("$x", "$other")), .id = "$c1", .linked = true },
+        // `state_after` decides which event is current. A redaction is not state, so it still applies to that event.
+        .{ .body = stateAfter("", child("$c2") ++ "," ++ redaction("$x", "$c2")), .id = "$c1", .linked = true },
+        .{ .body = stateAfter("", redaction("$x", "$c1")), .id = "$c1", .linked = false },
+        .{ .body = stateAfter(child("$c2"), redaction("$x", "$c1")), .id = "$c2", .linked = true },
+        .{ .body = stateAfter(child("$c2"), redaction("$x", "$c2")), .id = "$c2", .linked = false },
+        .{
+            .body = "{\"next_batch\":\"s2\",\"rooms\":{\"leave\":{\"!r\":{\"timeline\":{\"events\":[" ++ redaction("$x", "$c1") ++ "]}}}}}",
+            .id = "$c1",
+            .linked = false,
+        },
+    };
+    for (cases) |case| {
+        errdefer std.debug.print("{s}\n", .{case.body});
+        var store = SyncStore.init(std.testing.allocator);
+        defer store.deinit();
+        try step(&store, null, space);
+        try step(&store, "s1", case.body);
+        try expectChild(&store, case.id, case.linked);
+    }
+}
+
+test "the room version decides where a redaction names its target" {
+    const top = "\"redacts\":\"$c1\",\"content\":{}";
+    const content = "\"content\":{\"redacts\":\"$c1\"}";
+    const top_conflict = "\"redacts\":\"$c1\",\"content\":{\"redacts\":\"$own\"}";
+    const content_conflict = "\"redacts\":\"$own\",\"content\":{\"redacts\":\"$c1\"}";
+    // A missing `room_version` means version 1.
+    const v1 = "{\"type\":\"m.room.create\",\"state_key\":\"\",\"content\":{}}";
+    const v10 = comptime create("10");
+    const v11 = comptime create("11");
+    const next = comptime create("org.example.next");
+    const no_create = comptime name("$n", "n");
+    const cases = [_]struct { state: []const u8, fields: []const u8, applies: bool }{
+        .{ .state = v1, .fields = top, .applies = true },
+        .{ .state = v1, .fields = content, .applies = false },
+        .{ .state = v10, .fields = top_conflict, .applies = true },
+        .{ .state = v10, .fields = content_conflict, .applies = false },
+        .{ .state = v11, .fields = content, .applies = true },
+        .{ .state = v11, .fields = top, .applies = false },
+        .{ .state = v11, .fields = content_conflict, .applies = true },
+        .{ .state = v11, .fields = top_conflict, .applies = false },
+        .{ .state = next, .fields = content_conflict, .applies = true },
+        // Without the version, conflicting targets are not trusted.
+        .{ .state = no_create, .fields = top, .applies = true },
+        .{ .state = no_create, .fields = content, .applies = true },
+        .{ .state = no_create, .fields = top_conflict, .applies = false },
+        .{ .state = no_create, .fields = content_conflict, .applies = false },
+        .{ .state = v11, .fields = "\"content\":{\"redacts\":1}", .applies = false },
+        .{ .state = v11, .fields = "\"content\":[]", .applies = false },
+        .{ .state = v11, .fields = "\"state_key\":\"\"," ++ content, .applies = false },
+    };
+    const gpa = std.testing.allocator;
+    for (cases) |case| {
+        errdefer std.debug.print("{s}\n{s}\n", .{ case.state, case.fields });
+        const state = try std.mem.concat(gpa, u8, &.{ "{\"state\":{\"events\":[", case.state, ",", comptime child("$c1"), "]}" });
+        defer gpa.free(state);
+        const timeline = try std.mem.concat(gpa, u8, &.{ "\"timeline\":{\"events\":[{\"type\":\"m.room.redaction\",\"event_id\":\"$x\",", case.fields, "}]}}" });
+        defer gpa.free(timeline);
+        // The version is known from an earlier batch, then from the same one.
+        for ([_][]const []const u8{ &.{ state, "}", "{", timeline }, &.{ state, ",", "", timeline } }, 0..) |parts, same_batch| {
+            var store = SyncStore.init(gpa);
+            defer store.deinit();
+            const first = try std.mem.concat(gpa, u8, if (same_batch == 1) parts else parts[0..2]);
+            defer gpa.free(first);
+            try stepRoom(&store, "s1", first);
+            if (same_batch == 0) {
+                const second = try std.mem.concat(gpa, u8, parts[2..]);
+                defer gpa.free(second);
+                try stepRoom(&store, "s2", second);
+            }
+            try expectChild(&store, "$c1", !case.applies);
+        }
+    }
+}
+
+fn stepRoom(store: *SyncStore, next_batch: []const u8, room: []const u8) !void {
+    const body = try std.mem.concat(std.testing.allocator, u8, &.{ "{\"next_batch\":\"", next_batch, "\",\"rooms\":{\"join\":{\"!r\":", room, "}}}" });
+    defer std.testing.allocator.free(body);
+    try step(store, store.next_batch, body);
+}
+
+test "redaction keeps what the room version protects" {
+    const levels =
+        \\{"ban":1,"events":{},"events_default":1,"invite":1,"kick":1,"notifications":{},"redact":1,"state_default":1,"users":{},"users_default":1}
+    ;
+    const levels_kept =
+        \\{"ban":1,"events":{},"events_default":1,"kick":1,"redact":1,"state_default":1,"users":{},"users_default":1}
+    ;
+    const levels_kept_11 =
+        \\{"ban":1,"events":{},"events_default":1,"invite":1,"kick":1,"redact":1,"state_default":1,"users":{},"users_default":1}
+    ;
+    const member =
+        \\{"displayname":"n","join_authorised_via_users_server":"@a:x","membership":"join","third_party_invite":{"display_name":"n","signed":{"token":"t"}}}
+    ;
+    const member_kept_9 =
+        \\{"membership":"join","join_authorised_via_users_server":"@a:x"}
+    ;
+    const member_kept_11 =
+        \\{"membership":"join","join_authorised_via_users_server":"@a:x","third_party_invite":{"signed":{"token":"t"}}}
+    ;
+    const rules =
+        \\{"allow":[],"join_rule":"restricted","x":1}
+    ;
+    const cases = [_]struct { version: []const u8, type: []const u8, content: []const u8, kept: []const u8 }{
+        .{ .version = "1", .type = "m.room.name", .content = "{\"name\":\"n\"}", .kept = "{}" },
+        .{ .version = "12", .type = "m.room.name", .content = "{\"name\":\"n\"}", .kept = "{}" },
+        .{ .version = "12", .type = "m.room.name", .content = "7", .kept = "{}" },
+        .{ .version = "5", .type = "m.room.aliases", .content = "{\"aliases\":[],\"x\":1}", .kept = "{\"aliases\":[]}" },
+        .{ .version = "6", .type = "m.room.aliases", .content = "{\"aliases\":[]}", .kept = "{}" },
+        .{ .version = "7", .type = "m.room.join_rules", .content = rules, .kept = "{\"join_rule\":\"restricted\"}" },
+        .{ .version = "8", .type = "m.room.join_rules", .content = rules, .kept = "{\"allow\":[],\"join_rule\":\"restricted\"}" },
+        .{ .version = "8", .type = "m.room.member", .content = member, .kept = "{\"membership\":\"join\"}" },
+        .{ .version = "9", .type = "m.room.member", .content = member, .kept = member_kept_9 },
+        .{ .version = "10", .type = "m.room.member", .content = member, .kept = member_kept_9 },
+        .{ .version = "11", .type = "m.room.member", .content = member, .kept = member_kept_11 },
+        .{ .version = "11", .type = "m.room.member", .content = "{\"membership\":\"join\",\"third_party_invite\":1}", .kept = "{\"membership\":\"join\"}" },
+        .{ .version = "10", .type = "m.room.power_levels", .content = levels, .kept = levels_kept },
+        .{ .version = "11", .type = "m.room.power_levels", .content = levels, .kept = levels_kept_11 },
+        .{ .version = "12", .type = "m.room.power_levels", .content = levels, .kept = levels_kept_11 },
+        .{ .version = "org.example.next", .type = "m.room.power_levels", .content = levels, .kept = levels_kept_11 },
+        .{ .version = "1", .type = "m.room.history_visibility", .content = "{\"history_visibility\":\"shared\",\"x\":1}", .kept = "{\"history_visibility\":\"shared\"}" },
+        .{ .version = "10", .type = "m.room.create", .content = "{\"creator\":\"@a:x\",\"room_version\":\"10\"}", .kept = "{\"creator\":\"@a:x\"}" },
+        .{ .version = "11", .type = "m.room.create", .content = "{\"room_version\":\"11\",\"type\":\"m.space\"}", .kept = "{\"room_version\":\"11\",\"type\":\"m.space\"}" },
+    };
+    const gpa = std.testing.allocator;
+    for (cases) |case| {
+        errdefer std.debug.print("version {s}: {s}\n", .{ case.version, case.type });
+        const room = try std.mem.concat(gpa, u8, &.{
+            "{\"state\":{\"events\":[{\"type\":\"m.room.create\",\"state_key\":\"\",\"content\":{\"room_version\":\"",  case.version,
+            "\"}},{\"type\":\"",                                                                                        case.type,
+            "\",\"state_key\":\"\",\"event_id\":\"$t\",\"sender\":\"@a:x\",\"room_id\":\"!r\",\"origin_server_ts\":5,", "\"origin\":\"x\",\"membership\":\"join\",\"prev_content\":{\"secret\":1},\"unsigned\":{\"prev_content\":{\"secret\":1}},\"content\":",
+            case.content,                                                                                               "}]},\"timeline\":{\"events\":[",
+            comptime redaction("$x", "$t"),                                                                             "]}}",
+        });
+        defer gpa.free(room);
+        var store = SyncStore.init(gpa);
+        defer store.deinit();
+        try stepRoom(&store, "s1", room);
+        var event = try store.room("!r").?.stateEvent(case.type, "").?.decode(gpa);
+        defer event.deinit();
+        const raw = event.value.raw.object;
+        const kept = try std.json.Stringify.valueAlloc(gpa, raw.get("content").?, .{});
+        defer gpa.free(kept);
+        try std.testing.expectEqualStrings(case.kept, kept);
+        for ([_][]const u8{ "event_id", "sender", "room_id", "origin_server_ts", "state_key" }) |key| try std.testing.expect(raw.contains(key));
+        try std.testing.expect(!raw.contains("prev_content"));
+        try std.testing.expect(!raw.get("unsigned").?.object.contains("prev_content"));
+        const legacy = if (std.fmt.parseInt(u8, case.version, 10)) |version| version < 11 else |_| false;
+        for ([_][]const u8{ "origin", "membership" }) |key| try std.testing.expectEqual(legacy, raw.contains(key));
+    }
+}
+
+test "undecodable content neither blocks a redaction nor spoils its result" {
+    const deep = @as([200]u8, @splat('[')) ++ @as([200]u8, @splat(']'));
+    var store = SyncStore.init(std.testing.allocator);
+    defer store.deinit();
+    try step(&store, null, space);
+    try step(&store, "s1", comptime timelineOf("s2", "{\"type\":\"m.space.child\",\"state_key\":\"!child:x\",\"event_id\":\"$c2\",\"content\":{\"via\":" ++ deep ++ "}}," ++
+        "{\"type\":\"m.room.redaction\",\"event_id\":\"$x\",\"content\":{\"redacts\":\"$c2\",\"reason\":" ++ deep ++ "}}"));
+    try expectChild(&store, "$c2", false);
+}
+
+test "redacting the create event of an old room keeps its redaction format" {
+    var store = SyncStore.init(std.testing.allocator);
+    defer store.deinit();
+    try step(&store, null, comptime joined("s1", "{\"state\":{\"events\":[" ++ create("10") ++ "," ++ child("$c1") ++ "]}}"));
+    try step(&store, "s1", comptime timelineOf("s2", redaction("$x", "$create")));
+    try step(&store, "s2", comptime timelineOf("s3", "{\"type\":\"m.room.redaction\",\"event_id\":\"$y\",\"redacts\":\"$own\",\"content\":{\"redacts\":\"$c1\"}}"));
+    try expectChild(&store, "$c1", true);
+    try step(&store, "s3", comptime timelineOf("s4", redaction("$z", "$c1")));
+    try expectChild(&store, "$c1", false);
+}
+
+test "a failed redaction leaves the store unchanged and can be retried" {
+    const body = comptime timelineOf("s2", name("$n2", "two") ++ "," ++ redaction("$x", "$n2") ++ "," ++ redaction("$y", "$c1"));
+    var fail_index: usize = 0;
+    while (true) : (fail_index += 1) {
+        var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{});
+        {
+            var store = SyncStore.init(failing.allocator());
+            defer store.deinit();
+            try step(&store, null, space);
+            const doc = try matrix.sync.parseBatch(std.testing.allocator, body);
+            defer doc.deinit();
+            failing.fail_index = failing.alloc_index + fail_index;
+            failing.resize_fail_index = failing.resize_index;
+            if (store.apply("s1", &doc.value)) |result| {
+                var changes = result;
+                changes.deinit();
+                try std.testing.expect(!failing.has_induced_failure);
+                try expectChild(&store, "$c1", false);
+                break;
+            } else |err| try std.testing.expectEqual(error.OutOfMemory, err);
+
+            try std.testing.expectEqualStrings("s1", store.next_batch.?);
+            try expectChild(&store, "$c1", true);
+            try std.testing.expect(store.room("!r").?.stateEvent("m.room.name", "") == null);
+
+            failing.fail_index = std.math.maxInt(usize);
+            var changes = try store.apply("s1", &doc.value);
+            defer changes.deinit();
+            try expectChild(&store, "$c1", false);
+        }
+        try std.testing.expectEqual(failing.allocated_bytes, failing.freed_bytes);
+    }
+    try std.testing.expect(fail_index > 5);
 }
 
 test "a room listed in several sections is applied once" {

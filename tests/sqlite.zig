@@ -62,6 +62,33 @@ test "reopening after every batch restores the same state" {
     }
 }
 
+test "redacted state stays redacted after reopening" {
+    var database = try Database.init();
+    defer database.deinit();
+    var expected = matrix.SyncStore.init(allocator);
+    defer expected.deinit();
+    // `fill` reopens the database, so the first redaction meets restored state.
+    for (comptime [_][]const u8{
+        batches.space,
+        batches.joined("s2", "{\"state_after\":{\"events\":[]},\"timeline\":{\"events\":[" ++ batches.redaction("$x", "$c1") ++ "]}}"),
+        batches.joined("s3", "{\"timeline\":{\"events\":[" ++ batches.name("$n1", "secret") ++ "," ++ batches.redaction("$y", "$n1") ++ "]}}"),
+    }) |body| {
+        try database.fill(&.{body});
+        try batches.step(&expected, expected.next_batch, body);
+    }
+    var db = try database.open();
+    defer db.close();
+    var loaded = try db.load(allocator);
+    defer loaded.deinit();
+    try batches.expectSameStore(&expected, &loaded);
+    const room = loaded.room("!r").?;
+    for ([_]?matrix.sync.RawEvent{ room.stateEvent("m.space.child", "!child:x"), room.stateEvent("m.room.name", "") }) |raw| {
+        var event = try raw.?.decode(allocator);
+        defer event.deinit();
+        try std.testing.expectEqual(0, event.value.raw.object.get("content").?.object.count());
+    }
+}
+
 test "a new database is empty and private to its owner" {
     var database = try Database.init();
     defer database.deinit();

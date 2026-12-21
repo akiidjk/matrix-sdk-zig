@@ -2,6 +2,7 @@
 const std = @import("std");
 const SyncStore = @This();
 const json = @import("json.zig");
+const redaction = @import("redaction.zig");
 const sync = @import("sync.zig");
 const RawEvent = sync.RawEvent;
 
@@ -86,6 +87,7 @@ pub const RoomChange = struct {
     /// Drop all previous state before applying `state`.
     resets_state: bool = false,
     /// In order. A later write replaces an earlier one with the same key.
+    /// A timeline redaction of a current event is a write of the stripped event.
     state: []const Write = &.{},
     account_data: []const Write = &.{},
     /// Null fields are unchanged.
@@ -228,6 +230,7 @@ pub fn apply(self: *SyncStore, since: ?[]const u8, batch: *const sync.Batch) App
     const next_batch = try stage.dupe(batch.next_batch.bytes);
     try self.account_data.ensureUnusedCapacity(self.allocator, batch.account_data.events.len);
     const account_data = try stage.keyed(batch.account_data.events, .account_data);
+    const owned_account_data = try stage.own(account_data.items);
     const rooms = &batch.rooms;
     const room_count = rooms.join.map.count() + rooms.invite.map.count() + rooms.knock.map.count() + rooms.leave.map.count();
     try self.rooms.ensureUnusedCapacity(self.allocator, room_count);
@@ -265,7 +268,7 @@ pub fn apply(self: *SyncStore, since: ?[]const u8, batch: *const sync.Batch) App
     const saved_since = if (since) |token| try stage.arena.dupe(u8, token) else null;
 
     for (stage.rooms.items) |*staged| staged.commit(self);
-    putEvents(&self.account_data, self.allocator, account_data.owned.items);
+    putEvents(&self.account_data, self.allocator, owned_account_data);
     if (self.next_batch) |token| self.allocator.free(token);
     self.next_batch = next_batch;
     return .{
@@ -273,22 +276,11 @@ pub fn apply(self: *SyncStore, since: ?[]const u8, batch: *const sync.Batch) App
         .since = saved_since,
         .next_batch = batch.next_batch.bytes,
         .rooms = changes,
-        .account_data = account_data.borrowed.items,
+        .account_data = account_data.items,
         .to_device = batch.to_device.events,
         .malformed_events = stage.malformed,
     };
 }
-
-/// The same writes twice: copies for the store, and originals that outlive the commit for `Changes`.
-const StagedWrites = struct {
-    owned: std.ArrayList(Write) = .empty,
-    borrowed: std.ArrayList(Write) = .empty,
-
-    fn append(self: *StagedWrites, stage: *Stage, write: Write) !void {
-        try self.owned.append(stage.arena, pack(try stage.alloc(packedLen(write)), write));
-        try self.borrowed.append(stage.arena, write);
-    }
-};
 
 const StagedRoom = struct {
     change: RoomChange,
@@ -390,8 +382,8 @@ const Stage = struct {
         try target.account_data.ensureUnusedCapacity(gpa, account_data.events.len);
         try target.recent_event_ids.ensureUnusedCapacity(gpa, timeline.events.len);
         const room_data = try self.keyed(account_data.events, .account_data);
-        staged.account_data = room_data.owned.items;
-        staged.change.account_data = room_data.borrowed.items;
+        staged.account_data = try self.own(room_data.items);
+        staged.change.account_data = room_data.items;
 
         if (timeline.limited and known != null and !known.?.isStripped()) {
             // Copied because the commit frees the token.
@@ -404,6 +396,7 @@ const Stage = struct {
         var state_writes = try self.keyed(source.events, .state);
         var events: std.ArrayList(TimelineEvent) = .empty;
         var ids: std.array_hash_map.String(void) = .empty;
+        var redactions: std.ArrayList(RawEvent) = .empty;
         for (timeline.events) |raw| {
             const header = try self.parseHeader(raw) orelse continue;
             const event_id = if (header.event_id) |value| value.bytes else {
@@ -411,23 +404,75 @@ const Stage = struct {
                 continue;
             };
             // The server's order is authoritative for state, even for an event already shown.
-            if (state_after == null) if (header.state_key) |state_key| try state_writes.append(self, .{
+            if (state_after == null) if (header.state_key) |state_key| try state_writes.append(self.arena, .{
                 .key = .{ .event_type = header.type.bytes, .state_key = state_key.bytes },
                 .event = raw,
             });
+            if (header.state_key == null and std.mem.eql(u8, header.type.bytes, "m.room.redaction")) try redactions.append(self.arena, raw);
             if (contains(target.recent_event_ids.items, event_id) or ids.contains(event_id)) continue;
             try ids.put(self.arena, try self.dupe(event_id), {});
             try events.append(self.arena, .{ .event_id = event_id, .event = raw });
         }
         staged.change.timeline = events.items;
         staged.event_ids = ids.keys();
-        staged.state = state_writes.owned.items;
-        staged.change.state = state_writes.borrowed.items;
+        const known_state: EventMap = if (staged.change.resets_state) .empty else target.state;
+        if (redactions.items.len != 0) try self.redact(known_state, &state_writes, redactions.items);
+        staged.state = try self.own(state_writes.items);
+        staged.change.state = state_writes.items;
         return staged;
     }
 
-    fn keyed(self: *Stage, events: []const RawEvent, kind: enum { state, account_data }) !StagedWrites {
-        var writes: StagedWrites = .{};
+    /// Applies redactions to the state that results from `writes`. The server decides who may redact.
+    /// Their position does not matter, because a target that is no longer current is overwritten anyway.
+    // ponytail: scans the whole room state once per batch with redactions; index event IDs if large rooms suffer.
+    fn redact(self: *Stage, known: EventMap, writes: *std.ArrayList(Write), redactions: []const RawEvent) !void {
+        const create_key: EventKey = .{ .event_type = "m.room.create" };
+        var create = known.get(create_key);
+        for (writes.items) |write| {
+            if (std.mem.eql(u8, write.key.event_type, create_key.event_type) and write.key.state_key.len == 0) create = write.event;
+        }
+        const version = try redaction.roomVersion(self.arena, create);
+        var targets: std.array_hash_map.String(RawEvent) = .empty;
+        for (redactions) |raw| {
+            const id = try redaction.target(self.arena, raw, version) orelse continue;
+            try targets.put(self.arena, id, raw);
+        }
+        if (targets.count() == 0) return;
+
+        for (writes.items) |*write| {
+            if (try self.redacted(write.event, targets, version)) |event| write.event = event;
+        }
+        // These come first, so newer events for the same key replace them.
+        var stripped: std.ArrayList(Write) = .empty;
+        for (known.keys(), known.values()) |key, raw| {
+            const event = try self.redacted(raw, targets, version) orelse continue;
+            // The commit frees the stored key, but `Changes` outlives it.
+            try stripped.append(self.arena, .{ .event = event, .key = .{
+                .event_type = try self.arena.dupe(u8, key.event_type),
+                .state_key = try self.arena.dupe(u8, key.state_key),
+            } });
+        }
+        try writes.insertSlice(self.arena, 0, stripped.items);
+    }
+
+    fn redacted(self: *Stage, raw: RawEvent, targets: std.array_hash_map.String(RawEvent), version: ?u8) !?RawEvent {
+        const Envelope = struct { event_id: json.String };
+        const envelope = std.json.parseFromSliceLeaky(Envelope, self.arena, raw.bytes, .{ .ignore_unknown_fields = true }) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return null,
+        };
+        return redaction.apply(self.arena, raw, targets.get(envelope.event_id.bytes) orelse return null, version);
+    }
+
+    /// Copies writes for the store. The originals outlive the commit for `Changes`.
+    fn own(self: *Stage, writes: []const Write) ![]const Write {
+        const copies = try self.arena.alloc(Write, writes.len);
+        for (copies, writes) |*copy, write| copy.* = pack(try self.alloc(packedLen(write)), write);
+        return copies;
+    }
+
+    fn keyed(self: *Stage, events: []const RawEvent, kind: enum { state, account_data }) !std.ArrayList(Write) {
+        var writes: std.ArrayList(Write) = .empty;
         for (events) |raw| {
             const header = try self.parseHeader(raw) orelse continue;
             const state_key = switch (kind) {
@@ -437,7 +482,7 @@ const Stage = struct {
                     continue;
                 },
             };
-            try writes.append(self, .{ .key = .{ .event_type = header.type.bytes, .state_key = state_key }, .event = raw });
+            try writes.append(self.arena, .{ .key = .{ .event_type = header.type.bytes, .state_key = state_key }, .event = raw });
         }
         return writes;
     }
