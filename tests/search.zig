@@ -254,3 +254,16 @@ test "search cleans up after every allocation failure" {
         }.run, .{&fixture});
     }
 }
+
+test "a page owns every highlight whatever their number" {
+    for ([_]usize{ 1, 100, 1000, 10_000 }) |count| {
+        var body: std.Io.Writer.Allocating = .init(gpa);
+        defer body.deinit();
+        try body.writer.writeAll("{\"search_categories\":{\"room_events\":{\"highlights\":[");
+        for (0..count) |i| try body.writer.print("{s}\"w{d}\"", .{ if (i == 0) "" else ",", i });
+        try body.writer.writeAll("]}}}");
+        var page = try search.parsePage(gpa, body.written());
+        defer page.deinit();
+        try std.testing.expectEqual(count, page.highlights.len);
+    }
+}

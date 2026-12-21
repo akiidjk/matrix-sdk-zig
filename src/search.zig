@@ -200,10 +200,12 @@ pub fn parsePage(allocator: std.mem.Allocator, body: []const u8) ParseError!Page
         }
         try groups.map.put(a, key, decoded);
     }
+    // Allocate before the arena is copied into the page, or the copy would not own the memory.
+    const highlights = try texts(a, category.highlights);
     return .{
         .arena = arena,
         .count = if (category.count) |count| count.value else null,
-        .highlights = try texts(a, category.highlights),
+        .highlights = highlights,
         .results = results.items,
         .malformed_results = category.results.len - results.items.len,
         .state = category.state,

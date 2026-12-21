@@ -1,6 +1,6 @@
 //! Matrix v1.19 push rules: the `/_matrix/client/v3/pushrules/` endpoints, decoding the
-//! `m.push_rules` account data and deciding locally which rule matches an event. The decision is for display: it contacts no push gateway, and the server
-//! keeps its own unread counts.
+//! `m.push_rules` account data and deciding locally which rule matches an event. The decision is for
+//! display: it contacts no push gateway, and the server keeps its own unread counts.
 //!
 //! `Ruleset`, `Rule` and `Actions` borrow the decoded tree and allocate nothing. Keep the tree alive
 //! while using them.
