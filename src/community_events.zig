@@ -166,7 +166,7 @@ pub const SpaceChild = struct {
 fn timestamp(value: ?Value) ?i64 {
     const n = switch (value orelse return null) {
         .integer => |n| n,
-        .number_string => |text| std.fmt.parseInt(i64, text, 10) catch return null,
+        .number_string => |text| if (std.json.Scanner.isNumberFormattedLikeAnInteger(text)) std.fmt.parseInt(i64, text, 10) catch return null else return null,
         else => return null,
     };
     return if (n >= 0) n else null;
@@ -174,6 +174,7 @@ fn timestamp(value: ?Value) ?i64 {
 
 fn validOrder(text: ?[]const u8) ?[]const u8 {
     const order = text orelse return null;
+    // The m.space.child schema requires at least one printable character.
     if (order.len == 0 or order.len > 50) return null;
     for (order) |ch| if (ch < 0x20 or ch > 0x7e) return null;
     return order;
@@ -408,7 +409,10 @@ pub const LevelMap = struct {
 fn decodeLevel(value: Value, version: RoomVersion) ?i64 {
     const level: i64 = switch (value) {
         .integer => |n| n,
-        .number_string => |text| std.fmt.parseInt(i64, text, 10) catch (decodeFloat(text, version) orelse return null),
+        .number_string => |text| if (std.json.Scanner.isNumberFormattedLikeAnInteger(text))
+            std.fmt.parseInt(i64, text, 10) catch return null
+        else
+            decodeFloat(text, version) orelse return null,
         .float => |f| truncateFloat(f, version) orelse return null,
         .string => |text| if (version.legacyPowerLevelStrings()) decodeLegacyString(text) orelse return null else return null,
         else => return null,
@@ -450,8 +454,8 @@ pub const PowerLevels = struct {
     content: Value,
 
     /// Checks every level once, so later lookups cannot fail, and keys of `users`
-    /// must be user IDs. One bad entry rejects the event, as the authorization
-    /// rules do. The room version, from `Create.room_version`, selects the formats
+    /// must be user IDs. One bad entry rejects the event, including malformed notifications
+    /// in versions 1–5 where authorization did not check them. The room version, from `Create.room_version`, selects the formats
     /// accepted for a level:
     ///
     /// - versions 1 to 5: integers, floats (truncated) and strings,

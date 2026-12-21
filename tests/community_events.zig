@@ -133,7 +133,7 @@ test "children are ordered by valid order, then timestamp, then room ID" {
 }
 
 test "a timestamp must be a nonnegative integer" {
-    inline for (.{ "-1", "1.5", "\"5\"", "null", "1e3" }) |ts| {
+    inline for (.{ "-0", "-1", "1.5", "\"5\"", "null", "1e3" }) |ts| {
         const f = try Fixture.init("{\"type\":\"m.space.child\",\"state_key\":\"!c:example.org\",\"origin_server_ts\":" ++ ts ++ ",\"content\":{\"via\":[\"a.example.org\"]}}");
         defer f.deinit();
         try std.testing.expectEqual(null, (try ce.SpaceChild.parse(f.event)).?.origin_server_ts);
@@ -718,4 +718,11 @@ test "a malformed event leaves its neighbors in the same state list readable" {
     }
     try std.testing.expectEqual(2, children);
     try std.testing.expectEqual(4, failed);
+}
+
+test "negative zero and integer underflow follow room number rules" {
+    try std.testing.expect(accepts("5", "{\"ban\":-0}"));
+    try std.testing.expect(!accepts("6", "{\"ban\":-0}"));
+    try std.testing.expect(accepts("5", "{\"ban\":-9223372036854775808}"));
+    try std.testing.expect(!accepts("5", "{\"ban\":-9223372036854775809}"));
 }

@@ -7,7 +7,8 @@ const RawEvent = @import("sync.zig").RawEvent;
 
 const Allocator = std.mem.Allocator;
 const Error = Allocator.Error;
-const newest_version = 12;
+const RoomVersion = @import("community_events.zig").RoomVersion;
+const newest_version = RoomVersion.newest_known;
 
 /// Reads the room version from `m.room.create`. Null when the event is missing or unreadable.
 /// An unrecognized version follows the newest known rules.
@@ -16,13 +17,15 @@ pub fn roomVersion(arena: Allocator, create: ?RawEvent) Error!?u8 {
     const fields = try parse(Object, arena, event) orelse return null;
     const content = try object(arena, fields, "content") orelse return null;
     const value = content.map.get("room_version") orelse {
-        // Redaction removes the version only up to 10, whose rules cover all earlier ones here.
+        // A stripped version implies pre-v11 targeting. Earlier content retention rules cannot be recovered.
         const unsigned = try object(arena, fields, "unsigned") orelse return 1;
-        return if (unsigned.map.contains("redacted_because")) 10 else 1;
+        return if (try object(arena, unsigned, "redacted_because") != null) 10 else 1;
     };
     const text = try parse(json.String, arena, value) orelse return null;
-    const version = std.fmt.parseInt(u8, text.bytes, 10) catch return newest_version;
-    return if (version == 0) newest_version else @min(version, newest_version);
+    return switch (RoomVersion.parse(text.bytes)) {
+        .known => |version| version,
+        .unknown => newest_version,
+    };
 }
 
 /// Returns the event ID that an `m.room.redaction` event names.

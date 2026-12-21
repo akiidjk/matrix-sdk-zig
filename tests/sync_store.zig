@@ -274,6 +274,8 @@ test "the room version decides where a redaction names its target" {
         .{ .state = v11, .fields = content_conflict, .applies = true },
         .{ .state = v11, .fields = top_conflict, .applies = false },
         .{ .state = next, .fields = content_conflict, .applies = true },
+        .{ .state = comptime create("01"), .fields = content_conflict, .applies = true },
+        .{ .state = comptime create("1_0"), .fields = content_conflict, .applies = true },
         // Without the version, conflicting targets are not trusted.
         .{ .state = no_create, .fields = top, .applies = true },
         .{ .state = no_create, .fields = content, .applies = true },
