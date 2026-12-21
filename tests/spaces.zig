@@ -80,6 +80,8 @@ test "a malformed room does not hide the others" {
         summary("!r:x", ",\"children_state\":[],\"name\":\"a\",\"name\":\"b\""),
         head ++ "\"num_joined_members\":\"3\",\"world_readable\":true,\"guest_can_join\":false}",
         head ++ "\"num_joined_members\":-1,\"world_readable\":true,\"guest_can_join\":false}",
+        head ++ "\"num_joined_members\":-0,\"world_readable\":true,\"guest_can_join\":false}",
+        head ++ "\"num_joined_members\":3.0,\"world_readable\":true,\"guest_can_join\":false}",
         head ++ "\"num_joined_members\":3,\"world_readable\":1,\"guest_can_join\":false}",
         head ++ "\"num_joined_members\":3,\"world_readable\":true}",
     };
@@ -445,4 +447,14 @@ test "local lookups clean up after every allocation failure" {
             found.deinit();
         }
     }.run, .{&store});
+}
+
+test "an explicit invalid hierarchy join rule never implies public access" {
+    inline for (.{ "null", "7", "\"org.example.future\"" }) |rule| {
+        const body = comptime "{\"rooms\":[" ++ summary("!r:x", ",\"children_state\":[],\"join_rule\":" ++ rule) ++ "]}";
+        var page = try spaces.parsePage(gpa, body);
+        defer page.deinit();
+        try std.testing.expectEqual(1, page.rooms.len);
+        try std.testing.expectEqual(.unknown, page.rooms[0].join_rule);
+    }
 }
