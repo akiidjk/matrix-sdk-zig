@@ -2,7 +2,13 @@
 
 A general-purpose Zig SDK for the [Matrix Client-Server API](https://spec.matrix.org/latest/client-server-api/). Apache-2.0.
 
-**M6 · Messaging in progress.** Parse identifiers, inspect events, decode Matrix errors, make bounded HTTP GET/POST/PUT requests with `HttpClient` (including validated custom headers and opt-in `RetryPolicy` for GET), and discover or validate Matrix homeservers with `discovery`. Log in with `auth` or `oauth` and follow an account with `SyncClient`. Save and resume that account with the optional `matrix_sqlite` module. Send unencrypted text messages with `SyncClient.sendText`. The outbox and encryption are planned. [Zatrix](https://github.com/akiidjk/zatrix) will be its first desktop consumer.
+**Prerelease.** Every API is experimental and can change before 1.0, and no version has received a [security audit](SECURITY.md). Milestones M0 to M11 of the [roadmap](docs/roadmap.md) are implemented:
+
+- `matrix`: discovery, login, OAuth 2.0 protocol steps, sync, rooms, messages, media, relations, Spaces, permissions, search, push rules and call signaling.
+- `matrix_sqlite` (optional): saves an account and its outbox, and resumes them after a restart.
+- `matrix_crypto` (optional): end-to-end encryption, device verification and key backup, built on the Matrix Rust SDK.
+
+[Feature status](docs/features.md) lists the evidence and the gaps. [Zatrix](https://github.com/akiidjk/zatrix) is the first desktop consumer.
 
 ## Build
 
@@ -13,6 +19,12 @@ zig build test
 zig build ci
 zig build ci -Doptimize=ReleaseSafe
 zig build test-integration  # optional locally on Linux, needs Docker Compose, sh and OpenSSL
+```
+
+Add a [released version](https://github.com/akiidjk/matrix-sdk-zig/releases) to your project:
+
+```sh
+zig fetch --save https://github.com/akiidjk/matrix-sdk-zig/archive/refs/tags/v0.5.0-rc.1.tar.gz
 ```
 
 The package is named `matrix_sdk`. In a consumer's build function, given a dependency of that name and a root module called `app`, expose the public module with
@@ -122,6 +134,109 @@ Rooms that `client.store` lists as encrypted or not joined are refused before an
 After a timeout or connection failure of the send itself (`transport`) the message may have been sent. Repeat the call with the same transaction ID and content, and the server returns the original event ID. How long it remembers transaction IDs depends on the server.
 
 You may call `sendText` from another thread while `next` runs, with a thread-safe allocator. Do not call `Session.refresh` during either, and read `client.store` only when `next` is not running.
+
+Use `matrix.Outbox` to keep unsent messages and retry them. `matrix_sqlite.Store` persists it.
+
+## Encryption
+
+The optional `matrix_crypto` module needs [rustup](https://rustup.rs) and builds natively only. The first build downloads the pinned Rust toolchain and crates.
+
+```zig
+const sdk = b.dependency("matrix_sdk", .{ .target = target, .optimize = optimize, .sqlite = true, .crypto = true });
+exe.root_module.addImport("matrix_crypto", sdk.module("matrix_crypto"));
+// Ship the shared library with the application. This is the Linux file name.
+b.getInstallStep().dependOn(&b.addInstallLibFile(sdk.namedLazyPath("matrix_crypto_library"), "libmatrix_crypto.so").step);
+```
+
+Open one crypto store per device. It is separate from the `matrix_sqlite` database, and the caller supplies its passphrase.
+
+```zig
+const machine = try matrix_crypto.Machine.openSqlite(crypto_path, passphrase, session.user_id, session.device_id.?);
+defer machine.deinit() catch {};
+var crypto = matrix_crypto.Client.init(machine);
+```
+
+Pass every sync update to `replay.applyUpdate` instead of calling `db.save`. It stores the received keys, saves the batch and then sends the pending key requests. This order prevents key loss after a crash.
+
+```zig
+var result = try matrix_crypto.replay.applyUpdate(&crypto, io, allocator, &update, &db, Store.save, .{ .http = &http, .session = &session });
+defer result.deinit(allocator);
+switch (result) {
+    .committed => {}, // Check `flush`: the key requests can fail after the batch is saved.
+    .commit_failed => |failure| return failure.err, // Do not call `next` before the batch is saved.
+}
+```
+
+Send to an encrypted room, and decrypt an `m.room.encrypted` event from a timeline:
+
+```zig
+var sent = try crypto.sendEncryptedText(io, allocator, &http, &session, room_id, &transaction_id, "Hello", .{});
+defer sent.deinit(allocator);
+
+var decrypted = try crypto.decryptRoomEvent(allocator, room_id, raw_event);
+defer decrypted.deinit(allocator);
+// Check `decrypted.encryption_info` before trusting the sender: decryption does not require a verified device.
+```
+
+An encrypted send never falls back to plaintext. `matrix_crypto.verification` and `matrix_crypto.backup` cover device verification and key recovery.
+
+## Media
+
+`matrix.media` streams uploads and authenticated downloads.
+
+```zig
+var uploaded = try matrix.media.upload(&http, allocator, session, reader, size, .{ .content_type = "image/png" });
+defer uploaded.deinit(allocator);
+if (uploaded != .uploaded) return error.UploadFailed;
+
+var sent = try client.sendMedia(allocator, .{
+    .room_id = room_id,
+    .transaction_id = &transaction_id,
+    .content = .{
+        .msgtype = .image,
+        .body = "photo.png",
+        .source = .{ .plain = try matrix.MxcUri.parse(uploaded.uploaded) },
+        .info = .{ .mimetype = "image/png", .size = size },
+    },
+}, .{});
+defer sent.deinit(allocator);
+
+var downloaded = try matrix.media.download(&http, allocator, session, uploaded.uploaded, writer, .{});
+defer downloaded.deinit(allocator);
+```
+
+In encrypted rooms use `media.uploadEncrypted` with `matrix_crypto.Client.sendEncryptedMedia`. If `media.downloadEncrypted` fails, discard everything it wrote, because it checks the hash at the end.
+
+## Relations
+
+`RelationView` resolves edits, reactions, replies, threads and redactions among the decoded events of one room. It borrows from the events, so keep them alive.
+
+```zig
+var view = try matrix.RelationView.init(allocator, events); // []const std.json.Value
+defer view.deinit();
+const content = view.content(event_id); // Includes the newest valid edit. Null after a redaction.
+const likes = view.reactionCount(event_id, "👍");
+const thread_events = view.threadCount(event_id);
+```
+
+## Spaces
+
+`spaces.walk` lists the rooms below a joined Space from local state. `spaces.hierarchy` asks the server, which can also describe rooms you have not joined.
+
+```zig
+var tree = try matrix.spaces.walk(allocator, &client.store, space_id, .{});
+defer tree.deinit();
+for (tree.nodes) |node| std.log.info("depth {d}, {t}", .{ node.depth, node.expansion });
+```
+
+## Search, push rules and calls
+
+`matrix.search` pages through the server's results, which exclude encrypted messages. `matrix.push_rules` edits rules and evaluates events locally. `matrix.calls` encodes call signaling, and the application provides WebRTC.
+
+```zig
+var found = try matrix.search.search(&http, allocator, session, .{ .search_term = "release", .order_by = .recent }, .{});
+defer found.deinit(allocator);
+```
 
 ## HTTP retries
 

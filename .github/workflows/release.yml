@@ -19,18 +19,14 @@ permissions:
   contents: read
 
 jobs:
-  verify:
-    name: Verify
+  version:
+    name: Check version
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 5
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
         with:
           persist-credentials: false
-
-      - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29
-        with:
-          version: '0.17.1'
 
       - name: Validate release tag and build.zig.zon version
         if: startsWith(github.ref, 'refs/tags/v')
@@ -47,18 +43,14 @@ jobs:
             exit 1
           fi
 
-      - name: Run CI checks (Debug)
-        run: zig build ci
-
-      - name: Run CI checks (ReleaseSafe)
-        run: zig build ci -Doptimize=ReleaseSafe
-
-      - name: Run integration tests
-        run: zig build test-integration
+  ci:
+    name: CI
+    needs: version
+    uses: ./.github/workflows/ci.yml
 
   release:
     name: Release
-    needs: verify
+    needs: ci
     runs-on: ubuntu-latest
     timeout-minutes: 20
     permissions:
@@ -76,7 +68,7 @@ jobs:
           version: '0.17.1'
 
       - name: Run GoReleaser
-        uses: goreleaser/goreleaser-action@v6
+        uses: goreleaser/goreleaser-action@e435ccd777264be153ace6237001ef4d979d3a7a # v6.4.0
         with:
           distribution: goreleaser
           version: '~> v2'
@@ -86,7 +78,7 @@ jobs:
 
       - name: Attest build provenance
         if: startsWith(github.ref, 'refs/tags/v')
-        uses: actions/attest-build-provenance@v2
+        uses: actions/attest-build-provenance@e8998f949152b193b063cb0ec769d69d929409be # v2.4.0
         with:
           subject-path: |
             dist/*.tar.gz

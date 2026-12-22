@@ -4,7 +4,7 @@
 
 ## Prerequisites
 
-- Clean `main` branch with green CI (including `zig build test-integration`).
+- Clean `main` branch with green CI (including the crypto and Synapse integration suites).
 - `zig` matching `minimum_zig_version` / CI version (`0.17.1`).
 - `goreleaser` v2 installed locally for optional dry-runs.
 
@@ -18,6 +18,9 @@
    ```sh
    zig build ci
    zig build ci -Doptimize=ReleaseSafe
+   zig build ci -Dcrypto=true
+   zig build test-integration
+   zig build test-integration-crypto -Dcrypto=true
    goreleaser check
    goreleaser release --snapshot --clean
    ```
@@ -31,7 +34,7 @@
    git tag -a v<VERSION> -m "Release v<VERSION>"
    git push origin main v<VERSION>
    ```
-   The workflow verifies that the tag matches `build.zig.zon`, runs `zig build ci`, `zig build ci -Doptimize=ReleaseSafe`, and `zig build test-integration`, and publishes the GitHub Release via GoReleaser.
+   The workflow verifies that the tag matches `build.zig.zon`, runs the complete [CI workflow](../.github/workflows/ci.yml) on every platform, including the crypto and Synapse integration suites, and publishes the GitHub Release via GoReleaser.
 6. **Post-release verification**:
    - Confirm the source archive, `checksums.txt`, and `zig fetch --save` snippet on the GitHub Release page.
    - Update downstream consumers (such as `zatrix`) with `zig fetch --save`.
