@@ -40,15 +40,24 @@ pub fn main(init: std.process.Init) !void {
     inline for (.{ searching, ruleManagement, signaling, turnCredentials }) |scenario| {
         var arena: std.heap.ArenaAllocator = .init(init.gpa);
         defer arena.deinit();
-        try scenario(Run{ .io = init.io, .a = arena.allocator(), .alice = &alice, .bob = &bob });
+        try retryCounts(scenario, .{Run{ .io = init.io, .a = arena.allocator(), .alice = &alice, .bob = &bob }});
     }
     for ([_][]const u8{ "11", "12" }) |version| {
         var arena: std.heap.ArenaAllocator = .init(init.gpa);
         defer arena.deinit();
-        try notifications(.{ .io = init.io, .a = arena.allocator(), .alice = &alice, .bob = &bob }, version);
+        try retryCounts(notifications, .{ Run{ .io = init.io, .a = arena.allocator(), .alice = &alice, .bob = &bob }, version });
     }
     try alice.logout();
     try bob.logout();
+}
+
+/// Every 30 seconds Synapse compacts its unread counts, and can then count a new event twice for good.
+/// Different counts therefore get one more attempt, in new rooms. A wrong evaluation fails both.
+fn retryCounts(comptime scenario: anytype, args: anytype) !void {
+    @call(.auto, scenario, args) catch |err| {
+        if (@as(anyerror, err) != error.CountsDiffer) return err;
+        try @call(.auto, scenario, args);
+    };
 }
 
 const Run = struct {
@@ -160,14 +169,11 @@ const Run = struct {
         if (expected_rule) |id| try std.testing.expectEqualStrings(id, match.?.rule_id);
         const notify = match != null and match.?.actions.notify();
         const highlight = notify and match.?.actions.highlight();
-        std.testing.expectEqual(notified + @intFromBool(notify), stored.notification_count) catch |err| {
-            std.debug.print("notification count after rule {s}\n", .{if (match) |m| m.rule_id else "none"});
-            return err;
-        };
-        std.testing.expectEqual(highlighted + @intFromBool(highlight), stored.highlight_count) catch |err| {
-            std.debug.print("highlight count after rule {s}\n", .{if (match) |m| m.rule_id else "none"});
-            return err;
-        };
+        if (stored.notification_count == notified + @intFromBool(notify) and stored.highlight_count == highlighted + @intFromBool(highlight)) return;
+        std.debug.print("after rule {s}: notifications {d} to {d}, highlights {d} to {d}\n", .{
+            if (match) |m| m.rule_id else "none", notified, stored.notification_count, highlighted, stored.highlight_count,
+        });
+        return error.CountsDiffer;
     }
 
     fn sendCall(self: Run, who: *Account, room: []const u8, content: calls.Content) ![]const u8 {
@@ -322,6 +328,7 @@ fn notifications(run: Run, version: []const u8) !void {
 
     const keyword: push.RuleRef = .{ .kind = .content, .rule_id = "probe-keyword" };
     try run.put(.{ .kind = .content, .rule_id = keyword.rule_id, .actions = &.{ .notify, .{ .highlight = true } }, .pattern = "kett*" });
+    errdefer run.remove(keyword) catch {};
     try expectSyncedOrder(run, &.{keyword.rule_id});
     try run.expectCounted(room, try run.sendText(room, "the Kettle boils", .text), keyword.rule_id);
     try run.remove(keyword);
@@ -329,6 +336,7 @@ fn notifications(run: Run, version: []const u8) !void {
 
     const muted = try run.pair(version);
     try run.put(.{ .kind = .room, .rule_id = muted, .actions = &.{} });
+    errdefer run.remove(.{ .kind = .room, .rule_id = muted }) catch {};
     for (0..20) |_| {
         try run.sync(run.bob);
         var rules = (try run.syncedRules(run.bob)).iterator(.room);
