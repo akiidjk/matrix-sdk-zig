@@ -1,5 +1,6 @@
 const std = @import("std");
 const matrix = @import("matrix");
+const account_data = matrix.account_data;
 const rooms = matrix.rooms;
 const oom = @import("support/oom.zig");
 const TestServer = @import("support/TestServer.zig");
@@ -104,6 +105,8 @@ const Call = enum {
     members,
     get_state,
     put_state,
+    get_account_data,
+    set_account_data,
 
     /// Returns null on success.
     fn run(call: Call, fixture: *Fixture, session: matrix.auth.Session, allocator: std.mem.Allocator, options: rooms.Options) rooms.Error!?rooms.Failure {
@@ -124,6 +127,8 @@ const Call = enum {
             .members => failure(allocator, try rooms.members(http, allocator, session, .{ .room_id = room_id }, options)),
             .get_state => failure(allocator, try rooms.getState(http, allocator, session, .{ .room_id = room_id, .event_type = "m.room.topic" }, options)),
             .put_state => failure(allocator, try rooms.putState(http, allocator, session, .{ .room_id = room_id, .event_type = "m.room.topic", .content = "{}" }, options)),
+            .get_account_data => failure(allocator, try account_data.get(http, allocator, &session, "m.direct", .{ .max_body_bytes = options.max_body_bytes, .timeout = options.timeout })),
+            .set_account_data => failure(allocator, try account_data.set(http, allocator, &session, "m.direct", "{}", .{ .max_body_bytes = options.max_body_bytes, .timeout = options.timeout })),
         };
     }
 
@@ -376,6 +381,41 @@ test "state is read and written under an encoded type and state key" {
     try fixture.expectRequest("PUT", room_path ++ "/state/m.space.child/%21c%3Ax", " {\"via\":[\"x\"],\"order\":1.0}");
 }
 
+test "account data is read and written for the session's user" {
+    const allocator = std.testing.allocator;
+    var fixture: Fixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const http = &fixture.client;
+    const path = api ++ "user/%40alice%2Fb%3Aexample.org/account_data/m.a%2Fb";
+
+    var stored = try account_data.set(http, allocator, &fixture.session, "m.a/b", " {\"n\":1.0}", .{});
+    defer stored.deinit(allocator);
+    try std.testing.expect(stored == .done);
+    try fixture.expectRequest("PUT", path, " {\"n\":1.0}");
+    var loaded = try account_data.get(http, allocator, &fixture.session, "m.a/b", .{});
+    defer loaded.deinit(allocator);
+    try std.testing.expectEqualStrings(default_body, loaded.content);
+    try fixture.expectRequest("GET", path, "");
+    try fixture.usePath("/missing");
+    var missing = try account_data.get(http, allocator, &fixture.session, "m.a/b", .{});
+    defer missing.deinit(allocator);
+    try std.testing.expect(missing == .not_found);
+
+    const requests = fixture.server.accepted.load(.acquire);
+    for ([_][2][]const u8{ .{ "", "{}" }, .{ "..", "{}" }, .{ "a\x00", "{}" }, .{ "\xff", "{}" }, .{ "t", "" }, .{ "t", "[]" }, .{ "t", "{} {}" } }) |bad| {
+        var outcome = try account_data.set(http, allocator, &fixture.session, bad[0], bad[1], .{});
+        defer outcome.deinit(allocator);
+        try std.testing.expect(outcome.failed == .invalid_request);
+    }
+    for ([_][]const u8{ "", ".", "a\x00" }) |bad| {
+        var outcome = try account_data.get(http, allocator, &fixture.session, bad, .{});
+        defer outcome.deinit(allocator);
+        try std.testing.expect(outcome.failed == .invalid_request);
+    }
+    try std.testing.expectEqual(requests, fixture.server.accepted.load(.acquire));
+}
+
 test "every endpoint classifies failures after one attempt" {
     const allocator = std.testing.allocator;
     var fixture: Fixture = undefined;
@@ -395,6 +435,8 @@ test "every endpoint classifies failures after one attempt" {
             .{ .path = "/drop", .expected = .transport },
             .{ .path = "/long", .options = .{ .max_body_bytes = 100 }, .expected = .response_too_large },
         }) |case| {
+            // Not a failure there.
+            if (call == .get_account_data and std.mem.eql(u8, case.path, "/missing")) continue;
             try fixture.usePath(case.path);
             var reason = (try call.run(&fixture, fixture.session, allocator, case.options)).?;
             defer reason.deinit();
@@ -607,6 +649,10 @@ test "requests clean up after every allocation failure" {
             read.deinit(allocator);
             var written = try rooms.putState(&target.client, allocator, target.session, .{ .room_id = room_id, .event_type = "t", .state_key = "k", .content = "{}" }, .{});
             written.deinit(allocator);
+            var stored = try account_data.set(&target.client, allocator, &target.session, "t", "{}", .{});
+            stored.deinit(allocator);
+            var loaded = try account_data.get(&target.client, allocator, &target.session, "t", .{});
+            loaded.deinit(allocator);
             var joined = try rooms.join(&target.client, allocator, target.session, .{ .room = "#a:x", .via = &.{"x"}, .reason = "r" }, .{});
             joined.deinit(allocator);
         }
