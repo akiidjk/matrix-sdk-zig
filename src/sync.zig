@@ -177,6 +177,10 @@ pub const ParseError = error{ InvalidSyncResponse, OutOfMemory };
 /// Parses a 200 response body. The result borrows `body`, which must outlive it.
 /// Ignores unknown fields. Events stay undecoded until `RawEvent.decode`.
 pub fn parseBatch(allocator: std.mem.Allocator, body: []const u8) ParseError!std.json.Parsed(Batch) {
+    return json.bounded(decodeBatch, allocator, body, error.InvalidSyncResponse);
+}
+
+fn decodeBatch(allocator: std.mem.Allocator, body: []const u8) ParseError!std.json.Parsed(Batch) {
     const doc = std.json.parseFromSlice(Batch, allocator, body, .{ .ignore_unknown_fields = true }) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => return error.InvalidSyncResponse,
