@@ -454,6 +454,28 @@ test "roomContext counts the joined members of a room without a summary" {
     try std.testing.expectEqual(2, found.context.member_count.?);
 }
 
+test "roomContext needs no more memory for a room with more members" {
+    var used: [2]usize = undefined;
+    for (&used, [_]usize{ 10, 1000 }) |*bytes, members| {
+        var store: matrix.SyncStore = .init(gpa);
+        defer store.deinit();
+        try store.restoreRoom(room_id, .{ .membership = .join });
+        for (0..members) |i| {
+            var key: [32]u8 = undefined;
+            try store.restoreState(room_id, .{
+                .key = .{ .event_type = "m.room.member", .state_key = try std.fmt.bufPrint(&key, "@u{d:0>4}:x", .{i}) },
+                .event = .{ .bytes = "{\"type\":\"m.room.member\",\"state_key\":\"@u:x\",\"sender\":\"@u:x\",\"event_id\":\"$m\",\"content\":{\"membership\":\"join\"}}" },
+            });
+        }
+        var counting = std.testing.FailingAllocator.init(gpa, .{});
+        var found = try push.roomContext(counting.allocator(), store.room(room_id).?, room_id, try matrix.UserId.parse("@alice:x"));
+        defer found.deinit();
+        try std.testing.expectEqual(members, found.context.member_count.?);
+        bytes.* = counting.allocated_bytes;
+    }
+    try std.testing.expectEqual(used[0], used[1]);
+}
+
 test "roomContext leaves what the room does not show unknown" {
     var store = SyncStore.init(gpa);
     defer store.deinit();

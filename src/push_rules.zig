@@ -523,7 +523,7 @@ pub fn roomContext(
         context.display_name = if (event.raw.object.get("content")) |content| stringField(content, "displayname") else null;
     }
     if (room.membership == .join) {
-        context.member_count = if (room.joined_member_count != 0) room.joined_member_count else try countJoined(a, room);
+        context.member_count = if (room.joined_member_count != 0) room.joined_member_count else try countJoined(allocator, room);
         if (try decodeState(a, room, "m.room.create", "")) |event| context.create = ce.Create.parse(event) catch null;
         const version: ce.RoomVersion = if (context.create) |create| create.room_version else .{ .unknown = "" };
         if (try decodeState(a, room, "m.room.power_levels", "")) |event| context.power_levels = ce.PowerLevels.parse(event, version) catch null;
@@ -532,18 +532,21 @@ pub fn roomContext(
 }
 
 /// Synapse sends the summary only with lazy-loaded members, and the state then holds them all.
-fn countJoined(a: std.mem.Allocator, room: *const SyncStore.Room) error{OutOfMemory}!?u64 {
+fn countJoined(allocator: std.mem.Allocator, room: *const SyncStore.Room) error{OutOfMemory}!?u64 {
+    var scratch: std.heap.ArenaAllocator = .init(allocator);
+    defer scratch.deinit();
     var count: u64 = 0;
     for (room.state.keys()) |key| {
         if (!std.mem.eql(u8, key.event_type, "m.room.member")) continue;
-        const event = try decodeState(a, room, key.event_type, key.state_key) orelse continue;
+        _ = scratch.reset(.retain_capacity);
+        const event = try decodeState(scratch.allocator(), room, key.event_type, key.state_key) orelse continue;
         const member = ce.Member.parse(event) catch continue;
         if (member.membership == .join) count += 1;
     }
     return if (count == 0) null else count;
 }
 
-/// Leaks into the arena on purpose.
+/// `a` must be an arena: the decoded event is never freed on its own.
 fn decodeState(a: std.mem.Allocator, room: *const SyncStore.Room, event_type: []const u8, state_key: []const u8) error{OutOfMemory}!?Event {
     const raw = room.stateEvent(event_type, state_key) orelse return null;
     const decoded = raw.decode(a) catch |err| switch (err) {
