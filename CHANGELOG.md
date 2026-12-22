@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+## [v0.5.0-rc.1] - 2026-12-22
+
+First prerelease. Every API is experimental and can change before 1.0. No version has received a security audit.
+
+- Add M11 `matrix.search` for server-side room event search, `matrix.push_rules` to manage push rules and evaluate events locally, and `matrix.calls` with `SyncClient.sendCall` for `m.call.*` signaling and TURN credentials.
+- Add M10 `matrix.spaces` (server hierarchy pages, local Space trees and validated parents), `matrix.community_events` and `matrix.permissions` for room versions 1-12. Extend `matrix.rooms` with knocks, kicks, bans, member lists, state access and Space creation. Timeline redactions now strip the matching current state event.
+- Add M9 `matrix.RelationView` and `matrix.relations`, which reconcile replies, edits, redactions, reactions and threads. `matrix_crypto.Client.decryptRoomEvent` takes `m.relates_to` only from the cleartext content.
 - Add M8 media support: streaming HTTP (`HttpClient.getStream`, `postStream`, `putStream` with caller-thread progress callbacks, `Content-Disposition`, non-2xx `error_body`, and retry-before-first-byte gating), `matrix.MxcUri` (with fuzz corpus), `matrix.encrypted_media` v2 (AES-256-CTR with 64-bit big-endian counter, SHA-256 verification, streaming `EncryptingReader`, and zeroing cleanup), typed `matrix.media_events` (`m.image`, `m.file`, `m.audio`, `m.video`), authenticated Matrix v1.19 `matrix.media` endpoints (`getConfig`, `create`, `upload`, `uploadCreated`, `uploadEncrypted`, `uploadCreatedEncrypted`, `download`, `thumbnail`, `downloadEncrypted`, `downloadEncryptedAlloc`), plain `SyncClient.sendMedia` and optional `-Dcrypto=true` `matrix_crypto.Client.sendEncryptedMedia`, and bounded disk `matrix.MediaCache` (atomic staging, constant-time SHA-256 verification, LRU eviction, POSIX `0700`/`0600` + `O_NOFOLLOW`, Windows inherited ACLs). Add offline suites (`tests/http_stream.zig`, `tests/encrypted_media.zig`, `tests/media.zig`, `tests/media_cache.zig`, and `sendEncryptedMedia` coverage in `tests/crypto_client.zig`) and live Synapse media probes (`tests/synapse_media.zig`, `tests/synapse_crypto_media.zig`).
 - Support native `x86_64` and `aarch64` builds of `matrix_crypto` (`-Dcrypto=true`) across GNU/Linux, macOS, and Windows (GNU and MSVC ABIs) via the portable `crypto/build_ffi.zig` helper (replacing `crypto/build.sh`), expose `matrix_crypto_import_library` on Windows, and add a cross-OS `crypto` job to GitHub Actions CI.
 - Add `matrix.HttpClient.delete` for single-attempt HTTP `DELETE` requests without redirects.

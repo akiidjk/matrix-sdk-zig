@@ -2,7 +2,7 @@
 
 This project is pre-release. No version has received a security audit. Use synthetic data for testing.
 
-Report vulnerabilities via [GitHub private reporting](https://github.com/akiidjk/matrix-sdk-zig/security/advisories/new) when enabled. If unavailable, request a private contact from the maintainer without disclosing details publicly. Include affected revision, impact and a minimal sanitized reproduction.
+Report vulnerabilities via [GitHub private reporting](https://github.com/akiidjk/matrix-sdk-zig/security/advisories/new) instead of a public issue. Include affected revision, impact and a minimal sanitized reproduction.
 
 Coordinate disclosure with the maintainer. Prepare a private fix and regression test, review it independently, then publish an advisory and upgrade guidance.
 
