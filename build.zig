@@ -373,6 +373,23 @@ fn addCrypto(
             check.dependOn(&exe.step);
             integration.addFileArg(test_files.addCopyFile(exe.getEmittedBin(), b.fmt("{s}{s}", .{ probe[0], exe_ext })));
         }
+        const soak_exe = b.addExecutable(.{ .name = "synapse-soak", .root_module = b.createModule(.{
+            .root_source_file = b.path("tests/synapse_soak.zig"),
+            .target = target,
+            .optimize = optimize,
+            .imports = &.{
+                .{ .name = "matrix", .module = matrix },
+                .{ .name = "matrix_sqlite", .module = sqlite },
+                .{ .name = "matrix_crypto", .module = matrix_crypto },
+            },
+        }) });
+        check.dependOn(&soak_exe.step);
+        const soak = b.addSystemCommand(&.{"sh"});
+        soak.addFileArg(b.path("infra/synapse/soak.sh"));
+        soak.addFileArg(test_files.addCopyFile(soak_exe.getEmittedBin(), b.fmt("synapse-soak{s}", .{exe_ext})));
+        // Shows progress while it runs.
+        soak.stdio = .inherit;
+        b.step("soak", "Exchange encrypted messages for hours while Synapse fails now and then").dependOn(&soak.step);
         b.step("test-integration-crypto", "Check E2EE exchange against disposable Synapse and PostgreSQL").dependOn(&integration.step);
 
         const server = live_server orelse return;

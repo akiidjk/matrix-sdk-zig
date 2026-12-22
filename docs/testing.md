@@ -70,6 +70,14 @@ Known costs in a room with 10,000 members, measured on 2026-12-22 on one Linux x
 - A sync with a redaction takes about 18 ms, because it searches the whole room state once per batch.
 - `push_rules.roomContext` takes about 70 ms when the server sends no room summary, because it decodes every member. Keep the result between events and rebuild it when the room state changes.
 
+## Soak test
+
+Run `zig build soak -Dcrypto=true -Doptimize=ReleaseSafe` on Linux with Docker Compose for 24 hours before a release, or set `SOAK_MINUTES`. Two accounts exchange about two encrypted messages per second, plus one attachment every two minutes, with a disposable Synapse. Every 20 minutes (`SOAK_FAULT_SECONDS`) the script pauses the homeserver for 25 seconds or restarts it. One account reopens its databases every two minutes and the other never does.
+
+The [probe](../tests/synapse_soak.zig) fails when a message is lost, repeated, out of order or undecryptable, when an attachment changes, when an outage lasts longer than 150 seconds, or when memory leaks. Runs of an hour or more also compare the last quarter with the first: the Zig heap may grow by 256 KiB, resident memory by 64 MiB and open files by 16. A row every two minutes shows these values, the size of the account database, the mean commit time and the mean send time, which includes outages. The database grows because the store keeps the whole timeline.
+
+A failed run keeps its databases and `outages.log` in `.zig-cache/soak`. The computer must stay awake. The test does not cover power loss, a killed client, more than one room, or servers other than Synapse.
+
 ## Public discovery
 
 Run either command manually to print the discovered homeserver URL and advertised versions. These examples make unauthenticated HTTPS requests to `/.well-known/matrix/client` and `/_matrix/client/versions`. Keep public network requests out of the offline test and CI suites.
@@ -89,7 +97,7 @@ Keep Zig unit tests beside their code. Add external contract, regression and int
 
 Study [libQuotient](https://github.com/quotient-im/libQuotient/blob/0.9.6.1/quotest/quotest.cpp), [mtxclient](https://github.com/Nheko-Reborn/mtxclient/blob/v0.10.1/tests/events.cpp) and [mautrix-go](https://github.com/mautrix/go/blob/v0.33.0/client_retry_test.go) for those cases. Use [Complement](https://github.com/matrix-org/complement) for scenario research. Evaluate [Complement-Crypto](https://github.com/matrix-org/complement-crypto) at M7. Interoperability is incremental and optional. No federation suite.
 
-As capabilities land, add live checks on trusted main, nightly and release runs. Run extended fuzzing periodically and before release, and add 24–72 hour soak runs. Track allocation counts, sync cost and memory growth. Target 95% lines for codecs and types, 90% for state, storage and overall, 85% for networking. Require behavioral evidence independently of percentages.
+As capabilities land, add live checks on trusted main, nightly and release runs. Run extended fuzzing periodically and before release, and run the soak test for 24–72 hours. Track allocation counts, sync cost and memory growth. Target 95% lines for codecs and types, 90% for state, storage and overall, 85% for networking. Require behavioral evidence independently of percentages.
 
 ## Planned build steps
 
