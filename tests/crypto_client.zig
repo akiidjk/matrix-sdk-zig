@@ -71,6 +71,9 @@ fn endpointHandler(_: std.Io, target: []const u8, w: *std.Io.Writer, state: *Tes
     if (std.mem.eql(u8, target, "/badjson200/_matrix/client/v3/keys/upload")) {
         return TestServer.replyJson(w, "200 OK", "not-json");
     }
+    if (std.mem.eql(u8, target, "/err403/_matrix/client/v3/rooms/" ++ encoded_room ++ "/joined_members")) {
+        return TestServer.replyJson(w, "403 Forbidden", "{\"errcode\":\"M_FORBIDDEN\",\"error\":\"not in room\"}");
+    }
     if (std.mem.eql(u8, target, "/err500/_matrix/client/v3/keys/upload")) {
         return TestServer.replyJson(w, "500 Internal Server Error", "boom");
     }
@@ -219,9 +222,23 @@ test "endpoints validate JSON, room encryption, member IDs cleanly without leaks
         };
         defer insecure_session.deinit(allocator);
 
-        var out = try endpoints.uploadKeys(&http, allocator, &insecure_session, "{}", .{});
-        defer out.deinit(allocator);
-        try std.testing.expect(out == .failed and out.failed == .insecure_base_url);
+        const s = &insecure_session;
+        inline for (.{
+            .{ endpoints.uploadKeys, .{ "{}", endpoints.Options{} } },
+            .{ endpoints.uploadSigningKeys, .{ "{}", null, endpoints.Options{} } },
+            .{ endpoints.sendToDevice, .{ "m.dummy", "t", "{}", endpoints.Options{} } },
+            .{ endpoints.roomEncryption, .{ room_id, endpoints.GetOptions{} } },
+            .{ endpoints.joinedMembers, .{ room_id, endpoints.GetOptions{} } },
+            .{ endpoints.sendRoomEvent, .{ room_id, "m.room.message", "t", "{}", endpoints.Options{} } },
+            .{ endpoints.backupVersion, .{ null, endpoints.GetOptions{} } },
+            .{ endpoints.deleteBackupVersion, .{ "1", endpoints.Options{} } },
+            .{ endpoints.uploadRoomKeys, .{ "1", "{}", endpoints.Options{} } },
+            .{ endpoints.setAccountData, .{ "org.example", "{}", endpoints.Options{} } },
+        }) |call| {
+            var out = try @call(.auto, call[0], .{ &http, allocator, s } ++ call[1]);
+            defer if (@typeInfo(@TypeOf(@TypeOf(out).deinit)).@"fn".param_types.len == 1) out.deinit() else out.deinit(allocator);
+            try std.testing.expect(out == .failed and out.failed == .insecure_base_url);
+        }
         try std.testing.expectEqual(@as(usize, 0), server.requests.load(.acquire));
     }
 
@@ -268,6 +285,16 @@ test "endpoints validate JSON, room encryption, member IDs cleanly without leaks
         var out = try endpoints.joinedMembers(&http, allocator, &badmem_session, room_id, .{});
         defer out.deinit(allocator);
         try std.testing.expect(out == .failed and out.failed == .invalid_response);
+    }
+
+    // The error of a refused member list reaches the caller.
+    {
+        var forbidden = try makeSession(allocator, &server, "/err403", alice, alice_device, "tok");
+        defer forbidden.deinit(allocator);
+        var out = try endpoints.joinedMembers(&http, allocator, &forbidden, room_id, .{});
+        defer out.deinit(allocator);
+        try std.testing.expect(out == .failed and out.failed == .matrix_error);
+        try std.testing.expectEqualStrings("M_FORBIDDEN", out.failed.matrix_error.value.errcode);
     }
 
     // Top-level errcode key on HTTP 200 joined_members is rejected.

@@ -23,7 +23,12 @@ pub const RawEvent = struct {
 
     /// Only supports `std.json.Scanner` over complete input.
     pub fn jsonParse(_: std.mem.Allocator, source: anytype, _: std.json.ParseOptions) std.json.ParseError(@TypeOf(source.*))!RawEvent {
-        _ = try source.peekNextTokenType(); // Skips the whitespace and comma before the value.
+        // Also skips the whitespace and comma before the value.
+        switch (try source.peekNextTokenType()) {
+            // A closing bracket of the wrong kind. `skipValue` would panic.
+            .object_end, .array_end, .end_of_document => return error.SyntaxError,
+            else => {},
+        }
         const start = source.cursor;
         try source.skipValue();
         return .{ .bytes = source.input[start..source.cursor] };
@@ -331,10 +336,8 @@ fn writeTarget(w: *std.Io.Writer, base: []const u8, options: Options) std.Io.Wri
 }
 
 test "fuzz batch parsing" {
-    try std.testing.fuzz({}, struct {
-        fn run(_: void, smith: *std.testing.Smith) !void {
-            var bytes: [2048]u8 = undefined;
-            const input = bytes[0..smith.slice(&bytes)];
+    try @import("fuzz.zig").fuzz(struct {
+        fn check(input: []const u8) !void {
             const doc = parseBatch(std.testing.allocator, input) catch return;
             defer doc.deinit();
             for (doc.value.to_device.events) |raw| {
@@ -342,8 +345,8 @@ test "fuzz batch parsing" {
                 event.deinit();
             }
         }
-    }.run, .{ .corpus = &.{
+    }.check, &.{
         "{\"next_batch\":\"s\",\"to_device\":{\"events\":[{\"type\":\"x\",\"content\":{}} , 1]}}",
         "{\"next_batch\":\"\\u0073\",\"rooms\":{\"join\":{\"!r\":{\"timeline\":{\"events\":[]}}}}}",
-    } });
+    });
 }

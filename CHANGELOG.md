@@ -26,6 +26,7 @@ Additions:
 Fixes:
 
 - Failures of `sync`, `SyncClient.next`, `messages`, `auth`, `oauth` and `discovery` keep the HTTP `Retry-After` header, which was dropped.
+- A response with a mismatched bracket in a list of events, such as `{"next_batch":"s","to_device":{"events":[1}}`, is an `invalid_response`. It aborted the process in `sync`, `messages`, `search` and `spaces.hierarchy`, so a hostile or broken homeserver could stop the application.
 
 ## [v0.5.0-rc.1] - 2026-12-22
 

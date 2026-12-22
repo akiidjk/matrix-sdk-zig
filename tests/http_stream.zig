@@ -297,6 +297,8 @@ test "getStream reports truncated and malformed bodies" {
                 try w.writeAll(gzip_head ++ "48\r\n\r\n" ++ gzip_64 ++ gzip_64);
             } else if (eql(target, "/gzip-data")) {
                 try w.writeAll(gzip_head ++ "12\r\n\r\nnot gzipped!");
+            } else if (eql(target, "/compress")) {
+                try w.writeAll("HTTP/1.1 200 OK\r\nContent-Encoding: compress\r\nContent-Length: 1\r\n\r\nx");
             } else return error.UnexpectedTarget;
             return false;
         }
@@ -310,6 +312,7 @@ test "getStream reports truncated and malformed bodies" {
         .{ "/gzip-end", error.TruncatedResponse },
         .{ "/gzip-members", error.InvalidResponse },
         .{ "/gzip-data", error.InvalidResponse },
+        .{ "/compress", error.UnsupportedContentEncoding },
     };
     for (cases) |case| {
         var sink_buf: [128]u8 = undefined;

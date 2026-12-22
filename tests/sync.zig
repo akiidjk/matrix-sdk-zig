@@ -57,6 +57,17 @@ test "parseBatch needs only next_batch" {
     try std.testing.expect(doc.value.device_unused_fallback_key_types == null);
 }
 
+test "parseBatch reads null optional fields as absent" {
+    const doc = try sync.parseBatch(std.testing.allocator,
+        \\{"next_batch":"s","device_unused_fallback_key_types":null,"rooms":{"join":{"!r":{"timeline":{"prev_batch":null},"summary":{"m.heroes":null,"m.joined_member_count":null}}}}}
+    );
+    defer doc.deinit();
+    try std.testing.expect(doc.value.device_unused_fallback_key_types == null);
+    const joined = doc.value.rooms.join.map.get("!r").?;
+    try std.testing.expect(joined.timeline.prev_batch == null);
+    try std.testing.expect(joined.summary.@"m.heroes" == null and joined.summary.@"m.joined_member_count" == null);
+}
+
 test "hostile events cannot make a batch unreadable" {
     const deep = "{\"type\":\"x\",\"content\":{\"a\":" ++ @as([300]u8, @splat('[')) ++ @as([300]u8, @splat(']')) ++ "}}";
     const body = "{\"next_batch\":\"s2\",\"rooms\":{\"join\":{\"!r\":{\"timeline\":{\"events\":[ " ++ deep ++
@@ -89,6 +100,9 @@ test "parseBatch rejects malformed envelopes" {
         "{\"next_batch\":\"s\",\"device_lists\":{\"changed\":[[65]]}}",
         "{\"next_batch\":\"s\",\"device_unused_fallback_key_types\":[[65]]}",
         "{\"next_batch\":\"s\",\"rooms\":{\"join\":{\"!r\":{\"timeline\":{\"prev_batch\":[65]}}}}}",
+        // The scanner announces the mismatched bracket as a token, which `skipValue` must never see.
+        "{\"next_batch\":\"s\",\"to_device\":{\"events\":[1}}",
+        "{\"next_batch\":\"s\",\"rooms\":{\"join\":{\"!r\":{\"timeline\":{\"events\":[{}}}}}}",
         "{\"next_batch\":\"s\",\"rooms\":{\"join\":{\"!r\":{\"summary\":{\"m.heroes\":[[65]]}}}}}",
         "{\"next_batch\":\"s\",\"rooms\":{\"join\":{\"!r\":{\"summary\":{\"m.joined_member_count\":\"1\"}}}}}",
         "{\"next_batch\":\"s\",\"rooms\":{\"join\":{\"!r\":{\"unread_notifications\":{\"highlight_count\":1.0}}}}}",
