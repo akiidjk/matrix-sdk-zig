@@ -151,6 +151,8 @@ test {
     _ = @import("relations.zig");
     _ = @import("community_events.zig");
     _ = @import("spaces.zig");
+    _ = @import("directory.zig");
+    _ = @import("notifications.zig");
     _ = @import("search.zig");
     _ = @import("push_rules.zig");
     _ = @import("calls.zig");

@@ -74,6 +74,7 @@ fn live(io: std.Io, alice: *Account, bob: *Account, db: *Store) !void {
     defer gpa.free(joined);
     if (!std.mem.eql(u8, room_id, joined)) return error.WrongRoom;
     try bob.syncUntil(room_id, .join, "org.example.synthetic");
+    try directoryRound(io, alice, bob, room_id, alias);
 
     var filter = try rooms.uploadFilter(alice.http, gpa, &alice.session, "{\"room\":{\"timeline\":{\"limit\":2}}}", options);
     defer filter.deinit(gpa);
@@ -114,6 +115,72 @@ fn live(io: std.Io, alice: *Account, bob: *Account, db: *Store) !void {
     try expectDone(gpa, try rooms.leave(bob.http, gpa, &bob.session, room_id, "synthetic", options));
     try bob.syncUntil(room_id, .leave, null);
     try expectDone(gpa, try rooms.leave(alice.http, gpa, &alice.session, room_id, null, options));
+}
+
+/// Creates, resolves, lists and deletes a second alias of the room, whose canonical alias is
+/// `#name`. Then publishes a public room, finds it by its random name and unpublishes it.
+fn directoryRound(io: std.Io, alice: *Account, bob: *Account, room_id: []const u8, name: []const u8) !void {
+    const gpa = alice.gpa;
+    const directory = matrix.directory;
+    const found: directory.Options = .{ .timeout = timeout };
+    const extra = try std.fmt.allocPrint(gpa, "#{s}-extra:{s}", .{ name, accounts.server });
+    defer gpa.free(extra);
+    const canonical = try std.fmt.allocPrint(gpa, "#{s}:{s}", .{ name, accounts.server });
+    defer gpa.free(canonical);
+
+    try expectDone(gpa, try directory.createAlias(alice.http, gpa, &alice.session, extra, room_id, found));
+    errdefer expectDone(gpa, directory.deleteAlias(alice.http, gpa, &alice.session, extra, found) catch .done) catch {};
+    {
+        var resolved = try directory.resolveAlias(bob.http, gpa, &bob.session, extra, found);
+        defer resolved.deinit(gpa);
+        if (resolved != .resolved or !std.mem.eql(u8, resolved.resolved.room_id, room_id)) return error.WrongAlias;
+        var listed = try directory.localAliases(alice.http, gpa, &alice.session, room_id, found);
+        defer listed.deinit(gpa);
+        if (listed != .aliases) return error.AliasesNotListed;
+        for ([_][]const u8{ canonical, extra }) |expected| {
+            for (listed.aliases.items) |alias| {
+                if (std.mem.eql(u8, alias, expected)) break;
+            } else return error.AliasNotListed;
+        }
+    }
+    try expectDone(gpa, try directory.deleteAlias(alice.http, gpa, &alice.session, extra, found));
+    var gone = try directory.resolveAlias(bob.http, gpa, &bob.session, extra, found);
+    defer gone.deinit(gpa);
+    if (gone != .failed or gone.failed != .matrix_error or gone.failed.matrix_error.value.status != 404) return error.AliasNotDeleted;
+
+    // Synapse lists only rooms that can be joined or knocked on without an invite, or are world readable.
+    const open = try expectRoom(try rooms.create(alice.http, gpa, &alice.session, .{ .name = name, .preset = .public_chat }, options));
+    defer gpa.free(open);
+    defer expectDone(gpa, rooms.leave(alice.http, gpa, &alice.session, open, null, options) catch .done) catch {};
+    var published = try directory.setVisibility(alice.http, gpa, &alice.session, open, .public, found);
+    defer published.deinit(gpa);
+    // A real server may reserve its room list for administrators.
+    if (!accounts.is_synapse and published == .failed and published.failed == .matrix_error and published.failed.matrix_error.value.status == 403) return;
+    if (published != .done) return error.NotPublished;
+    errdefer expectDone(gpa, directory.setVisibility(alice.http, gpa, &alice.session, open, .private, found) catch .done) catch {};
+    try expectVisibility(alice, open, .public);
+    // The server indexes the room list in the background.
+    for (0..20) |_| {
+        if (try isListed(bob, open, name)) break;
+        try io.sleep(.fromMilliseconds(500), .awake);
+    } else return error.PublishedRoomNotFound;
+    try expectDone(gpa, try directory.setVisibility(alice.http, gpa, &alice.session, open, .private, found));
+    try expectVisibility(alice, open, .private);
+    if (try isListed(bob, open, name)) return error.RoomStillListed;
+}
+
+fn expectVisibility(account: *Account, room_id: []const u8, expected: rooms.Visibility) !void {
+    var outcome = try matrix.directory.getVisibility(account.http, account.gpa, &account.session, room_id, .{ .timeout = timeout });
+    defer outcome.deinit(account.gpa);
+    if (outcome != .visibility or outcome.visibility != expected) return error.WrongVisibility;
+}
+
+fn isListed(account: *Account, room_id: []const u8, search_term: []const u8) !bool {
+    var outcome = try matrix.directory.publicRooms(account.http, account.gpa, &account.session, .{ .search_term = search_term }, .{ .timeout = timeout });
+    defer outcome.deinit(account.gpa);
+    if (outcome != .page or outcome.page.malformed_rooms != 0) return error.RoomListFailed;
+    for (outcome.page.rooms) |room| if (std.mem.eql(u8, room.room_id.bytes, room_id)) return true;
+    return false;
 }
 
 /// Pages through the gap, then requires everything after `before` to be exactly `sent`, in order.

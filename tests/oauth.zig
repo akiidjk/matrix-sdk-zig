@@ -399,3 +399,203 @@ test "legacy SSO goes from the redirect URL through the callback to a token logi
     defer outcome.deinit(allocator);
     try std.testing.expect(outcome == .authenticated);
 }
+
+const registration_body =
+    "{\"client_id\":\"synthetic-client\",\"client_secret\":\"synthetic_tok_secret\",\"registration_access_token\":\"synthetic_tok_access\"," ++
+    "\"redirect_uris\":[\"https://app.example.com/callback\"],\"grant_types\":[\"authorization_code\"],\"org.example\":1}";
+const web_client: oauth.ClientMetadata = .{
+    .client_uri = "https://example.com/",
+    .redirect_uris = &.{"https://app.example.com/callback"},
+    .application_type = .web,
+};
+const native_client: oauth.ClientMetadata = .{
+    .client_uri = "https://Example.com/app",
+    .redirect_uris = &.{ "com.example.app:/callback", "com.example:/", "com.example:callback", "http://localhost/callback", "http://127.0.0.1/callback", "http://[::1]/callback", "https://example.com/cb?q=1" },
+    .application_type = .native,
+    .client_name = "Synthetic",
+    .logo_uri = "https://cdn.EXAMPLE.com/logo.png",
+    .tos_uri = "https://example.com:8443/tos",
+    .policy_uri = "https://example.com/policy#top",
+};
+const loopback_register: oauth.RegistrationOptions = .{ .scheme_policy = .allow_loopback_http };
+
+fn registrationHandler(_: std.Io, target: []const u8, w: *std.Io.Writer, state: *TestServer) !bool {
+    if (!std.mem.eql(u8, state.lastMethod(), "POST")) return error.UnexpectedMethod;
+    if (std.mem.eql(u8, target, "/register")) return TestServer.replyJson(w, "201 Created", registration_body);
+    if (std.mem.eql(u8, target, "/bare")) return TestServer.replyJson(w, "201 Created", "{\"client_id\":\"c\"}");
+    if (std.mem.eql(u8, target, "/ok")) return TestServer.replyJson(w, "200 OK", "{\"client_id\":\"c\"}");
+    if (std.mem.eql(u8, target, "/denied")) return TestServer.replyJson(w, "400 Bad Request", "{\"error\":\"invalid_redirect_uri\"}");
+    if (std.mem.eql(u8, target, "/gateway")) return TestServer.replyJson(w, "502 Bad Gateway", "oops");
+    if (std.mem.eql(u8, target, "/redirect")) {
+        try w.writeAll("HTTP/1.1 307 Temporary Redirect\r\nLocation: /register\r\nContent-Length: 0\r\n\r\n");
+        return true;
+    }
+    if (std.mem.eql(u8, target, "/stall")) {
+        state.stall();
+        return false;
+    }
+    const bodies = [_][2][]const u8{
+        .{ "/malformed", "[]" },
+        .{ "/no-id", "{}" },
+        .{ "/empty-id", "{\"client_id\":\"\"}" },
+        .{ "/bad-id", "{\"client_id\":\"a\\n\"}" },
+        .{ "/number-id", "{\"client_id\":1}" },
+        .{ "/bad-list", "{\"client_id\":\"c\",\"grant_types\":\"authorization_code\"}" },
+        .{ "/other-uris", "{\"client_id\":\"c\",\"redirect_uris\":[\"https://example.com/other\"]}" },
+        .{ "/no-uris", "{\"client_id\":\"c\",\"redirect_uris\":[]}" },
+    };
+    for (bodies) |case| if (std.mem.eql(u8, target, case[0])) return TestServer.replyJson(w, "201 Created", case[1]);
+    return error.UnexpectedTarget;
+}
+
+test "registerClient posts the metadata of a public client and reads what was registered" {
+    const io = std.testing.io;
+    const allocator = std.testing.allocator;
+    var server: TestServer = undefined;
+    try server.start(io, registrationHandler);
+    defer server.deinit();
+    var client = matrix.HttpClient.init(allocator, io);
+    defer client.deinit();
+    var url_buf: [128]u8 = undefined;
+
+    {
+        var outcome = try oauth.registerClient(&client, allocator, try server.url(&url_buf, "/register"), web_client, .{});
+        defer outcome.deinit(allocator);
+        try std.testing.expect(outcome.failed == .insecure_endpoint);
+        try std.testing.expectEqual(0, server.accepted.load(.acquire));
+    }
+    {
+        var outcome = try oauth.registerClient(&client, allocator, try server.url(&url_buf, "/register"), web_client, loopback_register);
+        defer outcome.deinit(allocator);
+        try std.testing.expectEqualStrings("synthetic-client", outcome.registration.client_id);
+        try std.testing.expectEqualStrings("https://app.example.com/callback", outcome.registration.redirect_uris.?[0]);
+        try std.testing.expectEqual(1, outcome.registration.grant_types.?.len);
+        try std.testing.expectEqualStrings("application/json", server.lastHeader("content-type").?);
+        try std.testing.expect(server.lastHeader("authorization") == null);
+        try std.testing.expectEqualStrings(
+            "{\"client_uri\":\"https://example.com/\",\"redirect_uris\":[\"https://app.example.com/callback\"],\"application_type\":\"web\"," ++
+                "\"token_endpoint_auth_method\":\"none\",\"response_types\":[\"code\"],\"grant_types\":[\"authorization_code\",\"refresh_token\"]}",
+            server.lastBody(),
+        );
+    }
+    {
+        var outcome = try oauth.registerClient(&client, allocator, try server.url(&url_buf, "/bare"), native_client, loopback_register);
+        defer outcome.deinit(allocator);
+        try std.testing.expect(outcome.registration.redirect_uris == null and outcome.registration.grant_types == null);
+        try std.testing.expectEqualStrings(
+            "{\"client_uri\":\"https://Example.com/app\",\"client_name\":\"Synthetic\",\"logo_uri\":\"https://cdn.EXAMPLE.com/logo.png\"," ++
+                "\"tos_uri\":\"https://example.com:8443/tos\",\"policy_uri\":\"https://example.com/policy#top\"," ++
+                "\"redirect_uris\":[\"com.example.app:/callback\",\"com.example:/\",\"com.example:callback\",\"http://localhost/callback\"," ++
+                "\"http://127.0.0.1/callback\",\"http://[::1]/callback\",\"https://example.com/cb?q=1\"],\"application_type\":\"native\"," ++
+                "\"token_endpoint_auth_method\":\"none\",\"response_types\":[\"code\"],\"grant_types\":[\"authorization_code\",\"refresh_token\"]}",
+            server.lastBody(),
+        );
+    }
+}
+
+test "registerClient refuses invalid metadata before connecting" {
+    const allocator = std.testing.allocator;
+    var server: TestServer = undefined;
+    try server.start(std.testing.io, registrationHandler);
+    defer server.deinit();
+    var client = matrix.HttpClient.init(allocator, std.testing.io);
+    defer client.deinit();
+    var url_buf: [128]u8 = undefined;
+    const url = try server.url(&url_buf, "/register");
+
+    var invalid: std.ArrayList(oauth.ClientMetadata) = .empty;
+    defer invalid.deinit(allocator);
+    for ([_][]const u8{ "", "http://example.com/", "https://user@example.com/", "https://u:p@example.com/", "https:/example.com", "https://", "https://exa mple.com/", "https://evil.test\\.example.com/", "com.example:/" }) |bad| {
+        var metadata = web_client;
+        metadata.client_uri = bad;
+        try invalid.append(allocator, metadata);
+    }
+    const elsewhere = [_][]const u8{ "", "http://example.com/a", "https://evilexample.com/a", "https://com/a", "https://example.com.evil.test/a", "https://user@example.com/a", "https://evil.test\\.example.com/a", "https://evil.test?.example.com/a", "https://%65xample.com/a" };
+    for (elsewhere) |bad| {
+        for ([_]usize{ 0, 1, 2 }) |field| {
+            var metadata = web_client;
+            switch (field) {
+                0 => metadata.logo_uri = bad,
+                1 => metadata.tos_uri = bad,
+                else => metadata.policy_uri = bad,
+            }
+            try invalid.append(allocator, metadata);
+        }
+    }
+    var no_redirects = web_client;
+    no_redirects.redirect_uris = &.{};
+    try invalid.append(allocator, no_redirects);
+    var bad_name = web_client;
+    bad_name.client_name = "\xff";
+    try invalid.append(allocator, bad_name);
+    const web_redirects = elsewhere ++ [_][]const u8{ "https://example.com/a#f", "http://localhost/", "com.example.app:/callback" };
+    const native_redirects = elsewhere ++ [_][]const u8{
+        "https://example.com/a#f",    "com.example.app:/a#f",       "example:/callback",             "com.examplex:/a",
+        "com.example.app://callback", "https://localhost/callback", "http://localhost:1234/cb",      "http://localhost:/cb",
+        "http://127.0.0.2/cb",        "http://user@localhost/cb",   "http://localhost.evil.test/cb", "com.example.app:/a b",
+    };
+    var lists: [web_redirects.len + native_redirects.len][2][]const u8 = undefined;
+    for (web_redirects, lists[0..web_redirects.len]) |bad, *list| {
+        // A valid URI first, so that every entry is checked.
+        list.* = .{ "https://example.com/ok", bad };
+        var metadata = web_client;
+        metadata.redirect_uris = list;
+        try invalid.append(allocator, metadata);
+    }
+    for (native_redirects, lists[web_redirects.len..]) |bad, *list| {
+        list.* = .{ "com.example:/ok", bad };
+        var metadata = native_client;
+        metadata.redirect_uris = list;
+        try invalid.append(allocator, metadata);
+    }
+
+    for (invalid.items) |metadata| {
+        var outcome = try oauth.registerClient(&client, allocator, url, metadata, loopback_register);
+        defer outcome.deinit(allocator);
+        std.testing.expect(outcome == .failed and outcome.failed == .invalid_request) catch |err| {
+            std.debug.print("accepted: {s} {s} {?s}\n", .{ metadata.client_uri, if (metadata.redirect_uris.len != 0) metadata.redirect_uris[metadata.redirect_uris.len - 1] else "", metadata.logo_uri });
+            return err;
+        };
+    }
+    for ([_][]const u8{ "nope", "https://a.example/r#f" }) |endpoint| {
+        var outcome = try oauth.registerClient(&client, allocator, endpoint, web_client, .{});
+        defer outcome.deinit(allocator);
+        try std.testing.expect(outcome.failed == .invalid_endpoint);
+    }
+    try std.testing.expectEqual(0, server.accepted.load(.acquire));
+}
+
+test "registerClient classifies failures after one attempt" {
+    const io = std.testing.io;
+    const allocator = std.testing.allocator;
+    var server: TestServer = undefined;
+    try server.start(io, registrationHandler);
+    defer server.deinit();
+    var client = matrix.HttpClient.init(allocator, io);
+    defer client.deinit();
+    var url_buf: [128]u8 = undefined;
+
+    const Case = struct { path: []const u8, options: oauth.RegistrationOptions = loopback_register, expected: std.meta.Tag(oauth.RegistrationFailure) };
+    for ([_]Case{
+        .{ .path = "/ok", .expected = .http_status },
+        .{ .path = "/denied", .expected = .oauth_error },
+        .{ .path = "/gateway", .expected = .http_status },
+        .{ .path = "/redirect", .expected = .http_status },
+        .{ .path = "/malformed", .expected = .invalid_response },
+        .{ .path = "/no-id", .expected = .invalid_response },
+        .{ .path = "/empty-id", .expected = .invalid_response },
+        .{ .path = "/bad-id", .expected = .invalid_response },
+        .{ .path = "/number-id", .expected = .invalid_response },
+        .{ .path = "/bad-list", .expected = .invalid_response },
+        .{ .path = "/other-uris", .expected = .invalid_response },
+        .{ .path = "/no-uris", .expected = .invalid_response },
+        .{ .path = "/register", .options = .{ .scheme_policy = .allow_loopback_http, .max_body_bytes = 8 }, .expected = .response_too_large },
+        .{ .path = "/stall", .options = .{ .scheme_policy = .allow_loopback_http, .timeout = .{ .duration = .{ .raw = .fromMilliseconds(150), .clock = .awake } } }, .expected = .transport },
+    }, 1..) |case, count| {
+        var outcome = try oauth.registerClient(&client, allocator, try server.url(&url_buf, case.path), web_client, case.options);
+        defer outcome.deinit(allocator);
+        try std.testing.expectEqual(case.expected, std.meta.activeTag(outcome.failed));
+        try std.testing.expectEqual(count, server.requests.load(.acquire));
+    }
+    try server.releaseStall();
+}

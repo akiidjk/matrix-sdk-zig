@@ -8,6 +8,8 @@ const HttpClient = @import("HttpClient.zig");
 const identifiers = @import("identifiers.zig");
 const json = @import("json.zig");
 const permissions = @import("permissions.zig");
+const room_summary = @import("room_summary.zig");
+const string = room_summary.string;
 const rooms_api = @import("rooms.zig");
 const secret = @import("secret.zig");
 const Session = @import("auth.zig").Session;
@@ -118,11 +120,7 @@ pub fn parsePage(allocator: std.mem.Allocator, body: []const u8) ParseError!Hier
 }
 
 fn decodeRoom(a: std.mem.Allocator, raw: Value) error{OutOfMemory}!?HierarchyRoom {
-    if (raw != .object) return null;
-    const room_id = RoomId.parse(string(raw, "room_id") orelse return null) catch return null;
-    const members = unsigned(raw, "num_joined_members") orelse return null;
-    const world_readable = flag(raw, "world_readable") orelse return null;
-    const guest_can_join = flag(raw, "guest_can_join") orelse return null;
+    const room = room_summary.decode(raw) orelse return null;
     var children: std.ArrayList(SpaceChild) = .empty;
     for (array(raw, "children_state") orelse return null) |item| {
         const event = Event.fromValue(item) catch continue;
@@ -135,20 +133,16 @@ fn decodeRoom(a: std.mem.Allocator, raw: Value) error{OutOfMemory}!?HierarchyRoo
         if (item == .string) try allowed.append(a, RoomId.parse(item.string) catch continue);
     }
     return .{
-        .room_id = room_id,
-        .num_joined_members = members,
-        .world_readable = world_readable,
-        .guest_can_join = guest_can_join,
-        .name = string(raw, "name"),
-        .topic = string(raw, "topic"),
-        .avatar_url = string(raw, "avatar_url"),
-        .canonical_alias = if (string(raw, "canonical_alias")) |text| identifiers.RoomAlias.parse(text) catch null else null,
-        .room_type = string(raw, "room_type"),
-        // A malformed rule must not read as public.
-        .join_rule = if (raw.object.contains("join_rule"))
-            std.meta.stringToEnum(community_events.JoinRule, string(raw, "join_rule") orelse "") orelse .unknown
-        else
-            .public,
+        .room_id = room.room_id,
+        .num_joined_members = room.num_joined_members,
+        .world_readable = room.world_readable,
+        .guest_can_join = room.guest_can_join,
+        .name = room.name,
+        .topic = room.topic,
+        .avatar_url = room.avatar_url,
+        .canonical_alias = room.canonical_alias,
+        .room_type = room.room_type,
+        .join_rule = room.join_rule,
         .allowed_room_ids = allowed.items,
         .room_version = if (string(raw, "room_version")) |text| community_events.RoomVersion.parse(text) else null,
         .encryption = string(raw, "encryption"),
@@ -157,25 +151,9 @@ fn decodeRoom(a: std.mem.Allocator, raw: Value) error{OutOfMemory}!?HierarchyRoo
     };
 }
 
-fn string(object: Value, name: []const u8) ?[]const u8 {
-    const value = object.object.get(name) orelse return null;
-    return if (value == .string) value.string else null;
-}
-
-fn flag(object: Value, name: []const u8) ?bool {
-    const value = object.object.get(name) orelse return null;
-    return if (value == .bool) value.bool else null;
-}
-
 fn array(object: Value, name: []const u8) ?[]const Value {
     const value = object.object.get(name) orelse return null;
     return if (value == .array) value.array.items else null;
-}
-
-/// `json.parse` keeps every number as text.
-fn unsigned(object: Value, name: []const u8) ?u64 {
-    const value = object.object.get(name) orelse return null;
-    return if (value == .number_string) std.fmt.parseUnsigned(u64, value.number_string, 10) catch null else null;
 }
 
 pub const Failure = rooms_api.Failure;
