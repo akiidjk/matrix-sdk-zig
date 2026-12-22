@@ -280,12 +280,10 @@ const WireResult = struct {
 };
 
 test "fuzz search response" {
-    try std.testing.fuzz({}, struct {
-        fn run(_: void, smith: *std.testing.Smith) !void {
-            var bytes: [2048]u8 = undefined;
-            const input = bytes[0..smith.slice(&bytes)];
+    try @import("fuzz.zig").fuzz(struct {
+        fn check(input: []const u8) !void {
             var page = parsePage(std.testing.allocator, input) catch return;
             page.deinit();
         }
-    }.run, .{ .corpus = &.{"{\"search_categories\":{\"room_events\":{\"results\":[{\"rank\":1}]}}}"} });
+    }.check, &.{"{\"search_categories\":{\"room_events\":{\"results\":[{\"rank\":1}]}}}"});
 }

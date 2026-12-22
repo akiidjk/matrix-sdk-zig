@@ -48,10 +48,8 @@ test "user identifiers are bounded by bytes including sigil and domain" {
 }
 
 test "fuzz user ID round trip" {
-    try std.testing.fuzz({}, struct {
-        fn run(_: void, smith: *std.testing.Smith) !void {
-            var bytes: [300]u8 = undefined;
-            const input = bytes[0..smith.slice(&bytes)];
+    try @import("fuzz.zig").fuzz(struct {
+        fn check(input: []const u8) !void {
             const user = parseHistorical(input) catch return;
             var buffer: [255]u8 = undefined;
             const output = try std.fmt.bufPrint(&buffer, "@{s}:{s}", .{ user.localpart, user.server.bytes });
@@ -61,5 +59,5 @@ test "fuzz user ID round trip" {
                 try std.testing.expectEqualStrings(user.bytes, strict.bytes);
             } else |err| try std.testing.expectEqual(error.InvalidLocalpart, err);
         }
-    }.run, .{ .corpus = &.{ "@alice:example.org", "@:x", "@a:[::1]:443", "@a:\x00" } });
+    }.check, &.{ "@alice:example.org", "@:x", "@a:[::1]:443", "@a:\x00" });
 }

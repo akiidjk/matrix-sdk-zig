@@ -547,10 +547,8 @@ pub fn getTurnServer(client: *HttpClient, allocator: std.mem.Allocator, session:
 }
 
 test "fuzz call events" {
-    try std.testing.fuzz({}, struct {
-        fn run(_: void, smith: *std.testing.Smith) !void {
-            var bytes: [1024]u8 = undefined;
-            const input = bytes[0..smith.slice(&bytes)];
+    try @import("fuzz.zig").fuzz(struct {
+        fn check(input: []const u8) !void {
             const doc = json.parse(Value, std.testing.allocator, input) catch return;
             defer doc.deinit();
             const event = Event.fromValue(doc.value) catch return;
@@ -567,5 +565,5 @@ test "fuzz call events" {
                 else => {},
             }
         }
-    }.run, .{ .corpus = &.{"{\"type\":\"m.call.candidates\",\"content\":{\"call_id\":\"c\",\"version\":0,\"candidates\":[{\"candidate\":\"\"}]}}"} });
+    }.check, &.{"{\"type\":\"m.call.candidates\",\"content\":{\"call_id\":\"c\",\"version\":0,\"candidates\":[{\"candidate\":\"\"}]}}"});
 }

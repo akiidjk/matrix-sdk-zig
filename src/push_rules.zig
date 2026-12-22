@@ -846,6 +846,7 @@ test "glob matching agrees with a backtracking matcher on every short input" {
 }
 
 test "fuzz glob matcher" {
+    const seed = @import("fuzz.zig").seed;
     try std.testing.fuzz({}, struct {
         fn run(_: void, smith: *std.testing.Smith) !void {
             var pattern: [8]u8 = undefined;
@@ -855,14 +856,12 @@ test "fuzz glob matcher" {
             if (!std.unicode.utf8ValidateSlice(found) or !std.unicode.utf8ValidateSlice(input)) return;
             try expectAgreement(found, input);
         }
-    }.run, .{ .corpus = &.{ "a*b", "?" } });
+    }.run, .{ .corpus = &.{ comptime (seed("a*b") ++ seed("axb")), comptime (seed("?") ++ seed("é")) } });
 }
 
 test "fuzz ruleset" {
-    try std.testing.fuzz({}, struct {
-        fn run(_: void, smith: *std.testing.Smith) !void {
-            var bytes: [1024]u8 = undefined;
-            const input = bytes[0..smith.slice(&bytes)];
+    try @import("fuzz.zig").fuzz(struct {
+        fn check(input: []const u8) !void {
             const doc = @import("json.zig").parse(Value, std.testing.allocator, input) catch return;
             defer doc.deinit();
             const ruleset = Ruleset.parse(doc.value) catch return;
@@ -877,5 +876,5 @@ test "fuzz ruleset" {
                 .member_count = 2,
             });
         }
-    }.run, .{ .corpus = &.{"{\"global\":{\"override\":[{\"rule_id\":\"r\",\"default\":true,\"enabled\":true,\"actions\":[],\"conditions\":[{\"kind\":\"event_match\",\"key\":\"content.global\",\"pattern\":\"*\"}]}]}}"} });
+    }.check, &.{"{\"global\":{\"override\":[{\"rule_id\":\"r\",\"default\":true,\"enabled\":true,\"actions\":[],\"conditions\":[{\"kind\":\"event_match\",\"key\":\"content.global\",\"pattern\":\"*\"}]}]}}"});
 }

@@ -44,17 +44,6 @@ pub fn format(self: MxcUri, w: *std.Io.Writer) std.Io.Writer.Error!void {
     try w.writeAll(self.bytes);
 }
 
-fn fuzzSeed(comptime s: []const u8) []const u8 {
-    const len: u32 = @intCast(s.len);
-    const prefix = [4]u8{
-        @intCast(len & 0xff),
-        @intCast((len >> 8) & 0xff),
-        @intCast((len >> 16) & 0xff),
-        @intCast((len >> 24) & 0xff),
-    };
-    return &(prefix ++ s[0..s.len].*);
-}
-
 test "valid mxc URIs borrow server name and media ID" {
     const cases = [_]struct {
         input: []const u8,
@@ -134,10 +123,8 @@ test "mxc URI formats and serializes as a JSON string" {
 }
 
 test "fuzz mxc URI round trip" {
-    try std.testing.fuzz({}, struct {
-        fn run(_: void, smith: *std.testing.Smith) !void {
-            var bytes: [540]u8 = undefined;
-            const input = bytes[0..smith.slice(&bytes)];
+    try @import("fuzz.zig").fuzz(struct {
+        fn check(input: []const u8) !void {
             const parsed = parse(input) catch return;
             var buffer: [540]u8 = undefined;
             const output = try std.fmt.bufPrint(&buffer, "mxc://{s}/{s}", .{ parsed.server_name.bytes, parsed.media_id });
@@ -147,12 +134,12 @@ test "fuzz mxc URI round trip" {
                 try std.testing.expect(std.ascii.isAlphanumeric(ch) or ch == '_' or ch == '-');
             }
         }
-    }.run, .{ .corpus = &.{
-        fuzzSeed("mxc://example.org/FHyPlCeYUSFFxlgbQYZmoEoe"),
-        fuzzSeed("mxc://[::1]:8448/a_b-cD0"),
-        fuzzSeed("mxc://example.org/a.b"),
-        fuzzSeed("mxc://example.org/a~b"),
-        fuzzSeed("mxc://example.org/a/b"),
-        fuzzSeed("MXC://example.org/a"),
-    } });
+    }.check, &.{
+        "mxc://example.org/FHyPlCeYUSFFxlgbQYZmoEoe",
+        "mxc://[::1]:8448/a_b-cD0",
+        "mxc://example.org/a.b",
+        "mxc://example.org/a~b",
+        "mxc://example.org/a/b",
+        "MXC://example.org/a",
+    });
 }
