@@ -595,6 +595,18 @@ test "processSyncChanges preserves provenance tags and reflects device list / OT
     try std.testing.expect(saw_upload);
 }
 
+test "processSyncChanges refuses more to-device events than any server sends" {
+    const allocator = std.testing.allocator;
+    const machine = try crypto.Machine.openMemory(bob, bob_device);
+    defer machine.deinit() catch @panic("crypto shutdown failed");
+    var client = Client.init(allocator, machine);
+    defer client.deinit();
+    const events = try allocator.alloc(matrix.sync.RawEvent, 65_537);
+    defer allocator.free(events);
+    @memset(events, .{ .bytes = "{}" });
+    try std.testing.expectError(error.InvalidArgument, client.processSyncChanges(std.testing.io, allocator, &.{ .next_batch = "s", .to_device = .{ .events = events } }));
+}
+
 // Synthetic Matrix loopback server with full body support (keys/upload exceeds 16 KiB)
 // and configurable fault injection, encryption settings, and room membership.
 const SyntheticHomeserver = struct {

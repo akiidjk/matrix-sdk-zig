@@ -167,6 +167,8 @@ pub const DecryptedRoomEvent = struct {
     }
 };
 
+const max_to_device_events = 65_536;
+
 pub const ProcessSyncError = error{ Canceled, OutOfMemory } || Machine.Error;
 pub const FlushError = error{ Canceled, ConcurrencyUnavailable, OutOfMemory } || Machine.Error;
 pub const SendError = error{ Canceled, ConcurrencyUnavailable, OutOfMemory } || Machine.Error;
@@ -199,12 +201,17 @@ pub fn deinit(self: *Client) void {
 /// Call this before persisting the sync checkpoint so to-device events are processed first.
 /// Returns owned JSON preserving M7.1 provenance tags (`decrypted`, `unable_to_decrypt`,
 /// `plain_text`, `invalid`).
+/// Fails with `InvalidArgument` for more than 65,536 to-device events or 16 MiB of them. Matrix
+/// recommends that a server sends at most 100 at a time.
 pub fn processSyncChanges(
     self: *Client,
     io: std.Io,
     allocator: std.mem.Allocator,
     batch: *const matrix.sync.Batch,
 ) ProcessSyncError![]u8 {
+    // The backend needs far more memory and time for an event than a hostile server needs to send
+    // it, and a failed allocation there aborts the process.
+    if (batch.to_device.events.len > max_to_device_events) return error.InvalidArgument;
     self.acquire(io, .none) catch |err| switch (err) {
         error.Canceled => return error.Canceled,
         error.Timeout => unreachable,
