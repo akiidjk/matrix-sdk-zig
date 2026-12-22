@@ -190,7 +190,7 @@ pub fn backupStatus(machine: *Machine, allocator: std.mem.Allocator) MachineErro
     return parse(Status, allocator, &out);
 }
 
-/// Imports an answer of `endpoints.downloadRoomKeys` for the enabled version. Pass the `room_id` of
+/// Imports an answer of `GET /room_keys/keys` for the enabled version. Pass the `room_id` of
 /// that call. Returns `error.InvalidState` while no backup is enabled.
 pub fn importBackup(machine: *Machine, room_id: ?[]const u8, keys_json: []const u8) Machine.Error!ImportResult {
     if (room_id) |id| if (id.len == 0) return error.InvalidArgument;

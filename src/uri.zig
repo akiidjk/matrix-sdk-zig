@@ -15,6 +15,13 @@ pub fn isUnreserved(byte: u8) bool {
     return std.ascii.isAlphanumeric(byte) or std.mem.findScalar(u8, "-._~", byte) != null;
 }
 
+/// UTF-8 without NUL, and not `.` or `..`, which proxies remove from paths even when percent-encoded.
+/// Accepts an empty segment.
+pub fn isSegment(segment: []const u8) bool {
+    if (std.mem.findScalar(u8, segment, 0) != null) return false;
+    return !std.mem.eql(u8, segment, ".") and !std.mem.eql(u8, segment, "..") and std.unicode.utf8ValidateSlice(segment);
+}
+
 /// Nonempty, ASCII, no control characters or spaces, and parseable with an explicit scheme.
 pub fn isAbsolute(url: []const u8) bool {
     if (url.len == 0) return false;

@@ -88,7 +88,7 @@ fn runScenario(io: std.Io, alice: *Account, bob: *Account) !void {
         });
         errdefer outcome.deinit(gpa);
         if (outcome != .sent) return error.FirstOutboxSendFailed;
-        break :blk outcome.sent;
+        break :blk outcome.sent.event_id;
     };
     defer gpa.free(first_event_id);
 
@@ -108,7 +108,7 @@ fn runScenario(io: std.Io, alice: *Account, bob: *Account) !void {
         });
         defer replayed.deinit(gpa);
         if (replayed != .sent) return error.ReplayOutboxSendFailed;
-        if (!std.mem.eql(u8, first_event_id, replayed.sent)) return error.DuplicateEventOnReplay;
+        if (!std.mem.eql(u8, first_event_id, replayed.sent.event_id)) return error.DuplicateEventOnReplay;
     }
 
     // Sync Alice until her local echo reconciles the SQLite outbox to empty.
@@ -130,10 +130,10 @@ fn runScenario(io: std.Io, alice: *Account, bob: *Account) !void {
     const session_1 = try extractSessionId(gpa, msg1_raw);
     defer gpa.free(session_1);
 
-    // Also verify m.notice and m.emote via crypto.Outbox.sendMessage.
+    // Also verify m.notice and m.emote in the encrypted room.
     const txn_notice = matrix.send.newTransactionId(io);
     const notice_event_id = blk: {
-        var out = try crypto.Outbox.sendMessage(&alice.crypto_client, io, gpa, alice.http, &alice.session, .{
+        var out = try alice.crypto_client.sendEncryptedText(io, gpa, alice.http, &alice.session, .{
             .room_id = room_id,
             .transaction_id = &txn_notice,
             .msgtype = .notice,
@@ -141,13 +141,13 @@ fn runScenario(io: std.Io, alice: *Account, bob: *Account) !void {
         }, .{ .timeout = timeout });
         errdefer out.deinit(gpa);
         if (out != .sent) return error.NoticeSendFailed;
-        break :blk out.sent;
+        break :blk out.sent.event_id;
     };
     defer gpa.free(notice_event_id);
 
     const txn_emote = matrix.send.newTransactionId(io);
     const emote_event_id = blk: {
-        var out = try crypto.Outbox.sendMessage(&alice.crypto_client, io, gpa, alice.http, &alice.session, .{
+        var out = try alice.crypto_client.sendEncryptedText(io, gpa, alice.http, &alice.session, .{
             .room_id = room_id,
             .transaction_id = &txn_emote,
             .msgtype = .emote,
@@ -155,7 +155,7 @@ fn runScenario(io: std.Io, alice: *Account, bob: *Account) !void {
         }, .{ .timeout = timeout });
         errdefer out.deinit(gpa);
         if (out != .sent) return error.EmoteSendFailed;
-        break :blk out.sent;
+        break :blk out.sent.event_id;
     };
     defer gpa.free(emote_event_id);
 
@@ -262,7 +262,7 @@ fn runScenario(io: std.Io, alice: *Account, bob: *Account) !void {
 
     const txn2 = matrix.send.newTransactionId(io);
     const second_event_id = blk: {
-        var out = try crypto.Outbox.sendMessage(&alice.crypto_client, io, gpa, alice.http, &alice.session, .{
+        var out = try alice.crypto_client.sendEncryptedText(io, gpa, alice.http, &alice.session, .{
             .room_id = room_id,
             .transaction_id = &txn2,
             .msgtype = .text,
@@ -270,7 +270,7 @@ fn runScenario(io: std.Io, alice: *Account, bob: *Account) !void {
         }, .{ .timeout = timeout });
         errdefer out.deinit(gpa);
         if (out != .sent) return error.SecondSendFailed;
-        break :blk out.sent;
+        break :blk out.sent.event_id;
     };
     defer gpa.free(second_event_id);
 
@@ -309,7 +309,7 @@ fn runScenario(io: std.Io, alice: *Account, bob: *Account) !void {
     // Alice sends message 3 after Bob rejoins -> Bob decrypts message 3, still cannot decrypt message 2.
     const txn3 = matrix.send.newTransactionId(io);
     const third_event_id = blk: {
-        var out = try crypto.Outbox.sendMessage(&alice.crypto_client, io, gpa, alice.http, &alice.session, .{
+        var out = try alice.crypto_client.sendEncryptedText(io, gpa, alice.http, &alice.session, .{
             .room_id = room_id,
             .transaction_id = &txn3,
             .msgtype = .text,
@@ -317,7 +317,7 @@ fn runScenario(io: std.Io, alice: *Account, bob: *Account) !void {
         }, .{ .timeout = timeout });
         errdefer out.deinit(gpa);
         if (out != .sent) return error.ThirdSendFailed;
-        break :blk out.sent;
+        break :blk out.sent.event_id;
     };
     defer gpa.free(third_event_id);
 
@@ -341,7 +341,7 @@ fn runScenario(io: std.Io, alice: *Account, bob: *Account) !void {
 
     const txn4 = matrix.send.newTransactionId(io);
     const fourth_event_id = blk: {
-        var out = try crypto.Outbox.sendMessage(&alice.crypto_client, io, gpa, alice.http, &alice.session, .{
+        var out = try alice.crypto_client.sendEncryptedText(io, gpa, alice.http, &alice.session, .{
             .room_id = room_id,
             .transaction_id = &txn4,
             .msgtype = .text,
@@ -349,7 +349,7 @@ fn runScenario(io: std.Io, alice: *Account, bob: *Account) !void {
         }, .{ .timeout = timeout });
         errdefer out.deinit(gpa);
         if (out != .sent) return error.FourthSendFailed;
-        break :blk out.sent;
+        break :blk out.sent.event_id;
     };
     defer gpa.free(fourth_event_id);
 
@@ -425,11 +425,12 @@ const Account = struct {
             .sync_db = sync_db,
             .crypto_path = crypto_path,
             .machine = machine,
-            .crypto_client = .init(machine),
+            .crypto_client = .init(gpa, machine),
         };
     }
 
     fn deinit(self: *Account) void {
+        self.crypto_client.deinit();
         self.syncer.deinit();
         self.sync_db.close();
         if (self.machine) |machine| {
@@ -457,7 +458,8 @@ const Account = struct {
         }
         const reopened = try crypto.Machine.openSqlite(self.crypto_path, crypto_passphrase, self.session.user_id, device_id);
         self.machine = reopened;
-        self.crypto_client = .init(reopened);
+        self.crypto_client.deinit();
+        self.crypto_client = .init(self.gpa, reopened);
     }
 
     fn refresh(self: *Account) !void {

@@ -40,7 +40,7 @@ pub fn main(init: std.process.Init) !void {
     for (history, 0..) |body, index| {
         if (index % 2 == 0) try first.machine.?.invalidateGroupSession(room_id);
         const txn_id = matrix.send.newTransactionId(io);
-        var sent = try first.client.sendEncryptedText(io, gpa, &http, &first.session, room_id, &txn_id, body, .{ .timeout = timeout });
+        var sent = try first.client.sendEncryptedText(io, gpa, &http, &first.session, .{ .room_id = room_id, .transaction_id = &txn_id, .body = body }, .{ .timeout = timeout });
         defer sent.deinit(gpa);
         if (sent != .sent) return error.EncryptedSendFailed;
     }
@@ -143,10 +143,11 @@ const Device = struct {
         const crypto_path = try std.fs.path.join(gpa, &.{ work_dir, device_id });
         errdefer gpa.free(crypto_path);
         const machine = try crypto.Machine.openSqlite(crypto_path, crypto_passphrase, session.user_id, device_id);
-        self.* = .{ .io = io, .gpa = gpa, .http = http, .session = session, .crypto_path = crypto_path, .machine = machine, .client = .init(machine) };
+        self.* = .{ .io = io, .gpa = gpa, .http = http, .session = session, .crypto_path = crypto_path, .machine = machine, .client = .init(gpa, machine) };
     }
 
     fn deinit(self: *Device) void {
+        self.client.deinit();
         if (self.machine) |machine| machine.deinit() catch @panic("crypto shutdown failed");
         self.gpa.free(self.crypto_path);
         self.session.deinit(self.gpa);
@@ -157,7 +158,8 @@ const Device = struct {
         self.machine = null;
         try machine.deinit();
         self.machine = try crypto.Machine.openSqlite(self.crypto_path, crypto_passphrase, self.session.user_id, self.session.device_id.?);
-        self.client = .init(self.machine.?);
+        self.client.deinit();
+        self.client = .init(self.gpa, self.machine.?);
     }
 
     /// Replaces the identity that an earlier probe may have left, which requires the password.
@@ -249,7 +251,8 @@ const Device = struct {
         defer self.gpa.free(users);
         const requests = try self.machine.?.queryKeys(self.gpa, users);
         defer self.gpa.free(requests);
-        var sent = try self.client.sendRequests(self.io, self.gpa, self.http, &self.session, requests, .{ .timeout = timeout });
+        try self.client.queueRequests(self.io, requests);
+        var sent = try self.client.sendQueuedRequests(self.io, self.gpa, self.http, &self.session, .{ .timeout = timeout });
         defer sent.deinit(self.gpa);
         if (sent != .flushed) return error.KeyQueryFailed;
         const devices = try self.client.userDevices(self.io, self.gpa, self.session.user_id);

@@ -153,7 +153,8 @@ Open one crypto store per device. It is separate from the `matrix_sqlite` databa
 ```zig
 const machine = try matrix_crypto.Machine.openSqlite(crypto_path, passphrase, session.user_id, session.device_id.?);
 defer machine.deinit() catch {};
-var crypto = matrix_crypto.Client.init(machine);
+var crypto = matrix_crypto.Client.init(allocator, machine);
+defer crypto.deinit();
 ```
 
 Pass every sync update to `replay.applyUpdate` instead of calling `db.save`. It stores the received keys, saves the batch and then sends the pending key requests. This order prevents key loss after a crash.
@@ -170,15 +171,19 @@ switch (result) {
 Send to an encrypted room, and decrypt an `m.room.encrypted` event from a timeline:
 
 ```zig
-var sent = try crypto.sendEncryptedText(io, allocator, &http, &session, room_id, &transaction_id, "Hello", .{});
+var sent = try crypto.sendEncryptedText(io, allocator, &http, &session, .{
+    .room_id = room_id,
+    .transaction_id = &transaction_id,
+    .body = "Hello",
+}, .{});
 defer sent.deinit(allocator);
 
 var decrypted = try crypto.decryptRoomEvent(allocator, room_id, raw_event);
 defer decrypted.deinit(allocator);
-// Check `decrypted.encryption_info` before trusting the sender: decryption does not require a verified device.
+// Warn the user unless `decrypted.sender_trust` is `.verified`: decryption does not require a verified device.
 ```
 
-An encrypted send never falls back to plaintext. `matrix_crypto.verification` and `matrix_crypto.backup` cover device verification and key recovery.
+An encrypted send never falls back to plaintext. `matrix_crypto.verification` and `matrix_crypto.backup` cover device verification and key recovery. The client queues the requests of trust changes and verification steps in memory. `flushOutgoingRequests`, which `replay.applyUpdate` calls, sends them, and so does `sendQueuedRequests`.
 
 ## Media
 

@@ -1,8 +1,7 @@
 //! Caller-driven E2EE outbox coordinator working with `matrix.Outbox` (in-memory or persisted
 //! via `matrix_sqlite.Store`) and `matrix_crypto.Client`.
 //!
-//! Encodes `m.room.message` (`m.text`, `m.notice`, `m.emote`) and sends exclusively through
-//! `Client.sendEncryptedEvent`, never falling back to plaintext. Retries are opt-in and bounded,
+//! Sends exclusively through `Client.sendEncryptedText`, never falling back to plaintext. Retries are opt-in and bounded,
 //! reusing the same `transaction_id` so the homeserver deduplicates replayed PUTs.
 //! No SDK threads, callbacks, or hidden queues.
 const std = @import("std");
@@ -166,8 +165,8 @@ pub fn recordOutcome(
     outcome: Client.SendOutcome,
 ) matrix.Outbox.TransitionError!matrix.Outbox.Status {
     switch (outcome) {
-        .sent => |event_id| {
-            try outbox.markSent(transaction_id, event_id);
+        .sent => |sent| {
+            try outbox.markSent(transaction_id, sent.event_id);
             return .sent;
         },
         .failed => |reason| {
@@ -182,34 +181,6 @@ pub fn recordOutcome(
     }
 }
 
-/// Single-attempt encrypted send of `message` (`m.text`, `m.notice`, or `m.emote`).
-/// Validates `message` before any network or crypto I/O and never falls back to plaintext.
-/// Caller owns the returned `Client.SendOutcome` and must call `deinit`.
-pub fn sendMessage(
-    client: *Client,
-    io: std.Io,
-    allocator: std.mem.Allocator,
-    http: *matrix.HttpClient,
-    session: *const matrix.auth.Session,
-    message: matrix.send.TextMessage,
-    options: Client.SendOptions,
-) Client.SendError!Client.SendOutcome {
-    if (!matrix.send.isValid(message)) return .{ .failed = .invalid_request };
-    const content_json = try encodeMessageContent(allocator, message);
-    defer allocator.free(content_json);
-    return client.sendEncryptedEvent(
-        io,
-        allocator,
-        http,
-        session,
-        message.room_id,
-        "m.room.message",
-        message.transaction_id,
-        content_json,
-        options,
-    );
-}
-
 /// Single-attempt encrypted send of a `pending` `matrix.Outbox.Entry`.
 /// Refuses non-pending entries with `.invalid_request` before any network or crypto I/O.
 pub fn sendEntry(
@@ -222,12 +193,12 @@ pub fn sendEntry(
     options: Client.SendOptions,
 ) Client.SendError!Client.SendOutcome {
     if (entry.status != .pending) return .{ .failed = .invalid_request };
-    return sendMessage(client, io, allocator, http, session, entry.textMessage(), options);
+    return client.sendEncryptedText(io, allocator, http, session, entry.textMessage(), options);
 }
 
 /// Opt-in bounded encrypted replay of one immutable message from the calling task.
-/// Each attempt re-runs `Client.sendEncryptedEvent` with the same `room_id`, content, and
-/// `transaction_id` without ever falling back to plaintext.
+/// Each attempt re-runs `Client.sendEncryptedEvent` with the same room, content and
+/// transaction ID without ever falling back to plaintext.
 ///
 /// Snapshots `room_id`, `transaction_id`, and encoded content before waiting so mutating or
 /// reconciling an external `matrix.Outbox` during backoff cannot invalidate borrowed slices.
@@ -261,17 +232,12 @@ pub fn sendWithRetry(
     var retries_used: u8 = 0;
     while (true) : (retries_used += 1) {
         try io.checkCancel();
-        var outcome = try client.sendEncryptedEvent(
-            io,
-            allocator,
-            http,
-            session,
-            room_id,
-            "m.room.message",
-            transaction_id,
-            content_json,
-            attempt,
-        );
+        var outcome = try client.sendEncryptedEvent(io, allocator, http, session, .{
+            .room_id = room_id,
+            .event_type = "m.room.message",
+            .transaction_id = transaction_id,
+            .content_json = content_json,
+        }, attempt);
         errdefer outcome.deinit(allocator);
         if (outcome == .sent) return outcome;
         var random: u64 = undefined;

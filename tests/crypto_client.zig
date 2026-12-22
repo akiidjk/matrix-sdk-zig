@@ -360,7 +360,8 @@ test "session mismatch and expired deadlines fail before any network I/O" {
 
     const machine = try crypto.Machine.openMemory(alice, alice_device);
     defer machine.deinit() catch @panic("crypto shutdown failed");
-    var client = Client.init(machine);
+    var client = Client.init(allocator, machine);
+    defer client.deinit();
 
     // Wrong user, wrong device, missing device.
     var wrong_user = try makeSession(allocator, &server, "/sub", bob, alice_device, "tok");
@@ -375,7 +376,7 @@ test "session mismatch and expired deadlines fail before any network I/O" {
         defer f.deinit(allocator);
         try std.testing.expect(f == .failed and f.failed.reason == .session_mismatch);
 
-        var s = try client.sendEncryptedText(io, allocator, &http, sess, room_id, "t1", "hi", .{});
+        var s = try client.sendEncryptedText(io, allocator, &http, sess, .{ .room_id = room_id, .transaction_id = "t1", .body = "hi" }, .{});
         defer s.deinit(allocator);
         try std.testing.expect(s == .failed and s.failed == .session_mismatch);
     }
@@ -390,7 +391,7 @@ test "session mismatch and expired deadlines fail before any network I/O" {
     try std.testing.expect(f_to == .failed and f_to.failed.reason == .http and f_to.failed.reason.http == .transport);
     try std.testing.expectEqual(matrix.errors.TransportFailure.timeout, f_to.failed.reason.http.transport);
 
-    var s_to = try client.sendEncryptedText(io, allocator, &http, &ok_session, room_id, "t2", "hi", .{ .timeout = expired_deadline });
+    var s_to = try client.sendEncryptedText(io, allocator, &http, &ok_session, .{ .room_id = room_id, .transaction_id = "t2", .body = "hi" }, .{ .timeout = expired_deadline });
     defer s_to.deinit(allocator);
     try std.testing.expect(s_to == .failed and s_to.failed == .http and s_to.failed.http == .transport);
     try std.testing.expectEqual(matrix.errors.TransportFailure.timeout, s_to.failed.http.transport);
@@ -424,7 +425,7 @@ test "session mismatch and expired deadlines fail before any network I/O" {
     try std.testing.expect(waiter == .failed and waiter.failed.reason == .http and waiter.failed.reason.http == .transport);
     try std.testing.expectEqual(matrix.errors.TransportFailure.timeout, waiter.failed.reason.http.transport);
 
-    var waiter_send = try client.sendEncryptedText(io, allocator, &http, &ok_session, room_id, "t-contend", "hi", .{
+    var waiter_send = try client.sendEncryptedText(io, allocator, &http, &ok_session, .{ .room_id = room_id, .transaction_id = "t-contend", .body = "hi" }, .{
         .timeout = .{ .duration = .{ .raw = .fromMilliseconds(50), .clock = .awake } },
     });
     defer waiter_send.deinit(allocator);
@@ -458,7 +459,8 @@ test "failed flushOutgoingRequests never acknowledges on 401, 500, wrapped-errco
     defer http.deinit();
     const machine = try crypto.Machine.openMemory(alice, alice_device);
     defer machine.deinit() catch @panic("crypto shutdown failed");
-    var client = Client.init(machine);
+    var client = Client.init(allocator, machine);
+    defer client.deinit();
 
     const cases = [_]struct { path: []const u8, kind: enum { matrix, invalid, transport, status500 } }{
         .{ .path = "", .kind = .matrix },
@@ -510,7 +512,8 @@ test "processSyncChanges preserves provenance tags and reflects device list / OT
     const io = std.testing.io;
     const machine = try crypto.Machine.openMemory(bob, bob_device);
     defer machine.deinit() catch @panic("crypto shutdown failed");
-    var client = Client.init(machine);
+    var client = Client.init(allocator, machine);
+    defer client.deinit();
 
     // Acknowledge initial keys_upload so outgoingRequests is empty.
     {
@@ -977,8 +980,10 @@ test "full synthetic loopback round-trip rotates keys per room settings, tracks 
     var bob_machine: ?*crypto.Machine = try crypto.Machine.openSqlite(bob_path, passphrase, bob, bob_device);
     defer if (bob_machine) |m| m.deinit() catch @panic("crypto shutdown failed");
 
-    var alice_client = Client.init(alice_machine);
-    var bob_client = Client.init(bob_machine.?);
+    var alice_client = Client.init(allocator, alice_machine);
+    defer alice_client.deinit();
+    var bob_client = Client.init(allocator, bob_machine.?);
+    defer bob_client.deinit();
 
     var bob_flush = try bob_client.flushOutgoingRequests(io, allocator, &http, &bob_session, .{});
     defer bob_flush.deinit(allocator);
@@ -986,11 +991,11 @@ test "full synthetic loopback round-trip rotates keys per room settings, tracks 
 
     // Empty / non-member room membership fails explicitly before sending.
     server.joined_json = "{\"joined\":{}}";
-    var empty_send = try alice_client.sendEncryptedText(io, allocator, &http, &alice_session, room_id, "txn-empty", "nope", .{});
+    var empty_send = try alice_client.sendEncryptedText(io, allocator, &http, &alice_session, .{ .room_id = room_id, .transaction_id = "txn-empty", .body = "nope" }, .{});
     defer empty_send.deinit(allocator);
     try std.testing.expect(empty_send == .failed and empty_send.failed == .invalid_membership);
     server.joined_json = "{\"joined\":{\"@bob:example.org\":{}}}";
-    var missing_self = try alice_client.sendEncryptedText(io, allocator, &http, &alice_session, room_id, "txn-noself", "nope", .{});
+    var missing_self = try alice_client.sendEncryptedText(io, allocator, &http, &alice_session, .{ .room_id = room_id, .transaction_id = "txn-noself", .body = "nope" }, .{});
     defer missing_self.deinit(allocator);
     try std.testing.expect(missing_self == .failed and missing_self.failed == .invalid_membership);
     try std.testing.expectEqual(@as(usize, 0), server.send_count);
@@ -998,23 +1003,23 @@ test "full synthetic loopback round-trip rotates keys per room settings, tracks 
     // Restore both members; fail /keys/claim once -> must abort without sending encrypted event.
     server.joined_json = "{\"joined\":{\"@alice:example.org\":{},\"@bob:example.org\":{}}}";
     server.fail_claim_once = true;
-    var claim_fail = try alice_client.sendEncryptedText(io, allocator, &http, &alice_session, room_id, "txn-claim-fail", "blocked", .{});
+    var claim_fail = try alice_client.sendEncryptedText(io, allocator, &http, &alice_session, .{ .room_id = room_id, .transaction_id = "txn-claim-fail", .body = "blocked" }, .{});
     defer claim_fail.deinit(allocator);
     try std.testing.expect(claim_fail == .failed and claim_fail.failed == .flush);
     try std.testing.expectEqual(@as(usize, 0), server.send_count);
 
     // Fail /sendToDevice once -> must abort without sending encrypted event.
     server.fail_to_device_once = true;
-    var td_fail = try alice_client.sendEncryptedText(io, allocator, &http, &alice_session, room_id, "txn-td-fail", "blocked", .{});
+    var td_fail = try alice_client.sendEncryptedText(io, allocator, &http, &alice_session, .{ .room_id = room_id, .transaction_id = "txn-td-fail", .body = "blocked" }, .{});
     defer td_fail.deinit(allocator);
     try std.testing.expect(td_fail == .failed and td_fail.failed == .flush);
     try std.testing.expectEqual(@as(usize, 0), server.send_count);
 
     // First real send succeeds.
-    var first_send = try alice_client.sendEncryptedText(io, allocator, &http, &alice_session, room_id, "txn-first", "hello encrypted world", .{});
+    var first_send = try alice_client.sendEncryptedText(io, allocator, &http, &alice_session, .{ .room_id = room_id, .transaction_id = "txn-first", .body = "hello encrypted world" }, .{});
     defer first_send.deinit(allocator);
     try std.testing.expect(first_send == .sent);
-    try std.testing.expectEqualStrings("$enc-1:example.org", first_send.sent);
+    try std.testing.expectEqualStrings("$enc-1:example.org", first_send.sent.event_id);
     const session_1 = try server.sessionIdAt(allocator, 0);
     defer allocator.free(session_1);
 
@@ -1023,13 +1028,13 @@ test "full synthetic loopback round-trip rotates keys per room settings, tracks 
 
     // Second send drops the PUT response; caller retries with SAME txn_id and gets SAME event_id.
     server.drop_next_put_response = true;
-    var dropped = try alice_client.sendEncryptedText(io, allocator, &http, &alice_session, room_id, "txn-second", "follow-up message", .{});
+    var dropped = try alice_client.sendEncryptedText(io, allocator, &http, &alice_session, .{ .room_id = room_id, .transaction_id = "txn-second", .body = "follow-up message" }, .{});
     defer dropped.deinit(allocator);
     try std.testing.expect(dropped == .failed and dropped.failed == .http and dropped.failed.http == .transport);
-    var retry_send = try alice_client.sendEncryptedText(io, allocator, &http, &alice_session, room_id, "txn-second", "follow-up message", .{});
+    var retry_send = try alice_client.sendEncryptedText(io, allocator, &http, &alice_session, .{ .room_id = room_id, .transaction_id = "txn-second", .body = "follow-up message" }, .{});
     defer retry_send.deinit(allocator);
     try std.testing.expect(retry_send == .sent);
-    try std.testing.expectEqualStrings("$enc-2:example.org", retry_send.sent);
+    try std.testing.expectEqualStrings("$enc-2:example.org", retry_send.sent.event_id);
     const session_2 = try server.sessionIdAt(allocator, 1);
     defer allocator.free(session_2);
     // Tightening from 100 -> 1 invalidated session 1 and rotated to a new Megolm session!
@@ -1054,13 +1059,15 @@ test "full synthetic loopback round-trip rotates keys per room settings, tracks 
     defer first_dec.deinit(allocator);
     try std.testing.expectEqualStrings("hello encrypted world", first_dec.event.object.get("content").?.object.get("body").?.string);
     try std.testing.expectEqualStrings(alice, first_dec.encryption_info.object.get("sender").?.string);
+    try std.testing.expectEqual(.unsigned_device, first_dec.sender_trust);
 
     // Reopen Bob's passphrase-protected SQLite store and decrypt both events.
     const old_bob = bob_machine.?;
     bob_machine = null;
     try old_bob.deinit();
     bob_machine = try crypto.Machine.openSqlite(bob_path, passphrase, bob, bob_device);
-    bob_client = Client.init(bob_machine.?);
+    bob_client.deinit();
+    bob_client = Client.init(allocator, bob_machine.?);
 
     var replay_first = try bob_client.decryptRoomEvent(allocator, room_id, first_raw);
     defer replay_first.deinit(allocator);
@@ -1082,7 +1089,7 @@ test "full synthetic loopback round-trip rotates keys per room settings, tracks 
     // AND sends NO fresh room key to Bob!
     const bob_td_before = server.to_device_to_bob_count;
     server.joined_json = "{\"joined\":{\"@alice:example.org\":{}}}";
-    var solo_send = try alice_client.sendEncryptedText(io, allocator, &http, &alice_session, room_id, "txn-solo", "alice only", .{});
+    var solo_send = try alice_client.sendEncryptedText(io, allocator, &http, &alice_session, .{ .room_id = room_id, .transaction_id = "txn-solo", .body = "alice only" }, .{});
     defer solo_send.deinit(allocator);
     try std.testing.expect(solo_send == .sent);
     try std.testing.expectEqual(bob_td_before, server.to_device_to_bob_count);
@@ -1109,8 +1116,10 @@ test "sendEncryptedMedia refuses plain media and encrypts attachment keys" {
     defer alice_machine.deinit() catch @panic("crypto shutdown failed");
     const bob_machine = try crypto.Machine.openMemory(bob, bob_device);
     defer bob_machine.deinit() catch @panic("crypto shutdown failed");
-    var alice_client = Client.init(alice_machine);
-    var bob_client = Client.init(bob_machine);
+    var alice_client = Client.init(allocator, alice_machine);
+    defer alice_client.deinit();
+    var bob_client = Client.init(allocator, bob_machine);
+    defer bob_client.deinit();
 
     var url = "mxc://example.org/media".*;
     const encrypted: matrix.encrypted_media.EncryptedFile = .{ .url = &url, .key = @splat(0x5a), .iv = @splat(1), .sha256 = @splat(2) };
@@ -1130,11 +1139,11 @@ test "sendEncryptedMedia refuses plain media and encrypts attachment keys" {
     cases[2].info.?.thumbnail_source = .{ .plain = plain };
     cases[3].body = "\xff";
     for (cases) |content| {
-        var refused = try alice_client.sendEncryptedMedia(io, allocator, &http, &alice_session, room_id, "t", content, .{});
+        var refused = try alice_client.sendEncryptedMedia(io, allocator, &http, &alice_session, .{ .room_id = room_id, .transaction_id = "t", .content = content }, .{});
         defer refused.deinit(allocator);
         try std.testing.expect(refused.failed == .invalid_request);
     }
-    var bad_txn = try alice_client.sendEncryptedMedia(io, allocator, &http, &alice_session, room_id, "..", valid, .{});
+    var bad_txn = try alice_client.sendEncryptedMedia(io, allocator, &http, &alice_session, .{ .room_id = room_id, .transaction_id = "..", .content = valid }, .{});
     defer bad_txn.deinit(allocator);
     try std.testing.expect(bad_txn.failed == .invalid_request);
     alice_client.busy = false;
@@ -1143,9 +1152,9 @@ test "sendEncryptedMedia refuses plain media and encrypts attachment keys" {
     var bob_flush = try bob_client.flushOutgoingRequests(io, allocator, &http, &bob_session, .{});
     defer bob_flush.deinit(allocator);
     try std.testing.expect(bob_flush == .flushed);
-    var sent = try alice_client.sendEncryptedMedia(io, allocator, &http, &alice_session, room_id, "txn-media", valid, .{});
+    var sent = try alice_client.sendEncryptedMedia(io, allocator, &http, &alice_session, .{ .room_id = room_id, .transaction_id = "txn-media", .content = valid }, .{});
     defer sent.deinit(allocator);
-    try std.testing.expectEqualStrings("$enc-1:example.org", sent.sent);
+    try std.testing.expectEqualStrings("$enc-1:example.org", sent.sent.event_id);
     const raw = server.room_events.items[0];
     try std.testing.expect(std.mem.find(u8, raw, "mxc://") == null);
 
@@ -1186,14 +1195,16 @@ const RelationRoom = struct {
         self.alice_machine = try crypto.Machine.openMemory(alice, alice_device);
         errdefer self.alice_machine.deinit() catch {};
         self.bob_machine = try crypto.Machine.openMemory(bob, bob_device);
-        self.alice_client = Client.init(self.alice_machine);
-        self.bob_client = Client.init(self.bob_machine);
+        self.alice_client = Client.init(allocator, self.alice_machine);
+        self.bob_client = Client.init(allocator, self.bob_machine);
         var flush = try self.bob_client.flushOutgoingRequests(io, allocator, &self.http, &self.bob_session, .{});
         defer flush.deinit(allocator);
         if (flush != .flushed) return error.FlushFailed;
     }
 
     fn deinit(self: *RelationRoom, allocator: std.mem.Allocator) void {
+        self.alice_client.deinit();
+        self.bob_client.deinit();
         self.bob_machine.deinit() catch @panic("crypto shutdown failed");
         self.alice_machine.deinit() catch @panic("crypto shutdown failed");
         self.bob_session.deinit(allocator);
@@ -1204,10 +1215,10 @@ const RelationRoom = struct {
 
     /// Returns the event ID, owned by the caller.
     fn send(self: *RelationRoom, io: std.Io, allocator: std.mem.Allocator, event_type: []const u8, txn: []const u8, content: []const u8) ![]u8 {
-        var out = try self.alice_client.sendEncryptedEvent(io, allocator, &self.http, &self.alice_session, room_id, event_type, txn, content, .{});
+        var out = try self.alice_client.sendEncryptedEvent(io, allocator, &self.http, &self.alice_session, .{ .room_id = room_id, .event_type = event_type, .transaction_id = txn, .content_json = content }, .{});
         defer out.deinit(allocator);
         if (out != .sent) return error.SendFailed;
-        return allocator.dupe(u8, out.sent);
+        return allocator.dupe(u8, out.sent.event_id);
     }
 
     fn shareKeysWithBob(self: *RelationRoom, io: std.Io, allocator: std.mem.Allocator) !void {
@@ -1408,7 +1419,8 @@ test "endpoints and Client survive allocation failures without leaking" {
         ) !void {
             const machine = try crypto.Machine.openMemory(alice, alice_device);
             defer machine.deinit() catch @panic("crypto shutdown failed");
-            var client = Client.init(machine);
+            var client = Client.init(std.testing.allocator, machine);
+            defer client.deinit();
 
             try std.testing.checkAllAllocationFailures(std.testing.allocator, exerciseSync, .{ &client, s_io, s_batch });
             try std.testing.checkAllAllocationFailures(std.testing.allocator, exerciseEndpoints, .{ s_http, s_session, s_badmem });

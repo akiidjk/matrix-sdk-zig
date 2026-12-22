@@ -309,8 +309,10 @@ test "sendWithRetry handles all MessageTypes, retries 503/429 with same txn_id, 
     defer alice_machine.deinit() catch @panic("crypto shutdown failed");
     const bob_machine = try crypto.Machine.openMemory(bob, bob_device);
     defer bob_machine.deinit() catch @panic("crypto shutdown failed");
-    var alice_client = Client.init(alice_machine);
-    var bob_client = Client.init(bob_machine);
+    var alice_client = Client.init(allocator, alice_machine);
+    defer alice_client.deinit();
+    var bob_client = Client.init(allocator, bob_machine);
+    defer bob_client.deinit();
 
     var bob_flush = try bob_client.flushOutgoingRequests(io, allocator, &http, &bob_session, .{});
     defer bob_flush.deinit(allocator);
@@ -384,7 +386,7 @@ test "sendWithRetry handles all MessageTypes, retries 503/429 with same txn_id, 
         });
         defer out.deinit(allocator);
         try std.testing.expect(out == .sent);
-        try std.testing.expectEqualStrings("$enc-1:example.org", out.sent);
+        try std.testing.expectEqualStrings("$enc-1:example.org", out.sent.event_id);
         try std.testing.expectEqual(@as(usize, 2), server.sendAttempts());
         try std.testing.expectEqual(matrix.Outbox.Status.sent, try CryptoOutbox.recordOutcome(&outbox, "txn-text-1", out));
 
@@ -398,7 +400,7 @@ test "sendWithRetry handles all MessageTypes, retries 503/429 with same txn_id, 
 
     // 4. Send m.notice and m.emote and verify Bob decrypts all 3 msgtypes accurately.
     {
-        var notice_out = try CryptoOutbox.sendMessage(&alice_client, io, allocator, &http, &alice_session, .{
+        var notice_out = try alice_client.sendEncryptedText(io, allocator, &http, &alice_session, .{
             .room_id = room_id,
             .transaction_id = "txn-notice-2",
             .msgtype = .notice,
@@ -407,7 +409,7 @@ test "sendWithRetry handles all MessageTypes, retries 503/429 with same txn_id, 
         defer notice_out.deinit(allocator);
         try std.testing.expect(notice_out == .sent);
 
-        var emote_out = try CryptoOutbox.sendMessage(&alice_client, io, allocator, &http, &alice_session, .{
+        var emote_out = try alice_client.sendEncryptedText(io, allocator, &http, &alice_session, .{
             .room_id = room_id,
             .transaction_id = "txn-emote-3",
             .msgtype = .emote,
@@ -676,15 +678,17 @@ test "replay.processAndCommit preserves processed_to_device on commit failure an
     defer alice_machine.deinit() catch @panic("crypto shutdown failed");
     const bob_machine = try crypto.Machine.openMemory(bob, bob_device);
     defer bob_machine.deinit() catch @panic("crypto shutdown failed");
-    var alice_client = Client.init(alice_machine);
-    var bob_client = Client.init(bob_machine);
+    var alice_client = Client.init(allocator, alice_machine);
+    defer alice_client.deinit();
+    var bob_client = Client.init(allocator, bob_machine);
+    defer bob_client.deinit();
 
     var bob_flush = try bob_client.flushOutgoingRequests(io, allocator, &http, &bob_session, .{});
     defer bob_flush.deinit(allocator);
     try std.testing.expect(bob_flush == .flushed);
 
     // Alice sends a message so Bob has an Olm-encrypted to-device room key waiting.
-    var s1 = try CryptoOutbox.sendMessage(&alice_client, io, allocator, &http, &alice_session, .{
+    var s1 = try alice_client.sendEncryptedText(io, allocator, &http, &alice_session, .{
         .room_id = room_id,
         .transaction_id = "replay-offline-1",
         .body = "hello replay contract",
@@ -734,7 +738,8 @@ test "replay.processAndCommit preserves processed_to_device on commit failure an
     {
         const fresh_machine = try crypto.Machine.openMemory(alice, alice_device);
         defer fresh_machine.deinit() catch @panic("crypto shutdown failed");
-        var fresh_client = Client.init(fresh_machine);
+        var fresh_client = Client.init(allocator, fresh_machine);
+        defer fresh_client.deinit();
 
         const batch_json = "{\"next_batch\":\"s-h2\"}";
         const doc = try matrix.sync.parseBatch(allocator, batch_json);
@@ -802,7 +807,8 @@ test "replay.processAndCommit preserves processed_to_device on commit failure an
     {
         const fresh_machine = try crypto.Machine.openMemory(alice, alice_device);
         defer fresh_machine.deinit() catch @panic("crypto shutdown failed");
-        var fresh_client = Client.init(fresh_machine);
+        var fresh_client = Client.init(allocator, fresh_machine);
+        defer fresh_client.deinit();
 
         server.fail_upload_status = "503 Service Unavailable";
         server.fail_upload_body = "down";
@@ -894,15 +900,17 @@ test "key rotation on member leave/rejoin, explicit invalidation, and tighter ro
     defer alice_machine.deinit() catch @panic("crypto shutdown failed");
     const bob_machine = try crypto.Machine.openMemory(bob, bob_device);
     defer bob_machine.deinit() catch @panic("crypto shutdown failed");
-    var alice_client = Client.init(alice_machine);
-    var bob_client = Client.init(bob_machine);
+    var alice_client = Client.init(allocator, alice_machine);
+    defer alice_client.deinit();
+    var bob_client = Client.init(allocator, bob_machine);
+    defer bob_client.deinit();
 
     var bob_flush = try bob_client.flushOutgoingRequests(io, allocator, &http, &bob_session, .{});
     defer bob_flush.deinit(allocator);
     try std.testing.expect(bob_flush == .flushed);
 
     // Message 1: Alice + Bob joined -> session 1.
-    var s1 = try CryptoOutbox.sendMessage(&alice_client, io, allocator, &http, &alice_session, .{
+    var s1 = try alice_client.sendEncryptedText(io, allocator, &http, &alice_session, .{
         .room_id = room_id,
         .transaction_id = "rot-1",
         .body = "before leave",
@@ -928,7 +936,7 @@ test "key rotation on member leave/rejoin, explicit invalidation, and tighter ro
     // Bob leaves -> Alice sends message 2 -> MUST rotate to a new Megolm session_id and NOT share key to Bob!
     const bob_td_before_leave = server.to_device_to_bob_count;
     server.joined_json = "{\"joined\":{\"@alice:example.org\":{}}}";
-    var s2 = try CryptoOutbox.sendMessage(&alice_client, io, allocator, &http, &alice_session, .{
+    var s2 = try alice_client.sendEncryptedText(io, allocator, &http, &alice_session, .{
         .room_id = room_id,
         .transaction_id = "rot-2",
         .body = "secret while bob left",
@@ -945,7 +953,7 @@ test "key rotation on member leave/rejoin, explicit invalidation, and tighter ro
 
     // Bob rejoins -> Alice sends message 3 -> Bob receives key and decrypts message 3, still cannot decrypt message 2.
     server.joined_json = "{\"joined\":{\"@alice:example.org\":{},\"@bob:example.org\":{}}}";
-    var s3 = try CryptoOutbox.sendMessage(&alice_client, io, allocator, &http, &alice_session, .{
+    var s3 = try alice_client.sendEncryptedText(io, allocator, &http, &alice_session, .{
         .room_id = room_id,
         .transaction_id = "rot-3",
         .body = "welcome back bob",
@@ -973,7 +981,7 @@ test "key rotation on member leave/rejoin, explicit invalidation, and tighter ro
 
     // Explicit invalidateGroupSession rotates to a fresh session_id.
     try alice_machine.invalidateGroupSession(room_id);
-    var s4 = try CryptoOutbox.sendMessage(&alice_client, io, allocator, &http, &alice_session, .{
+    var s4 = try alice_client.sendEncryptedText(io, allocator, &http, &alice_session, .{
         .room_id = room_id,
         .transaction_id = "rot-4",
         .body = "after explicit invalidation",
@@ -986,7 +994,7 @@ test "key rotation on member leave/rejoin, explicit invalidation, and tighter ro
 
     // Tighter m.room.encryption rotation_period_msgs (100 -> 1) forces immediate rotation.
     server.encryption_json = "{\"algorithm\":\"m.megolm.v1.aes-sha2\",\"rotation_period_msgs\":1}";
-    var s5 = try CryptoOutbox.sendMessage(&alice_client, io, allocator, &http, &alice_session, .{
+    var s5 = try alice_client.sendEncryptedText(io, allocator, &http, &alice_session, .{
         .room_id = room_id,
         .transaction_id = "rot-5",
         .body = "after tightened settings",
@@ -1033,7 +1041,7 @@ test "CryptoOutbox and replay clean up on every allocation failure including ret
             defer outbox.deinit();
             _ = try outbox.enqueue(msg);
             const event_id = try alloc.dupe(u8, "$ev-oom:example.org");
-            var outcome: Client.SendOutcome = .{ .sent = event_id };
+            var outcome: Client.SendOutcome = .{ .sent = .{ .event_id = event_id } };
             defer outcome.deinit(alloc);
             _ = try CryptoOutbox.recordOutcome(&outbox, "oom-1", outcome);
         }
@@ -1056,7 +1064,8 @@ test "CryptoOutbox and replay clean up on every allocation failure including ret
     // Bob uploads keys so Alice's send exercises real key sharing + to-device dispatch under OOM.
     const bob_machine = try crypto.Machine.openMemory(bob, bob_device);
     defer bob_machine.deinit() catch @panic("crypto shutdown failed");
-    var bob_client = Client.init(bob_machine);
+    var bob_client = Client.init(allocator, bob_machine);
+    defer bob_client.deinit();
     var bob_flush = try bob_client.flushOutgoingRequests(io, allocator, &http, &bob_session, .{});
     bob_flush.deinit(allocator);
 
@@ -1088,7 +1097,8 @@ test "CryptoOutbox and replay clean up on every allocation failure including ret
         ) !void {
             const machine = try crypto.Machine.openMemory(alice, alice_device);
             defer machine.deinit() catch @panic("crypto shutdown failed");
-            var client = Client.init(machine);
+            var client = Client.init(std.testing.allocator, machine);
+            defer client.deinit();
 
             var flushed = try client.flushOutgoingRequests(s_io, std.testing.allocator, s_http, s_session, .{});
             flushed.deinit(std.testing.allocator);

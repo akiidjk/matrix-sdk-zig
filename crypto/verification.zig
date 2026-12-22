@@ -1,8 +1,8 @@
 //! Types and synchronous `Machine` functions for cross-signing, trust, and SAS verification.
 //! With a `Client`, use its functions of the same name: they serialize with its other operations.
 //!
-//! Functions returning `requests_json` change state first. Pass that JSON to `Client.sendRequests`
-//! and keep it until every request is sent, because the machine does not return it again.
+//! Functions returning `requests_json` change state first, and the machine does not return that JSON
+//! again. The `Client` functions queue it. Otherwise pass it to `Client.queueRequests`.
 const std = @import("std");
 const matrix = @import("matrix");
 const c = @import("c.zig");
@@ -49,6 +49,50 @@ pub const Device = struct {
     /// Signed by its owner, whether or not we verified the owner.
     is_cross_signed_by_owner: bool,
     is_deleted: bool,
+};
+
+/// How far the sender of a decrypted event is trusted. Only `verified` proves who sent it.
+pub const SenderTrust = enum {
+    /// A device of a user that we verified, signed by that user.
+    verified,
+    /// The device belongs to its owner, whom we did not verify.
+    unverified_identity,
+    /// The owner did not sign the device.
+    unsigned_device,
+    /// The device is not known, or was deleted.
+    unknown_device,
+    /// The room key came from a source, such as a backup or a file, that does not prove who sent the event.
+    unauthenticated_key,
+    /// We verified the sender, whose identity changed since.
+    identity_changed,
+    /// The sender of the event does not own the device that encrypted it.
+    mismatched_sender,
+    /// The backend reported a state that this version does not know. Do not trust the sender.
+    unknown,
+
+    /// Reads the `encryption_info` of `Machine.decryptRoomEvent`.
+    pub fn fromEncryptionInfo(info: std.json.Value) SenderTrust {
+        const state = member(info, "verification_state") orelse return .unknown;
+        if (state == .string) return if (std.mem.eql(u8, state.string, "Verified")) .verified else .unknown;
+        const level = member(state, "Unverified") orelse return .unknown;
+        const reason = if (level == .string) level else member(level, "None") orelse return .unknown;
+        if (reason != .string) return .unknown;
+        const levels: std.StaticStringMap(SenderTrust) = .initComptime(.{
+            .{ "UnverifiedIdentity", .unverified_identity },
+            .{ "UnsignedDevice", .unsigned_device },
+            .{ "VerificationViolation", .identity_changed },
+            .{ "MismatchedSender", .mismatched_sender },
+        });
+        const problems: std.StaticStringMap(SenderTrust) = .initComptime(.{
+            .{ "MissingDevice", .unknown_device },
+            .{ "InsecureSource", .unauthenticated_key },
+        });
+        return (if (level == .string) levels else problems).get(reason.string) orelse .unknown;
+    }
+
+    fn member(value: std.json.Value, name: []const u8) ?std.json.Value {
+        return if (value == .object) value.object.get(name) else null;
+    }
 };
 
 pub const LocalTrust = enum(u32) { verified = 1, blacklisted = 2, ignored = 3, unset = 4 };

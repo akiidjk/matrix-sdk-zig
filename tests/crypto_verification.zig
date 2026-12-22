@@ -250,10 +250,11 @@ const Party = struct {
             .access_token = try std.fmt.bufPrint(&token, "tok-{s}", .{device}),
             .device_id = device,
         });
-        return .{ .hub = hub, .http = http, .machine = machine, .client = .init(machine), .session = session };
+        return .{ .hub = hub, .http = http, .machine = machine, .client = .init(allocator, machine), .session = session };
     }
 
     fn deinit(self: *Party) void {
+        self.client.deinit();
         self.machine.deinit() catch @panic("crypto shutdown failed");
         self.session.deinit(allocator);
     }
@@ -268,9 +269,9 @@ const Party = struct {
         try std.testing.expect(outcome == .uploaded);
     }
 
-    fn send(self: *Party, requests_json: []u8) !void {
-        defer allocator.free(requests_json);
-        var outcome = try self.client.sendRequests(std.testing.io, allocator, self.http, &self.session, requests_json, .{});
+    /// Sends only the queued requests.
+    fn send(self: *Party) !void {
+        var outcome = try self.client.sendQueuedRequests(std.testing.io, allocator, self.http, &self.session, .{});
         defer outcome.deinit(allocator);
         try std.testing.expect(outcome == .flushed);
     }
@@ -333,7 +334,8 @@ const Party = struct {
     }
 
     fn act(self: *Party, user: []const u8, flow: []const u8, action: crypto.verification.Action) !void {
-        try self.send(try self.client.verificationAction(std.testing.io, allocator, user, flow, action));
+        try self.client.verificationAction(std.testing.io, user, flow, action);
+        try self.send();
     }
 
     fn expectPhase(self: *Party, user: []const u8, flow: []const u8, phase: Phase) !void {
@@ -598,21 +600,21 @@ test "a flush sends and counts every request once around an encrypted room messa
 
     // Bob's room flow leaves a room message pending on the new device, and the end of its own
     // verification leaves requests for the private keys, which the backend lists last.
-    var sent = try b.client.sendRoomVerificationRequest(io, allocator, &http, &b.session, alice, room_id, "request-1", .{});
+    var sent = try b.client.sendRoomVerificationRequest(io, allocator, &http, &b.session, .{ .user_id = alice, .room_id = room_id, .transaction_id = "request-1" }, .{});
     defer sent.deinit(allocator);
     try new.syncRoom();
-    try new.act(bob, sent.sent, .accept_request);
-    try new.act(bob, sent.sent, .start_sas);
+    try new.act(bob, sent.sent.event_id, .accept_request);
+    try new.act(bob, sent.sent.event_id, .start_sas);
     try b.syncRoom();
-    try b.act(alice, sent.sent, .accept_sas);
+    try b.act(alice, sent.sent.event_id, .accept_sas);
 
-    var request = try new.client.requestVerification(io, allocator, alice, null);
-    defer request.deinit(allocator);
-    try new.send(try allocator.dupe(u8, request.requests_json));
+    const flow = try new.client.requestVerification(io, allocator, alice, null);
+    defer allocator.free(flow);
+    try new.send();
     try old.sync();
-    try exchangeKeys(&new, &old, request.flow_id, .to_device);
-    try new.act(alice, request.flow_id, .confirm);
-    try old.act(alice, request.flow_id, .confirm);
+    try exchangeKeys(&new, &old, flow, .to_device);
+    try new.act(alice, flow, .confirm);
+    try old.act(alice, flow, .confirm);
     try old.sync();
     try new.receive();
     try new.receiveRoom();
@@ -665,10 +667,13 @@ test "room verification is never sent unless the room's encryption state is cert
         .{ .status = "200 OK", .body = "{\"algorithm\":\"org.example.unknown\"}" },
     }) |answer| {
         hub.encryption_reply = answer;
-        var request = try a.client.sendRoomVerificationRequest(io, allocator, &http, &a.session, bob, room_id, "request-1", .{});
+        var request = try a.client.sendRoomVerificationRequest(io, allocator, &http, &a.session, .{ .user_id = bob, .room_id = room_id, .transaction_id = "request-1" }, .{});
         defer request.deinit(allocator);
         try std.testing.expect(request == .failed and request.failed == .http);
-        var outcome = try a.client.sendRequests(io, allocator, &http, &a.session, message, .{});
+        var client: crypto.Client = .init(allocator, a.machine);
+        defer client.deinit();
+        try client.queueRequests(io, message);
+        var outcome = try client.sendQueuedRequests(io, allocator, &http, &a.session, .{});
         defer outcome.deinit(allocator);
         try std.testing.expect(outcome == .failed and outcome.failed.reason == .http and outcome.failed.sent_count == 0);
     }
@@ -678,7 +683,8 @@ test "room verification is never sent unless the room's encryption state is cert
     hub.encryption_reply = null;
     hub.room_encrypted = true;
     hub.joined = "{\"" ++ bob ++ "\":{}}";
-    var outcome = try a.client.sendRequests(io, allocator, &http, &a.session, message, .{});
+    try a.client.queueRequests(io, message);
+    var outcome = try a.client.sendQueuedRequests(io, allocator, &http, &a.session, .{});
     defer outcome.deinit(allocator);
     try std.testing.expect(outcome == .failed and outcome.failed.reason == .invalid_membership);
     try std.testing.expectEqual(0, hub.count("/send/"));
@@ -702,7 +708,7 @@ test "invalid requests are refused before any network access" {
     const requests = hub.server.requests.load(.acquire);
 
     for ([_][2][]const u8{ .{ room_id, "" }, .{ room_id, ".." }, .{ room_id, "a\x00" }, .{ room_id, "\xff" }, .{ "room", "t" }, .{ "", "t" } }) |bad| {
-        var outcome = try a.client.sendRoomVerificationRequest(io, allocator, &http, &a.session, bob, bad[0], bad[1], .{});
+        var outcome = try a.client.sendRoomVerificationRequest(io, allocator, &http, &a.session, .{ .user_id = bob, .room_id = bad[0], .transaction_id = bad[1] }, .{});
         defer outcome.deinit(allocator);
         try std.testing.expect(outcome == .failed and outcome.failed == .invalid_request);
     }
@@ -721,7 +727,8 @@ test "invalid requests are refused before any network access" {
     }) |bad| {
         const list = try std.fmt.allocPrint(allocator, "[{s}]", .{bad});
         defer allocator.free(list);
-        var outcome = try a.client.sendRequests(io, allocator, &http, &a.session, list, .{});
+        try a.client.queueRequests(io, list);
+        var outcome = try a.client.sendQueuedRequests(io, allocator, &http, &a.session, .{});
         defer outcome.deinit(allocator);
         try std.testing.expect(outcome == .failed and outcome.failed.reason == .invalid_request);
     }
@@ -755,8 +762,10 @@ test "device and user trust survive reopening the SQLite store" {
         defer a.deinit();
         try a.machine.updateTrackedUsers("[\"" ++ bob ++ "\"]");
         try a.expectBootstrapped();
-        try a.send(try a.client.setUserTrust(std.testing.io, allocator, bob, .verify));
-        try a.send(try a.client.setDeviceTrust(std.testing.io, allocator, bob, "BOB2", .blacklisted));
+        try a.client.setUserTrust(std.testing.io, bob, .verify);
+        try a.send();
+        try a.client.setDeviceTrust(std.testing.io, bob, "BOB2", .blacklisted);
+        try a.send();
         try a.sync();
     }
     const requests = hub.server.requests.load(.acquire);
@@ -801,9 +810,10 @@ test "device and user trust changes are explicit, persistent and signed" {
     try std.testing.expect(before.local_trust == .unset and !before.is_verified and before.is_cross_signed_by_owner);
 
     for ([_]crypto.verification.LocalTrust{ .verified, .blacklisted, .ignored, .unset }) |trust| {
-        const requests = try a1.client.setDeviceTrust(io, allocator, bob, "BOB", trust);
-        defer allocator.free(requests);
-        try std.testing.expectEqualStrings("[]", requests);
+        const signatures = hub.signature_uploads;
+        try a1.client.setDeviceTrust(io, bob, "BOB", trust);
+        try a1.send();
+        try std.testing.expectEqual(signatures, hub.signature_uploads);
         const device = try a1.trustOf(&devices, bob, "BOB");
         try std.testing.expectEqual(trust, device.local_trust);
         try std.testing.expectEqual(trust == .verified, device.is_verified);
@@ -811,9 +821,10 @@ test "device and user trust changes are explicit, persistent and signed" {
     }
 
     // Without our own user-signing key an identity cannot be verified.
-    try std.testing.expectError(error.InvalidState, a1.client.setUserTrust(io, allocator, bob, .verify));
+    try std.testing.expectError(error.InvalidState, a1.client.setUserTrust(io, bob, .verify));
     try a1.expectBootstrapped();
-    try a1.send(try a1.client.setUserTrust(io, allocator, bob, .verify));
+    try a1.client.setUserTrust(io, bob, .verify);
+    try a1.send();
     try a1.sync();
     {
         const identity = try a1.client.userIdentity(std.testing.io, allocator, bob);
@@ -823,7 +834,8 @@ test "device and user trust changes are explicit, persistent and signed" {
     }
 
     // Verifying our own second device publishes a signature that the device itself sees.
-    try a1.send(try a1.client.setDeviceTrust(io, allocator, alice, "ALICE2", .verified));
+    try a1.client.setDeviceTrust(io, alice, "ALICE2", .verified);
+    try a1.send();
     try a2.sync();
     try std.testing.expect((try a2.trustOf(&devices, alice, "ALICE2")).is_cross_signed_by_owner);
 
@@ -842,8 +854,10 @@ test "device and user trust changes are explicit, persistent and signed" {
         try std.testing.expect(!identity.value.?.is_verified and identity.value.?.was_previously_verified);
         try std.testing.expect(identity.value.?.has_verification_violation and identity.value.?.needs_approval);
     }
-    try a1.send(try a1.client.setUserTrust(io, allocator, bob, .pin));
-    try a1.send(try a1.client.setUserTrust(io, allocator, bob, .withdraw));
+    try a1.client.setUserTrust(io, bob, .pin);
+    try a1.send();
+    try a1.client.setUserTrust(io, bob, .withdraw);
+    try a1.send();
     {
         const identity = try a1.client.userIdentity(std.testing.io, allocator, bob);
         defer identity.deinit();
@@ -881,14 +895,14 @@ fn exchangeKeys(left: *Party, right: *Party, flow: []const u8, comptime transpor
     try right.expectPhase(l, flow, .received);
     // Out-of-order actions fail instead of returning nothing to send.
     for ([_]crypto.verification.Action{ .start_sas, .accept_sas, .confirm, .mismatch }) |action| {
-        try std.testing.expectError(error.InvalidState, right.client.verificationAction(std.testing.io, allocator, l, flow, action));
+        try std.testing.expectError(error.InvalidState, right.client.verificationAction(std.testing.io, l, flow, action));
     }
     try right.act(l, flow, .accept_request);
     try sync(left);
     try left.expectPhase(r, flow, .ready);
     try left.act(r, flow, .start_sas);
     try left.expectPhase(r, flow, .started);
-    try std.testing.expectError(error.InvalidState, left.client.verificationAction(std.testing.io, allocator, r, flow, .start_sas));
+    try std.testing.expectError(error.InvalidState, left.client.verificationAction(std.testing.io, r, flow, .start_sas));
     try sync(right);
     try right.expectPhase(l, flow, .start_received);
     try right.act(l, flow, .accept_sas);
@@ -917,10 +931,10 @@ test "two users verify each other with SAS over to-device messages" {
     try a.sync();
     try b.sync();
 
-    var request = try a.client.requestVerification(std.testing.io, allocator, bob, "BOB");
-    defer request.deinit(allocator);
+    const flow = try a.client.requestVerification(std.testing.io, allocator, bob, "BOB");
+    defer allocator.free(flow);
     {
-        // The server is unreachable once; the caller still holds the request and repeats it.
+        // The server is unreachable once; the client keeps the request.
         var offline = try matrix.auth.Session.init(allocator, .{
             .base_url = "http://127.0.0.1:1",
             .scheme_policy = .allow_loopback_http,
@@ -929,13 +943,12 @@ test "two users verify each other with SAS over to-device messages" {
             .device_id = "ALICE",
         });
         defer offline.deinit(allocator);
-        var outcome = try a.client.sendRequests(std.testing.io, allocator, &http, &offline, request.requests_json, .{});
+        var outcome = try a.client.sendQueuedRequests(std.testing.io, allocator, &http, &offline, .{});
         defer outcome.deinit(allocator);
         try std.testing.expect(outcome == .failed and outcome.failed.reason == .http and outcome.failed.reason.http == .transport);
     }
-    try a.send(try allocator.dupe(u8, request.requests_json));
+    try a.send();
     try b.sync();
-    const flow = request.flow_id;
     try exchangeKeys(&a, &b, flow, .to_device);
 
     const signatures = hub.signature_uploads;
@@ -994,22 +1007,22 @@ test "a mismatch and a cancellation reach the other side and verify nothing" {
         .{ .action = .mismatch, .code = "m.mismatched_sas" },
         .{ .action = .cancel, .code = "m.user" },
     }) |case| {
-        var request = try a.client.requestVerification(std.testing.io, allocator, bob, "BOB");
-        defer request.deinit(allocator);
-        try a.send(try allocator.dupe(u8, request.requests_json));
+        const flow = try a.client.requestVerification(std.testing.io, allocator, bob, "BOB");
+        defer allocator.free(flow);
+        try a.send();
         try b.sync();
-        try exchangeKeys(&a, &b, request.flow_id, .to_device);
-        try b.act(alice, request.flow_id, case.action);
-        try std.testing.expectError(error.InvalidState, b.client.verificationAction(std.testing.io, allocator, alice, request.flow_id, .cancel));
+        try exchangeKeys(&a, &b, flow, .to_device);
+        try b.act(alice, flow, case.action);
+        try std.testing.expectError(error.InvalidState, b.client.verificationAction(std.testing.io, alice, flow, .cancel));
         try a.sync();
         for ([_]*Party{ &a, &b }, [_][]const u8{ bob, alice }, [_]bool{ false, true }) |side, other, by_us| {
-            const state = try side.client.verificationState(std.testing.io, allocator, other, request.flow_id);
+            const state = try side.client.verificationState(std.testing.io, allocator, other, flow);
             defer state.deinit();
             try std.testing.expect(state.value.?.isCancelled());
             try std.testing.expectEqualStrings(case.code, state.value.?.cancel_info.?.code);
             try std.testing.expectEqual(by_us, state.value.?.cancel_info.?.cancelled_by_us);
         }
-        try std.testing.expectError(error.InvalidState, a.client.verificationAction(std.testing.io, allocator, bob, request.flow_id, .confirm));
+        try std.testing.expectError(error.InvalidState, a.client.verificationAction(std.testing.io, bob, flow, .confirm));
         var devices: ?std.json.Parsed([]const crypto.verification.Device) = null;
         defer if (devices) |list| list.deinit();
         try std.testing.expect(!(try a.trustOf(&devices, bob, "BOB")).is_verified);
@@ -1034,13 +1047,13 @@ test "a new device verifies itself against the identity of an existing device" {
     try old.sync();
     try new.sync();
 
-    var request = try new.client.requestVerification(std.testing.io, allocator, alice, null);
-    defer request.deinit(allocator);
-    try new.send(try allocator.dupe(u8, request.requests_json));
+    const flow = try new.client.requestVerification(std.testing.io, allocator, alice, null);
+    defer allocator.free(flow);
+    try new.send();
     try old.sync();
-    try exchangeKeys(&new, &old, request.flow_id, .to_device);
-    try old.act(alice, request.flow_id, .confirm);
-    try new.act(alice, request.flow_id, .confirm);
+    try exchangeKeys(&new, &old, flow, .to_device);
+    try old.act(alice, flow, .confirm);
+    try new.act(alice, flow, .confirm);
     for (0..3) |_| {
         try old.sync();
         try new.sync();
@@ -1073,14 +1086,14 @@ test "in-room verification follows the room's encryption" {
         try a.sync();
         try b.sync();
 
-        var sent = try a.client.sendRoomVerificationRequest(std.testing.io, allocator, &http, &a.session, bob, room_id, "request-1", .{});
+        var sent = try a.client.sendRoomVerificationRequest(std.testing.io, allocator, &http, &a.session, .{ .user_id = bob, .room_id = room_id, .transaction_id = "request-1" }, .{});
         defer sent.deinit(allocator);
         try std.testing.expect(sent == .sent);
-        const flow = sent.sent;
+        const flow = sent.sent.event_id;
         // Room keys travel over to-device messages.
         try b.sync();
         try b.syncRoom();
-        try std.testing.expectError(error.InvalidState, a.client.verificationAction(std.testing.io, allocator, bob, flow, .accept_request));
+        try std.testing.expectError(error.InvalidState, a.client.verificationAction(std.testing.io, bob, flow, .accept_request));
         try b.act(alice, flow, .accept_request);
         try a.sync();
         try a.syncRoom();
@@ -1298,11 +1311,12 @@ test "bootstrap and request delivery check the session and deadline before any c
     var late = try party.bootstrap(.{ .timeout = expired });
     defer late.deinit(allocator);
     try std.testing.expect(late == .failed and late.failed.reason == .http and late.failed.reason.http.transport == .timeout);
-    var unsent = try party.client.sendRequests(io, allocator, &http, &party.session, "[{\"id\":\"t\",\"kind\":\"signature_upload\",\"body\":{}}]", .{ .timeout = expired });
+    try party.client.queueRequests(io, "[{\"id\":\"t\",\"kind\":\"signature_upload\",\"body\":{}}]");
+    var unsent = try party.client.sendQueuedRequests(io, allocator, &http, &party.session, .{ .timeout = expired });
     defer unsent.deinit(allocator);
     try std.testing.expect(unsent == .failed and unsent.failed.sent_count == 0);
-    try std.testing.expectError(error.InvalidBackendOutput, party.client.sendRequests(io, allocator, &http, &party.session, "{}", .{}));
-    var room = try party.client.sendRoomVerificationRequest(io, allocator, &http, &other.session, bob, room_id, "t", .{});
+    try std.testing.expectError(error.InvalidBackendOutput, party.client.queueRequests(io, "{}"));
+    var room = try party.client.sendRoomVerificationRequest(io, allocator, &http, &other.session, .{ .user_id = bob, .room_id = room_id, .transaction_id = "t" }, .{});
     defer room.deinit(allocator);
     try std.testing.expect(room == .failed and room.failed.flush.reason == .session_mismatch);
 
@@ -1346,13 +1360,16 @@ test "verification and bootstrap survive allocation failures without leaking" {
             alloc.free(try party.machine.setDeviceTrust(alloc, bob, "BOB", .verified));
             alloc.free(try party.machine.setUserTrust(alloc, bob, .verify));
             alloc.free(try party.machine.roomVerificationContent(alloc, bob));
-            var request = try party.client.requestVerification(std.testing.io, alloc, bob, "BOB");
-            defer request.deinit(alloc);
-            (try party.client.verificationState(std.testing.io, alloc, bob, request.flow_id)).deinit();
+            // Its queue allocates with the failing allocator.
+            var client: crypto.Client = .init(alloc, party.machine);
+            defer client.deinit();
+            try client.setDeviceTrust(std.testing.io, bob, "BOB", .verified);
+            try client.setUserTrust(std.testing.io, bob, .verify);
+            const flow = try client.requestVerification(std.testing.io, alloc, bob, "BOB");
+            defer alloc.free(flow);
+            (try party.client.verificationState(std.testing.io, alloc, bob, flow)).deinit();
             // The next request would cancel this flow and queue cancellations.
-            if (party.client.verificationAction(std.testing.io, alloc, bob, request.flow_id, .cancel)) |requests| {
-                alloc.free(requests);
-            } else |err| if (err != error.InvalidState) return err;
+            client.verificationAction(std.testing.io, bob, flow, .cancel) catch |err| if (err != error.InvalidState) return err;
         }
 
         fn upload(alloc: std.mem.Allocator, party: *Party, client: *matrix.HttpClient) !void {
@@ -1366,11 +1383,125 @@ test "verification and bootstrap survive allocation failures without leaking" {
 
         fn deliver(alloc: std.mem.Allocator, party: *Party, client: *matrix.HttpClient) !void {
             const requests = "[{\"id\":\"t1\",\"kind\":\"signature_upload\",\"body\":{}},{\"id\":\"t2\",\"kind\":\"room_message\",\"room_id\":\"" ++ room_id ++ "\",\"event_type\":\"m.key.verification.done\",\"body\":{}}]";
-            var outcome = try party.client.sendRequests(std.testing.io, alloc, client, &party.session, requests, .{});
+            var queue: crypto.Client = .init(alloc, party.machine);
+            defer queue.deinit();
+            try queue.queueRequests(std.testing.io, requests);
+            var outcome = try queue.sendQueuedRequests(std.testing.io, alloc, client, &party.session, .{});
             defer outcome.deinit(alloc);
             try std.testing.expectEqual(2, outcome.flushed);
         }
     }.run, .{ &result, &hub, &http });
     worker.join();
     try result;
+}
+
+test "the queue keeps a request until it is sent and drops it only when it is refused for good" {
+    var hub: Hub = undefined;
+    try hub.start();
+    defer hub.deinit();
+    var http = matrix.HttpClient.init(allocator, std.testing.io);
+    defer http.deinit();
+    var a = try Party.init(&hub, &http, alice, "ALICE");
+    defer a.deinit();
+    var b = try Party.init(&hub, &http, bob, "BOB");
+    defer b.deinit();
+    const io = std.testing.io;
+    try a.machine.updateTrackedUsers("[\"" ++ bob ++ "\"]");
+    try b.expectBootstrapped();
+    try a.expectBootstrapped();
+    const uploads = hub.signature_uploads;
+
+    // Kept by a flush that fails, and sent by the next one before the requests of the machine.
+    try a.client.setUserTrust(io, bob, .verify);
+    hub.fail_signatures = true;
+    for (0..2) |_| {
+        var outcome = try a.client.flushOutgoingRequests(io, allocator, &http, &a.session, .{});
+        defer outcome.deinit(allocator);
+        try std.testing.expectEqual(crypto.RequestKind.signature_upload, outcome.failed.kind.?);
+        try std.testing.expectEqual(0, outcome.failed.sent_count);
+    }
+    hub.fail_signatures = false;
+    {
+        var outcome = try a.client.flushOutgoingRequests(io, allocator, &http, &a.session, .{});
+        defer outcome.deinit(allocator);
+        try std.testing.expect(outcome.flushed >= 1);
+        try std.testing.expectEqual(uploads + 1, hub.signature_uploads);
+    }
+    {
+        var outcome = try a.client.sendQueuedRequests(io, allocator, &http, &a.session, .{});
+        defer outcome.deinit(allocator);
+        try std.testing.expectEqual(0, outcome.flushed);
+    }
+
+    const message = "{\"id\":\"t1\",\"kind\":\"room_message\",\"room_id\":\"" ++ room_id ++ "\",\"event_type\":\"m.key.verification.done\",\"body\":{}}";
+    const signature = "{\"id\":\"t2\",\"kind\":\"signature_upload\",\"body\":{}}";
+    const Reply = std.meta.Child(@FieldType(Hub, "encryption_reply"));
+    for ([_]struct { Reply, bool }{
+        .{ .{ .status = "500 Internal Server Error", .body = "" }, true },
+        .{ .{ .status = "429 Too Many Requests", .body = "{\"errcode\":\"M_LIMIT_EXCEEDED\",\"error\":\"synthetic\"}" }, true },
+        .{ .{ .status = "401 Unauthorized", .body = "{\"errcode\":\"M_UNKNOWN_TOKEN\",\"error\":\"synthetic\"}" }, true },
+        .{ .{ .status = "401 Unauthorized", .body = "" }, true },
+        .{ .{ .status = "200 OK", .body = "not json" }, true },
+        .{ .{ .status = "403 Forbidden", .body = "{\"errcode\":\"M_FORBIDDEN\",\"error\":\"synthetic\"}" }, false },
+        .{ .{ .status = "200 OK", .body = "{\"algorithm\":\"org.example.unknown\"}" }, false },
+    }) |case| {
+        const answer, const kept = case;
+        try a.client.queueRequests(io, "[" ++ message ++ "," ++ signature ++ "]");
+        hub.encryption_reply = answer;
+        {
+            var outcome = try a.client.sendQueuedRequests(io, allocator, &http, &a.session, .{});
+            defer outcome.deinit(allocator);
+            try std.testing.expectEqualStrings("t1", outcome.failed.request_id);
+        }
+        hub.encryption_reply = null;
+        var outcome = try a.client.sendQueuedRequests(io, allocator, &http, &a.session, .{});
+        defer outcome.deinit(allocator);
+        try std.testing.expectEqual(@as(usize, if (kept) 2 else 1), outcome.flushed);
+    }
+
+    // A rejected signature is acknowledged, so it is not sent again.
+    try a.client.queueRequests(io, "[" ++ signature ++ "]");
+    hub.reject_signatures = true;
+    var rejected = try a.client.sendQueuedRequests(io, allocator, &http, &a.session, .{});
+    defer rejected.deinit(allocator);
+    try std.testing.expect(rejected.failed.reason == .signatures_rejected);
+    var empty = try a.client.sendQueuedRequests(io, allocator, &http, &a.session, .{});
+    defer empty.deinit(allocator);
+    try std.testing.expectEqual(0, empty.flushed);
+
+    // An unusable session says nothing about the request.
+    hub.reject_signatures = false;
+    try a.client.queueRequests(io, "[" ++ signature ++ "]");
+    var insecure = a.session;
+    var base_url = "http://example.org".*;
+    insecure.base_url = &base_url;
+    var refused = try a.client.sendQueuedRequests(io, allocator, &http, &insecure, .{});
+    defer refused.deinit(allocator);
+    try std.testing.expect(refused.failed.reason.http == .insecure_base_url);
+    try a.send();
+}
+
+test "sender trust maps every backend state and trusts no unknown one" {
+    const SenderTrust = crypto.verification.SenderTrust;
+    for ([_]struct { []const u8, SenderTrust }{
+        .{ "{\"verification_state\":\"Verified\"}", .verified },
+        .{ "{\"verification_state\":{\"Unverified\":\"UnverifiedIdentity\"}}", .unverified_identity },
+        .{ "{\"verification_state\":{\"Unverified\":\"UnsignedDevice\"}}", .unsigned_device },
+        .{ "{\"verification_state\":{\"Unverified\":\"VerificationViolation\"}}", .identity_changed },
+        .{ "{\"verification_state\":{\"Unverified\":\"MismatchedSender\"}}", .mismatched_sender },
+        .{ "{\"verification_state\":{\"Unverified\":{\"None\":\"MissingDevice\"}}}", .unknown_device },
+        .{ "{\"verification_state\":{\"Unverified\":{\"None\":\"InsecureSource\"}}}", .unauthenticated_key },
+        .{ "{\"verification_state\":{\"Unverified\":{\"None\":\"UnsignedDevice\"}}}", .unknown },
+        .{ "{\"verification_state\":{\"Unverified\":\"Verified\"}}", .unknown },
+        .{ "{\"verification_state\":{\"Unverified\":{\"None\":1}}}", .unknown },
+        .{ "{\"verification_state\":{\"Verified\":true}}", .unknown },
+        .{ "{\"verification_state\":\"Trusted\"}", .unknown },
+        .{ "{\"verification_state\":null}", .unknown },
+        .{ "{}", .unknown },
+        .{ "[]", .unknown },
+    }) |case| {
+        const info = try std.json.parseFromSlice(Value, allocator, case[0], .{});
+        defer info.deinit();
+        try std.testing.expectEqual(case[1], SenderTrust.fromEncryptionInfo(info.value));
+    }
 }

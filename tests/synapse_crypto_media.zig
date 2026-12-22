@@ -99,17 +99,17 @@ fn exchange(io: std.Io, alice: *Account, bob: *Account, cache: *MediaCache) !voi
     try alice.expectPlainRefused(io, room_id, file.url);
 
     const transaction_id = matrix.send.newTransactionId(io);
-    var sent = try alice.crypto_client.sendEncryptedMedia(io, gpa, alice.http, &alice.session, room_id, &transaction_id, .{
+    var sent = try alice.crypto_client.sendEncryptedMedia(io, gpa, alice.http, &alice.session, .{ .room_id = room_id, .transaction_id = &transaction_id, .content = .{
         .msgtype = .file,
         .body = "sample file.bin",
         .filename = "sample file.bin",
         .source = .{ .encrypted = file.* },
         .info = .{ .mimetype = octet_stream, .size = plaintext.len },
-    }, .{ .timeout = alice.timeout });
+    } }, .{ .timeout = alice.timeout });
     defer sent.deinit(gpa);
     if (sent != .sent) return error.EncryptedSendFailed;
 
-    const raw = try bob.syncUntilEvent(io, room_id, sent.sent);
+    const raw = try bob.syncUntilEvent(io, room_id, sent.sent.event_id);
     defer gpa.free(raw);
     var content = try bob.decryptMedia(room_id, raw);
     defer content.deinit(gpa);
@@ -184,12 +184,13 @@ const Account = struct {
             .session = session,
             .syncer = .init(gpa, http, &self.session),
             .machine = machine,
-            .crypto_client = .init(machine),
+            .crypto_client = .init(gpa, machine),
             .timeout = deadline,
         };
     }
 
     fn deinit(self: *Account) void {
+        self.crypto_client.deinit();
         self.syncer.deinit();
         self.machine.deinit() catch @panic("crypto shutdown failed");
         self.session.deinit(self.gpa);
@@ -260,11 +261,11 @@ const Account = struct {
         var offline = self.session;
         var base_url = "http://127.0.0.1:1".*;
         offline.base_url = &base_url;
-        var outcome = try self.crypto_client.sendEncryptedMedia(io, self.gpa, self.http, &offline, room_id, "refused", .{
+        var outcome = try self.crypto_client.sendEncryptedMedia(io, self.gpa, self.http, &offline, .{ .room_id = room_id, .transaction_id = "refused", .content = .{
             .msgtype = .file,
             .body = "never plaintext",
             .source = .{ .plain = try .parse(content_uri) },
-        }, .{ .timeout = self.timeout });
+        } }, .{ .timeout = self.timeout });
         defer outcome.deinit(self.gpa);
         if (outcome != .failed or outcome.failed != .invalid_request) return error.PlaintextNotRefused;
     }

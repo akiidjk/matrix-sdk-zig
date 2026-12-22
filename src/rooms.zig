@@ -428,13 +428,7 @@ pub fn putState(client: *HttpClient, allocator: std.mem.Allocator, session: Sess
 }
 
 fn isValidState(room_id: []const u8, event_type: []const u8, state_key: []const u8) bool {
-    return isRoomId(room_id) and event_type.len != 0 and isSegment(event_type) and isSegment(state_key);
-}
-
-/// UTF-8 without NUL, and not `.` or `..`, which proxies remove from paths even when percent-encoded.
-fn isSegment(segment: []const u8) bool {
-    if (std.mem.findScalar(u8, segment, 0) != null) return false;
-    return !std.mem.eql(u8, segment, ".") and !std.mem.eql(u8, segment, "..") and std.unicode.utf8ValidateSlice(segment);
+    return isRoomId(room_id) and event_type.len != 0 and uri.isSegment(event_type) and uri.isSegment(state_key);
 }
 
 /// The state key is left out when empty, as the specification allows.
