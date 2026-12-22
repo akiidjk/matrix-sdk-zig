@@ -55,6 +55,17 @@ docker compose -f infra/synapse/compose.yml -p matrix-local down
 
 Only loopback HTTP is published on a dynamic port. The database is private to Compose. Use synthetic data. Never use this configuration for deployment. Live tests involving accounts require a separately authorized TLS homeserver, isolated users, devices, private rooms, run IDs and cleanup. Do not send live credentials to fork builds. Destructive and load tests stay local to isolated environments.
 
+## Benchmarks
+
+Run `zig build bench -Doptimize=ReleaseSafe` on an idle machine, and add `-Dcrypto=true` for encryption. It measures offline paths over synthetic data in `.zig-cache`: sync, SQLite, push rules, permissions, relations, Spaces and media. Each row shows the median and 95th percentile of up to 500 samples, the allocations of one run and its peak memory. Allocations inside SQLite and the Rust crypto library are not counted. Most paths run at two sizes. A `per item` that rises with the size shows a cost that grows faster than the data.
+
+CI compiles the benchmarks but does not run them, and no threshold fails a build. Compare two commits on the same machine.
+
+Known costs in a room with 10,000 members, measured on 2026-12-22 on one Linux x86_64 desktop:
+
+- A sync with a redaction takes about 18 ms, because it searches the whole room state once per batch.
+- `push_rules.roomContext` takes about 70 ms when the server sends no room summary, because it decodes every member. Keep the result between events and rebuild it when the room state changes.
+
 ## Public discovery
 
 Run either command manually to print the discovered homeserver URL and advertised versions. These examples make unauthenticated HTTPS requests to `/.well-known/matrix/client` and `/_matrix/client/versions`. Keep public network requests out of the offline test and CI suites.
@@ -74,8 +85,8 @@ Keep Zig unit tests beside their code. Add external contract, regression and int
 
 Study [libQuotient](https://github.com/quotient-im/libQuotient/blob/0.9.6.1/quotest/quotest.cpp), [mtxclient](https://github.com/Nheko-Reborn/mtxclient/blob/v0.10.1/tests/events.cpp) and [mautrix-go](https://github.com/mautrix/go/blob/v0.33.0/client_retry_test.go) for those cases. Use [Complement](https://github.com/matrix-org/complement) for scenario research. Evaluate [Complement-Crypto](https://github.com/matrix-org/complement-crypto) at M7. Interoperability is incremental and optional. No federation suite.
 
-As capabilities land, add live checks on trusted main, nightly and release runs. Run extended fuzzing periodically and before release, and add benchmarks and 24–72 hour soak runs. Track allocation counts, sync cost and memory growth. Target 95% lines for codecs and types, 90% for state, storage and overall, 85% for networking. Require behavioral evidence independently of percentages.
+As capabilities land, add live checks on trusted main, nightly and release runs. Run extended fuzzing periodically and before release, and add 24–72 hour soak runs. Track allocation counts, sync cost and memory growth. Target 95% lines for codecs and types, 90% for state, storage and overall, 85% for networking. Require behavioral evidence independently of percentages.
 
 ## Planned build steps
 
-Expose suites through Zig only when their first cases exist. Keep `test` offline. Add `test-regression`, `test-live`, `test-interop` and `bench` at the corresponding milestones. Require explicit configuration for live runs and fail clearly if it is missing.
+Expose suites through Zig only when their first cases exist. Keep `test` offline. Add `test-regression`, `test-live` and `test-interop` at the corresponding milestones. Require explicit configuration for live runs and fail clearly if it is missing.
