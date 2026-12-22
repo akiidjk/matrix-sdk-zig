@@ -2,7 +2,68 @@ const std = @import("std");
 
 pub const Error = std.json.ParseError(std.json.Scanner) || error{NestingTooDeep};
 
+/// Counts the memory of one decoded response. Many tiny JSON values take a hundred times their size
+/// when decoded, so the size of the body does not bound the memory.
+const Budget = struct {
+    child: std.mem.Allocator,
+    left: usize,
+    exceeded: bool = false,
+
+    /// Ordinary responses need a few times their size. The most that any response gets is 144 MiB.
+    fn init(child: std.mem.Allocator, input_len: usize) Budget {
+        return .{ .child = child, .left = 16 * 1024 * 1024 + @min(input_len *| 16, 128 * 1024 * 1024) };
+    }
+
+    fn allocator(self: *Budget) std.mem.Allocator {
+        return .{ .ptr = self, .vtable = &.{ .alloc = alloc, .resize = resize, .remap = std.mem.Allocator.noRemap, .free = free } };
+    }
+
+    fn alloc(ctx: *anyopaque, len: usize, alignment: std.mem.Alignment, ret_addr: usize) ?[*]u8 {
+        const self: *Budget = @ptrCast(@alignCast(ctx));
+        if (len > self.left) {
+            self.exceeded = true;
+            return null;
+        }
+        const ptr = self.child.rawAlloc(len, alignment, ret_addr) orelse return null;
+        self.left -= len;
+        return ptr;
+    }
+
+    fn resize(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ret_addr: usize) bool {
+        const self: *Budget = @ptrCast(@alignCast(ctx));
+        if (new_len > memory.len +| self.left or !self.child.rawResize(memory, alignment, new_len, ret_addr)) return false;
+        self.left = self.left + memory.len - new_len;
+        return true;
+    }
+
+    fn free(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, ret_addr: usize) void {
+        const self: *Budget = @ptrCast(@alignCast(ctx));
+        self.child.rawFree(memory, alignment, ret_addr);
+        self.left += memory.len;
+    }
+};
+
+/// Calls `decode(allocator, input)`, whose result owns its memory in `arena`, and fails with `refused`
+/// when that takes more memory than any ordinary `input` of this size.
+pub fn bounded(comptime decode: anytype, allocator: std.mem.Allocator, input: []const u8, refused: anytype) @TypeOf(decode(allocator, input)) {
+    var budget: Budget = .init(allocator, input.len);
+    var result = decode(budget.allocator(), input) catch |err|
+        return if (err == error.OutOfMemory and budget.exceeded) refused else err;
+    // The budget ends here, and it frees through `allocator` like this.
+    result.arena.child_allocator = allocator;
+    return result;
+}
+
+/// Fails with `ValueTooLong` when the decoded value takes far more memory than `input`.
 pub fn parse(comptime T: type, allocator: std.mem.Allocator, input: []const u8) Error!std.json.Parsed(T) {
+    return bounded(struct {
+        fn decode(a: std.mem.Allocator, bytes: []const u8) Error!std.json.Parsed(T) {
+            return parseUnbounded(T, a, bytes);
+        }
+    }.decode, allocator, input, error.ValueTooLong);
+}
+
+fn parseUnbounded(comptime T: type, allocator: std.mem.Allocator, input: []const u8) Error!std.json.Parsed(T) {
     var scanner = std.json.Scanner.initCompleteInput(allocator, input);
     defer scanner.deinit();
     if (T == std.json.Value) {

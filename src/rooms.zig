@@ -340,7 +340,7 @@ pub fn members(client: *HttpClient, allocator: std.mem.Allocator, session: *cons
     };
     errdefer response.deinit(allocator);
     // Like sync, so that a malformed event, such as one with duplicate keys, stays isolated in its `RawEvent`.
-    const doc = std.json.parseFromSlice(Members.MembersDoc, allocator, response.body, .{ .ignore_unknown_fields = true }) catch |err| switch (err) {
+    const doc = json.bounded(decodeMembers, allocator, response.body, error.ValueTooLong) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => {
             response.deinit(allocator);
@@ -351,6 +351,10 @@ pub fn members(client: *HttpClient, allocator: std.mem.Allocator, session: *cons
     response.body = &.{}; // Now owned by the outcome.
     response.deinit(allocator);
     return .{ .members = .{ .body = body, .doc = doc } };
+}
+
+fn decodeMembers(allocator: std.mem.Allocator, body: []const u8) json.Error!std.json.Parsed(Members.MembersDoc) {
+    return std.json.parseFromSlice(Members.MembersDoc, allocator, body, .{ .ignore_unknown_fields = true });
 }
 
 fn writeMembersPath(w: *std.Io.Writer, request: MembersRequest) std.Io.Writer.Error!void {

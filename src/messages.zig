@@ -59,6 +59,10 @@ pub const ParseError = error{ InvalidMessagesResponse, OutOfMemory };
 /// Parses a 200 response body. The result borrows `body`, which must outlive it.
 /// Ignores unknown fields. Events stay undecoded until `RawEvent.decode`.
 pub fn parsePage(allocator: std.mem.Allocator, body: []const u8) ParseError!std.json.Parsed(Page) {
+    return json.bounded(decodePage, allocator, body, error.InvalidMessagesResponse);
+}
+
+fn decodePage(allocator: std.mem.Allocator, body: []const u8) ParseError!std.json.Parsed(Page) {
     const doc = std.json.parseFromSlice(Page, allocator, body, .{ .ignore_unknown_fields = true }) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => return error.InvalidMessagesResponse,

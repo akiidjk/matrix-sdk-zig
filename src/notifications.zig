@@ -117,6 +117,10 @@ pub const ParseError = error{ InvalidNotificationsResponse, OutOfMemory };
 
 /// Parses a 200 response body. Never fails because of a single entry.
 pub fn parsePage(allocator: std.mem.Allocator, body: []const u8) ParseError!Page {
+    return json.bounded(decodePage, allocator, body, error.InvalidNotificationsResponse);
+}
+
+fn decodePage(allocator: std.mem.Allocator, body: []const u8) ParseError!Page {
     var arena = std.heap.ArenaAllocator.init(allocator);
     errdefer arena.deinit();
     const a = arena.allocator();

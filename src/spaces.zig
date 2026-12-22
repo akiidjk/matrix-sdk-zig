@@ -93,6 +93,10 @@ pub const ParseError = error{ InvalidHierarchyResponse, OutOfMemory };
 
 /// Parses a 200 response body.
 pub fn parsePage(allocator: std.mem.Allocator, body: []const u8) ParseError!HierarchyPage {
+    return json.bounded(decodePage, allocator, body, error.InvalidHierarchyResponse);
+}
+
+fn decodePage(allocator: std.mem.Allocator, body: []const u8) ParseError!HierarchyPage {
     var arena = std.heap.ArenaAllocator.init(allocator);
     errdefer arena.deinit();
     const a = arena.allocator();
