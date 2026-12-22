@@ -3,6 +3,9 @@ report_stats: false
 suppress_key_server_warning: true
 trusted_key_servers: []
 federation_domain_whitelist: []
+# The rooms probe publishes a room, which Synapse refuses by default.
+room_list_publication_rules:
+  - action: allow
 enable_registration: false
 # The probes exceed the default bursts of five logins and ten events.
 rc_login:

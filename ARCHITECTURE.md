@@ -14,6 +14,8 @@ M1 provides offline protocol types. M2 adds the reusable HTTP GET transport (`Ht
 
 `rooms` sends membership, moderation and state requests directly to the homeserver. A successful write acknowledges the request. The next sync supplies the authoritative room state.
 
+`directory` resolves and manages room aliases and pages through published room lists. Its rooms and the hierarchy rooms of `spaces` share one decoder.
+
 `spaces.walk` expands each joined Space once at its shallowest reachable depth. It preserves repeated links and marks depth cutoffs. Use `spaces.hierarchy` to request server pages for rooms outside the local view. Keep the same filters when passing the next page token. `spaces.parents` accepts a parent claim when the joined parent lists the child or the sender can publish that link there. Missing membership can prevent local validation.
 
 A timeline redaction in a sync batch strips the matching current state event after state selection. SQLite persists that change with the checkpoint. A redaction recovered only by history backfill does not change current state, so a link can remain visible until the server supplies fresh state. Stored timeline rows retain their original content.

@@ -4,7 +4,7 @@ A general-purpose Zig SDK for the [Matrix Client-Server API](https://spec.matrix
 
 **Prerelease.** Every API is experimental and can change before 1.0, and no version has received a [security audit](SECURITY.md). Milestones M0 to M11 of the [roadmap](docs/roadmap.md) are implemented:
 
-- `matrix`: discovery, login, OAuth 2.0 protocol steps, sync, rooms, messages, media, relations, Spaces, permissions, search, push rules and call signaling.
+- `matrix`: discovery, login, OAuth 2.0 protocol steps, sync, rooms, messages, media, relations, Spaces, the room directory, permissions, search, push rules and call signaling.
 - `matrix_sqlite` (optional): saves an account and its outbox, and resumes them after a restart.
 - `matrix_crypto` (optional): end-to-end encryption, device verification and key backup, built on the Matrix Rust SDK.
 
@@ -232,6 +232,15 @@ const thread_events = view.threadCount(event_id);
 var tree = try matrix.spaces.walk(allocator, &client.store, space_id, .{});
 defer tree.deinit();
 for (tree.nodes) |node| std.log.info("depth {d}, {t}", .{ node.depth, node.expansion });
+```
+
+## Room directory
+
+`matrix.directory` manages room aliases and publishes rooms. `publicRooms` pages through the published list of a server.
+
+```zig
+var found = try matrix.directory.publicRooms(&http, allocator, &session, .{ .search_term = "zig" }, .{});
+defer found.deinit(allocator);
 ```
 
 ## Search, push rules and calls

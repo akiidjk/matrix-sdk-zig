@@ -21,6 +21,7 @@ Breaking changes from the 1.0 API review:
 Additions:
 
 - Add `matrix.account_data` to read and write the account data of the user.
+- Add `matrix.directory` to resolve, create, delete and list room aliases, get and set whether a room is published, and page through a published room list.
 - Add `DecryptedRoomEvent.sender_trust`, a typed `verification.SenderTrust`. Use it instead of the raw `encryption_info`.
 
 Fixes:

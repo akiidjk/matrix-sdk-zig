@@ -37,6 +37,7 @@ pub const rooms = @import("rooms.zig");
 pub const account_data = @import("account_data.zig");
 pub const community_events = @import("community_events.zig");
 pub const spaces = @import("spaces.zig");
+pub const directory = @import("directory.zig");
 pub const permissions = @import("permissions.zig");
 pub const search = @import("search.zig");
 pub const push_rules = @import("push_rules.zig");
