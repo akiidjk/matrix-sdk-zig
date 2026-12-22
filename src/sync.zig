@@ -23,7 +23,12 @@ pub const RawEvent = struct {
 
     /// Only supports `std.json.Scanner` over complete input.
     pub fn jsonParse(_: std.mem.Allocator, source: anytype, _: std.json.ParseOptions) std.json.ParseError(@TypeOf(source.*))!RawEvent {
-        _ = try source.peekNextTokenType(); // Skips the whitespace and comma before the value.
+        // Also skips the whitespace and comma before the value.
+        switch (try source.peekNextTokenType()) {
+            // A closing bracket of the wrong kind. `skipValue` would panic.
+            .object_end, .array_end, .end_of_document => return error.SyntaxError,
+            else => {},
+        }
         const start = source.cursor;
         try source.skipValue();
         return .{ .bytes = source.input[start..source.cursor] };
