@@ -40,6 +40,9 @@ jobs:
       - run: zig build ci -Doptimize=ReleaseSafe
       - if: matrix.os == 'ubuntu-latest' && matrix.zig == '0.17.1'
         run: zig build test-integration
+      # Debug and ReleaseSafe overwrite freed memory, which hides a secret that is not wiped.
+      - if: matrix.os == 'ubuntu-latest' && matrix.zig == '0.17.1'
+        run: zig build test-unit -Doptimize=ReleaseFast
 
   crypto:
     strategy:
