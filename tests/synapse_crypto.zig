@@ -1,6 +1,7 @@
 //! Two-user E2EE exchange between alice and bob on the disposable Synapse started by `infra/synapse/check_crypto.sh`.
 const std = @import("std");
 const matrix = @import("matrix");
+const accounts = @import("accounts");
 const Store = @import("matrix_sqlite").Store;
 const crypto = @import("matrix_crypto");
 
@@ -34,10 +35,10 @@ pub fn main(init: std.process.Init) !void {
     defer http.deinit();
 
     var alice: Account = undefined;
-    try alice.init(init.io, init.gpa, &http, args[1], "alice", lines.next() orelse return error.MissingPassword, work_dir);
+    try alice.init(init.io, init.gpa, &http, args[1], accounts.alice, lines.next() orelse return error.MissingPassword, work_dir);
     defer alice.deinit();
     var bob: Account = undefined;
-    try bob.init(init.io, init.gpa, &http, args[1], "bob", lines.next() orelse return error.MissingPassword, work_dir);
+    try bob.init(init.io, init.gpa, &http, args[1], accounts.bob, lines.next() orelse return error.MissingPassword, work_dir);
     defer bob.deinit();
 
     try exchange(init.io, &alice, &bob);
@@ -54,8 +55,8 @@ fn exchange(io: std.Io, alice: *Account, bob: *Account) !void {
 
     // Create an encrypted room inviting Bob.
     const room_id = room: {
-        const created = try alice.call(.POST, "createRoom",
-            \\{"invite":["@bob:matrix.test"],"initial_state":[{"type":"m.room.encryption","state_key":"","content":{"algorithm":"m.megolm.v1.aes-sha2"}}]}
+        const created = try alice.call(.POST, "createRoom", "{\"invite\":[\"" ++ accounts.bob_id ++ "\"]," ++
+            \\"initial_state":[{"type":"m.room.encryption","state_key":"","content":{"algorithm":"m.megolm.v1.aes-sha2"}}]}
         );
         defer created.deinit();
         break :room try gpa.dupe(u8, created.value.object.get("room_id").?.string);
@@ -90,7 +91,7 @@ fn exchange(io: std.Io, alice: *Account, bob: *Account) !void {
     // Bob syncs (processing crypto sync changes BEFORE saving checkpoint) and decrypts first message.
     const first_raw = try bob.syncUntilEvent(io, room_id, first_event_id);
     defer gpa.free(first_raw);
-    try bob.expectDecrypted(room_id, first_raw, "hello synapse e2ee", "@alice:matrix.test");
+    try bob.expectDecrypted(room_id, first_raw, "hello synapse e2ee", accounts.alice_id);
 
     // Alice sends a follow-up encrypted message in the same session.
     const txn2 = matrix.send.newTransactionId(io);
@@ -106,8 +107,8 @@ fn exchange(io: std.Io, alice: *Account, bob: *Account) !void {
 
     // Reopen Bob's passphrase-protected SQLite crypto store and decrypt both messages.
     try bob.reopenCrypto();
-    try bob.expectDecrypted(room_id, first_raw, "hello synapse e2ee", "@alice:matrix.test");
-    try bob.expectDecrypted(room_id, second_raw, "follow-up synapse e2ee", "@alice:matrix.test");
+    try bob.expectDecrypted(room_id, first_raw, "hello synapse e2ee", accounts.alice_id);
+    try bob.expectDecrypted(room_id, second_raw, "follow-up synapse e2ee", accounts.alice_id);
 }
 
 const Account = struct {

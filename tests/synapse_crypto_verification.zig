@@ -1,6 +1,7 @@
 //! Cross-signing and SAS verification between alice (two devices) and bob on the disposable Synapse started by `infra/synapse/check_crypto.sh`.
 const std = @import("std");
 const matrix = @import("matrix");
+const accounts = @import("accounts");
 const crypto = @import("matrix_crypto");
 
 const timeout: std.Io.Timeout = .{ .duration = .{ .raw = .fromSeconds(15), .clock = .awake } };
@@ -30,14 +31,14 @@ pub fn main(init: std.process.Init) !void {
     var http = matrix.HttpClient.init(init.gpa, init.io);
     defer http.deinit();
     var alice: Device = undefined;
-    try alice.init(init.io, init.gpa, &http, args[1], "alice", alice_password, work_dir);
+    try alice.init(init.io, init.gpa, &http, args[1], accounts.alice, alice_password, work_dir);
     defer alice.deinit();
     var bob: Device = undefined;
-    try bob.init(init.io, init.gpa, &http, args[1], "bob", bob_password, work_dir);
+    try bob.init(init.io, init.gpa, &http, args[1], accounts.bob, bob_password, work_dir);
     defer bob.deinit();
 
     try bootstrap(&alice, alice_password);
-    try bob.expectUploaded(.{});
+    try firstIdentity(&bob, bob_password);
 
     const room_id = try joinEncryptedRoom(&alice, &bob);
     defer init.gpa.free(room_id);
@@ -60,7 +61,7 @@ pub fn main(init: std.process.Init) !void {
     // A new device cannot replace the identity silently. Verified by the old one, it is trusted by
     // both users and receives the private keys.
     var second: Device = undefined;
-    try second.init(init.io, init.gpa, &http, args[1], "alice", alice_password, work_dir);
+    try second.init(init.io, init.gpa, &http, args[1], accounts.alice, alice_password, work_dir);
     defer second.deinit();
     if (second.bootstrap(.{})) |outcome| {
         var unexpected = outcome;
@@ -91,9 +92,25 @@ pub fn main(init: std.process.Init) !void {
     try bob.logout();
 }
 
+/// Accounts of a real server keep the identity of an earlier run, which only a reset replaces.
+fn firstIdentity(device: *Device, password: []const u8) !void {
+    device.expectUploaded(.{}) catch |err| {
+        if (accounts.is_synapse or err != error.InvalidState) return err;
+        var challenge = try device.bootstrap(.{ .reset = true });
+        defer challenge.deinit(device.gpa);
+        if (challenge == .uploaded) return;
+        if (challenge != .uia_required) return error.BootstrapFailed;
+        try device.expectUploaded(.{ .reset = true, .auth = .{ .password = .{
+            .user = device.session.user_id,
+            .password = password,
+            .session = challenge.uia_required.session orelse return error.MissingUiaSession,
+        } } });
+    };
+}
+
 /// Creates an identity, then replaces it, which requires the password.
 fn bootstrap(device: *Device, password: []const u8) !void {
-    try device.expectUploaded(.{});
+    try firstIdentity(device, password);
     try device.expectUploaded(.{});
 
     var challenge = try device.bootstrap(.{ .reset = true });
@@ -120,8 +137,8 @@ fn bootstrap(device: *Device, password: []const u8) !void {
 }
 
 fn joinEncryptedRoom(alice: *Device, bob: *Device) ![]u8 {
-    const created = try alice.post("createRoom",
-        \\{"invite":["@bob:matrix.test"],"initial_state":[{"type":"m.room.encryption","state_key":"","content":{"algorithm":"m.megolm.v1.aes-sha2"}}]}
+    const created = try alice.post("createRoom", "{\"invite\":[\"" ++ accounts.bob_id ++ "\"]," ++
+        \\"initial_state":[{"type":"m.room.encryption","state_key":"","content":{"algorithm":"m.megolm.v1.aes-sha2"}}]}
     );
     defer created.deinit();
     const room_id = try alice.gpa.dupe(u8, created.value.object.get("room_id").?.string);
@@ -130,7 +147,7 @@ fn joinEncryptedRoom(alice: *Device, bob: *Device) ![]u8 {
     defer alice.gpa.free(path);
     (try bob.post(path, "{}")).deinit();
     for ([_]*Device{ alice, bob }) |device| {
-        try device.machine.?.updateTrackedUsers("[\"@alice:matrix.test\",\"@bob:matrix.test\"]");
+        try device.machine.?.updateTrackedUsers("[\"" ++ accounts.alice_id ++ "\",\"" ++ accounts.bob_id ++ "\"]");
         try device.sync();
     }
     return room_id;

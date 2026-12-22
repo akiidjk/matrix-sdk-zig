@@ -55,6 +55,8 @@ docker compose -f infra/synapse/compose.yml -p matrix-local down
 
 Only loopback HTTP is published on a dynamic port. The database is private to Compose. Use synthetic data. Never use this configuration for deployment. Live tests involving accounts require a separately authorized TLS homeserver, isolated users, devices, private rooms, run IDs and cleanup. Do not send live credentials to fork builds. Destructive and load tests stay local to isolated environments.
 
+`zig build test-live -Dcrypto=true -Dlive-server=<server name> -Dlive-users=<alice>,<bob>` runs the same probes against a real homeserver over TLS. `MATRIX_LIVE_PASSWORDS` names a private file with the two passwords, one per line. Use two disposable accounts: the run leaves every room they are in and replaces their cross-signing identity, so it refuses accounts that are already in a room. The rooms, their aliases and uploaded media stay on the server. By default it waits 340 seconds before each probe, because Synapse and Tuwunel limit password logins per account. Set `MATRIX_LIVE_PAUSE=0` if the server has no such limit, and `MATRIX_LIVE_PROBES` to a shell pattern to select probes. Behavior that the specification leaves open, or that Tuwunel 2.1.1 implements differently, is checked only against the pinned Synapse (`accounts.is_synapse`). CI does not run it.
+
 ## Benchmarks
 
 Run `zig build bench -Doptimize=ReleaseSafe` on an idle machine, and add `-Dcrypto=true` for encryption. It measures offline paths over synthetic data in `.zig-cache`: sync, SQLite, push rules, permissions, relations, Spaces and media. Each row shows the median and 95th percentile of up to 500 samples, the allocations of one run and its peak memory. Allocations inside SQLite and the Rust crypto library are not counted. Most paths run at two sizes. A `per item` that rises with the size shows a cost that grows faster than the data.
@@ -89,4 +91,4 @@ As capabilities land, add live checks on trusted main, nightly and release runs.
 
 ## Planned build steps
 
-Expose suites through Zig only when their first cases exist. Keep `test` offline. Add `test-regression`, `test-live` and `test-interop` at the corresponding milestones. Require explicit configuration for live runs and fail clearly if it is missing.
+Expose suites through Zig only when their first cases exist. Keep `test` offline. Add `test-regression` and `test-interop` at the corresponding milestones. Require explicit configuration for live runs and fail clearly if it is missing.
