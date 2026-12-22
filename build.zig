@@ -4,6 +4,7 @@ const crypto_ffi = @import("crypto/build_ffi.zig");
 pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
     const optimize = b.standardOptimizeOption(.{});
+    const use_llvm = b.option(bool, "llvm", "Compile the tests with LLVM, whose debug information kcov can read");
     const matrix = b.addModule("matrix", .{
         .root_source_file = b.path("src/root.zig"),
         .target = target,
@@ -27,7 +28,7 @@ pub fn build(b: *std.Build) void {
     });
     check.dependOn(&fmt.step);
     const test_step = b.step("test", "Run offline tests");
-    const unit = b.addTest(.{ .root_module = matrix });
+    const unit = b.addTest(.{ .use_llvm = use_llvm, .root_module = matrix });
     const run_unit = b.addRunArtifact(unit);
     check.dependOn(&unit.step);
     test_step.dependOn(&run_unit.step);
@@ -39,12 +40,12 @@ pub fn build(b: *std.Build) void {
         .filters = if (fuzz_filter) |name| b.dupeStrings(&.{name}) else &.{},
     });
     b.step("fuzz", "Exercise parser corpus (use --fuzz=10000 to mutate)").dependOn(&b.addRunArtifact(fuzz).step);
-    const tests = b.addTest(.{ .root_module = consumer });
+    const tests = b.addTest(.{ .use_llvm = use_llvm, .root_module = consumer });
     check.dependOn(&tests.step);
     test_step.dependOn(&b.addRunArtifact(tests).step);
     b.getInstallStep().dependOn(&tests.step);
 
-    const build_ffi_tests = b.addTest(.{ .root_module = b.createModule(.{
+    const build_ffi_tests = b.addTest(.{ .use_llvm = use_llvm, .root_module = b.createModule(.{
         .root_source_file = b.path("crypto/build_ffi.zig"),
         .target = b.graph.host,
         .optimize = optimize,
@@ -75,14 +76,14 @@ pub fn build(b: *std.Build) void {
                 "-DSQLITE_OMIT_DEPRECATED",
             },
         });
-        const sqlite_tests = b.addTest(.{ .root_module = matrix_sqlite });
+        const sqlite_tests = b.addTest(.{ .use_llvm = use_llvm, .root_module = matrix_sqlite });
         check.dependOn(&sqlite_tests.step);
         const run_sqlite_tests = b.addRunArtifact(sqlite_tests);
         test_step.dependOn(&run_sqlite_tests.step);
         const test_sqlite = b.step("test-sqlite", "Run SQLite storage tests");
         test_sqlite.dependOn(&run_sqlite_tests.step);
         const both: []const std.Build.Module.Import = &.{ .{ .name = "matrix", .module = matrix }, .{ .name = "matrix_sqlite", .module = matrix_sqlite } };
-        const store_tests = b.addTest(.{ .root_module = b.createModule(.{
+        const store_tests = b.addTest(.{ .use_llvm = use_llvm, .root_module = b.createModule(.{
             .root_source_file = b.path("tests/sqlite.zig"),
             .target = target,
             .optimize = optimize,
@@ -112,7 +113,7 @@ pub fn build(b: *std.Build) void {
             .optimize = optimize,
             .imports = both,
         });
-        const probe_tests = b.addTest(.{ .root_module = probe_module });
+        const probe_tests = b.addTest(.{ .use_llvm = use_llvm, .root_module = probe_module });
         check.dependOn(&probe_tests.step);
         test_step.dependOn(&b.addRunArtifact(probe_tests).step);
         const probe = b.addExecutable(.{ .name = "synapse-probe", .root_module = probe_module });
@@ -141,7 +142,7 @@ pub fn build(b: *std.Build) void {
     };
 
     if (b.option(bool, "crypto", "Provide the optional matrix_crypto module") orelse false) {
-        addCrypto(b, target, optimize, matrix, sqlite_module, check, test_step);
+        addCrypto(b, target, optimize, use_llvm, matrix, sqlite_module, check, test_step);
     }
 
     const examples = b.step("examples", "Compile SDK examples");
@@ -150,6 +151,7 @@ pub fn build(b: *std.Build) void {
         .b = b,
         .target = target,
         .optimize = optimize,
+        .use_llvm = use_llvm,
         .matrix = matrix,
         .examples = examples,
         .check = check,
@@ -201,6 +203,7 @@ fn addCrypto(
     b: *std.Build,
     target: std.Build.ResolvedTarget,
     optimize: std.builtin.OptimizeMode,
+    use_llvm: ?bool,
     matrix: *std.Build.Module,
     sqlite_module: ?*std.Build.Module,
     check: *std.Build.Step,
@@ -268,7 +271,7 @@ fn addCrypto(
     b.getInstallStep().dependOn(&b.addInstallHeaderFile(b.path("crypto/include/matrix_crypto.h"), "matrix_crypto.h").step);
 
     const exe_ext = target.result.exeFileExt();
-    const tests = b.addTest(.{ .root_module = b.createModule(.{
+    const tests = b.addTest(.{ .use_llvm = use_llvm, .root_module = b.createModule(.{
         .root_source_file = b.path("tests/crypto.zig"),
         .target = target,
         .optimize = optimize,
@@ -288,7 +291,7 @@ fn addCrypto(
         .{ "test-crypto-outbox", "tests/crypto_outbox.zig" },
         .{ "test-crypto-backup", "tests/crypto_backup.zig" },
     }) |suite| {
-        const client_tests = b.addTest(.{ .root_module = b.createModule(.{
+        const client_tests = b.addTest(.{ .use_llvm = use_llvm, .root_module = b.createModule(.{
             .root_source_file = b.path(suite[1]),
             .target = target,
             .optimize = optimize,
@@ -305,7 +308,7 @@ fn addCrypto(
     }
 
     if (sqlite_module) |sqlite| {
-        const replay_sqlite_tests = b.addTest(.{ .root_module = b.createModule(.{
+        const replay_sqlite_tests = b.addTest(.{ .use_llvm = use_llvm, .root_module = b.createModule(.{
             .root_source_file = b.path("tests/crypto_replay_sqlite.zig"),
             .target = target,
             .optimize = optimize,
@@ -352,6 +355,7 @@ const ExampleWiring = struct {
     b: *std.Build,
     target: std.Build.ResolvedTarget,
     optimize: std.builtin.OptimizeMode,
+    use_llvm: ?bool,
     matrix: *std.Build.Module,
     examples: *std.Build.Step,
     check: *std.Build.Step,
@@ -381,7 +385,7 @@ const ExampleWiring = struct {
         if (spec.passthru_args) run.addPassthruArgs();
         self.b.step(spec.name, spec.description).dependOn(&run.step);
 
-        const example_tests = self.b.addTest(.{ .root_module = mod });
+        const example_tests = self.b.addTest(.{ .use_llvm = self.use_llvm, .root_module = mod });
         self.check.dependOn(&example_tests.step);
         self.test_step.dependOn(&self.b.addRunArtifact(example_tests).step);
         return exe;
