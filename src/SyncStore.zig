@@ -378,7 +378,7 @@ const Stage = struct {
         staged.change.resets_state = target.isStripped() or staged.new_room.isStripped();
 
         const source = state_after orelse state;
-        try target.state.ensureUnusedCapacity(gpa, source.events.len + timeline.events.len);
+        try target.state.ensureUnusedCapacity(gpa, source.events.len + timeline.events.len + 1);
         try target.account_data.ensureUnusedCapacity(gpa, account_data.events.len);
         try target.recent_event_ids.ensureUnusedCapacity(gpa, timeline.events.len);
         const room_data = try self.keyed(account_data.events, .account_data);
@@ -394,6 +394,16 @@ const Stage = struct {
         }
 
         var state_writes = try self.keyed(source.events, .state);
+        if (staged.change.resets_state) {
+            // Encryption is permanent, but the homeserver can send an invite and a join at any time.
+            // First, so a newer event replaces it.
+            const key: EventKey = .{ .event_type = "m.room.encryption" };
+            if (target.state.get(key)) |event| try state_writes.insert(self.arena, 0, .{
+                .key = key,
+                // Copied because the commit frees it.
+                .event = .{ .bytes = try self.arena.dupe(u8, event.bytes) },
+            });
+        }
         var events: std.ArrayList(TimelineEvent) = .empty;
         var ids: std.array_hash_map.String(void) = .empty;
         var redactions: std.ArrayList(RawEvent) = .empty;

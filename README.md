@@ -183,7 +183,7 @@ defer decrypted.deinit(allocator);
 // Warn the user unless `decrypted.sender_trust` is `.verified`: decryption does not require a verified device.
 ```
 
-An encrypted send never falls back to plaintext. `matrix_crypto.verification` and `matrix_crypto.backup` cover device verification and key recovery. The client queues the requests of trust changes and verification steps in memory. `flushOutgoingRequests`, which `replay.applyUpdate` calls, sends them, and so does `sendQueuedRequests`.
+An encrypted send never falls back to plaintext. A verification event goes to a room as plaintext only if the server says that the room is not encrypted and the crypto store holds no keys of it. `matrix_crypto.verification` and `matrix_crypto.backup` cover device verification and key recovery. The client queues the requests of trust changes and verification steps in memory. `flushOutgoingRequests`, which `replay.applyUpdate` calls, sends them, and so does `sendQueuedRequests`.
 
 ## Media
 

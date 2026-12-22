@@ -108,6 +108,38 @@ test "a new database is empty and private to its owner" {
     }
 }
 
+test "opening an existing database makes it private and refuses symlinks" {
+    if (!@hasDecl(std.Io.File.Permissions, "toMode")) return error.SkipZigTest;
+    var database = try Database.init();
+    defer database.deinit();
+    const dir = database.tmp.dir;
+    try database.fill(batches.history[0..1]);
+    // As after a copy or a restored backup. An open connection keeps the journals.
+    var first = try database.open();
+    defer first.close();
+    const names = [_][]const u8{ "sync.db", "sync.db-wal", "sync.db-shm" };
+    for (names) |name| try dir.setFilePermissions(io, name, .fromMode(0o644), .{});
+    var second = try database.open();
+    second.close();
+    for (names) |name| {
+        const stat = try dir.statFile(io, name, .{});
+        try std.testing.expectEqual(0o600, stat.permissions.toMode() & 0o777);
+    }
+
+    var other = try Database.init();
+    defer other.deinit();
+    try other.tmp.dir.writeFile(io, .{ .sub_path = "target", .data = "" });
+    for ([_][]const u8{ "target", "missing" }) |target| {
+        try other.tmp.dir.symLink(io, target, "sync.db", .{});
+        try std.testing.expectError(error.CannotOpen, other.open());
+        try other.tmp.dir.deleteFile(io, "sync.db");
+    }
+    try std.testing.expectEqual(0, (try other.tmp.dir.statFile(io, "target", .{})).size);
+    try std.testing.expectError(error.FileNotFound, other.tmp.dir.statFile(io, "missing", .{}));
+    try other.tmp.dir.symLink(io, "target", "sync.db-wal", .{});
+    try std.testing.expectError(error.CannotOpen, other.open());
+}
+
 test "unusual bytes and extreme counts survive" {
     var database = try Database.init();
     defer database.deinit();

@@ -708,6 +708,32 @@ pub unsafe extern "C" fn matrix_crypto_machine_update_tracked_users(
 }
 
 #[unsafe(no_mangle)]
+pub unsafe extern "C" fn matrix_crypto_machine_has_room_keys(
+    machine: *mut Machine,
+    room: Input,
+    out: *mut u8,
+    out_error: *mut Error,
+) -> Code {
+    boundary(out_error, || {
+        if !valid(out) {
+            return Err(Code::InvalidArgument);
+        }
+        unsafe { out.write(0) };
+        with_machine(machine, |machine| {
+            let room = RoomId::parse(room.nonempty()?).map_err(|_| Code::InvalidArgument)?;
+            let sessions = machine.runtime.block_on(
+                machine
+                    .olm
+                    .store()
+                    .get_inbound_group_sessions_by_room_id(&room),
+            )?;
+            unsafe { out.write(u8::from(!sessions.is_empty())) };
+            Ok(())
+        })
+    })
+}
+
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn matrix_crypto_machine_invalidate_group_session(
     machine: *mut Machine,
     room: Input,

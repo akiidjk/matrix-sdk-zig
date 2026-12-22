@@ -690,6 +690,37 @@ test "room verification is never sent unless the room's encryption state is cert
     try std.testing.expectEqual(0, hub.count("/send/"));
 }
 
+test "a room with room keys never gets a plaintext event when the server calls it unencrypted" {
+    var hub: Hub = undefined;
+    try hub.start();
+    defer hub.deinit();
+    var http = matrix.HttpClient.init(allocator, std.testing.io);
+    defer http.deinit();
+    var a = try Party.init(&hub, &http, alice, "ALICE");
+    defer a.deinit();
+    var b = try Party.init(&hub, &http, bob, "BOB");
+    defer b.deinit();
+    const io = std.testing.io;
+    try a.machine.updateTrackedUsers("[\"" ++ bob ++ "\"]");
+    try b.expectBootstrapped();
+    try a.sync();
+    const keys = try a.machine.shareRoomKey(allocator, room_id, "[\"" ++ alice ++ "\"]");
+    allocator.free(keys);
+    try std.testing.expect(try a.machine.hasRoomKeys(room_id));
+    try std.testing.expect(!try a.machine.hasRoomKeys("!other:example.org"));
+    try std.testing.expectError(error.InvalidArgument, a.machine.hasRoomKeys("not a room"));
+
+    // The hub answers 404 `M_NOT_FOUND`, as a hostile homeserver can.
+    var request = try a.client.sendRoomVerificationRequest(io, allocator, &http, &a.session, .{ .user_id = bob, .room_id = room_id, .transaction_id = "request-1" }, .{});
+    defer request.deinit(allocator);
+    try std.testing.expect(request == .failed and request.failed == .http and request.failed.http == .not_encrypted);
+    try a.client.queueRequests(io, "[{\"id\":\"t1\",\"kind\":\"room_message\",\"room_id\":\"" ++ room_id ++ "\",\"event_type\":\"m.key.verification.done\",\"body\":{}}]");
+    var outcome = try a.client.sendQueuedRequests(io, allocator, &http, &a.session, .{});
+    defer outcome.deinit(allocator);
+    try std.testing.expect(outcome == .failed and outcome.failed.reason == .http and outcome.failed.reason.http == .not_encrypted);
+    try std.testing.expectEqual(0, hub.count("/send/"));
+}
+
 test "invalid requests are refused before any network access" {
     var hub: Hub = undefined;
     try hub.start();

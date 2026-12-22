@@ -143,8 +143,10 @@ const migrations = [_][]const u8{
     ,
 };
 
-/// Opens or creates the database at `path` for `account`. A new file is readable only by its owner.
-/// The content is not encrypted and never includes access tokens.
+/// Opens or creates the database at `path` for `account`. The content is not encrypted and never
+/// includes access tokens. On POSIX only the owner can read the files, also when they existed with
+/// wider permissions, and a symlink is refused. Keep them in a directory that only the owner can
+/// write to, because someone else could replace them after these checks.
 pub fn open(io: std.Io, allocator: std.mem.Allocator, path: []const u8, account: Account) OpenError!Store {
     // SQLite gives these names a special meaning and would silently keep nothing.
     if (path.len == 0 or std.mem.eql(u8, path, ":memory:") or std.mem.findScalar(u8, path, 0) != null) return error.CannotOpen;
@@ -155,7 +157,11 @@ pub fn open(io: std.Io, allocator: std.mem.Allocator, path: []const u8, account:
     if (std.Io.Dir.cwd().createFile(io, path, .{ .exclusive = true, .permissions = private_file })) |file| {
         file.close(io);
     } else |err| switch (err) {
-        error.PathAlreadyExists => {},
+        error.PathAlreadyExists => for ([_][]const u8{ "", "-wal", "-shm", "-journal" }) |suffix| {
+            const name = try std.mem.concat(allocator, u8, &.{ path, suffix });
+            defer allocator.free(name);
+            try makePrivate(io, name);
+        },
         error.Canceled => return error.Canceled,
         else => return error.CannotOpen,
     }
@@ -185,6 +191,26 @@ pub fn close(self: *Store) void {
 
 // Windows files inherit the access list of their directory.
 const private_file: std.Io.File.Permissions = if (@hasDecl(std.Io.File.Permissions, "fromMode")) .fromMode(0o600) else .default_file;
+
+/// Works on the path, because closing a second handle would drop the locks that SQLite holds in
+/// this process.
+fn makePrivate(io: std.Io, path: []const u8) OpenError!void {
+    if (!@hasDecl(std.Io.File.Permissions, "toMode")) return;
+    const cwd = std.Io.Dir.cwd();
+    const stat = cwd.statFile(io, path, .{ .follow_symlinks = false }) catch |err| switch (err) {
+        // Another connection can remove its journals at any time.
+        error.FileNotFound => return,
+        error.Canceled => return error.Canceled,
+        else => return error.CannotOpen,
+    };
+    if (stat.kind != .file) return error.CannotOpen;
+    if (stat.permissions.toMode() & 0o077 == 0) return;
+    cwd.setFilePermissions(io, path, private_file, .{}) catch |err| switch (err) {
+        error.FileNotFound => {},
+        error.Canceled => return error.Canceled,
+        else => return error.CannotOpen,
+    };
+}
 
 /// SQLite can report a busy file here at once, without its own busy timeout.
 fn enableWal(io: std.Io, connection: Connection) OpenError!void {
