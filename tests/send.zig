@@ -549,3 +549,82 @@ test "retry cleans up intermediate failures on allocation failure and exhaustion
         }
     }.run, .{&fixture.client});
 }
+
+const calls = matrix.calls;
+const invite: send.CallMessage = .{
+    .room_id = message.room_id,
+    .transaction_id = message.transaction_id,
+    .content = .{
+        .call_id = "c1",
+        .party_id = "p1",
+        .message = .{ .invite = .{ .offer = .{ .type = "offer", .sdp = "v=0 192.0.2.1" }, .lifetime_ms = 90000 } },
+    },
+};
+
+fn expectCallFailure(fixture: *Fixture, call: send.CallMessage, expected: std.meta.Tag(send.Failure)) !void {
+    var outcome = try fixture.client.sendCall(std.testing.allocator, call, .{});
+    defer outcome.deinit(std.testing.allocator);
+    try std.testing.expect(outcome == .failed);
+    try std.testing.expectEqual(expected, std.meta.activeTag(outcome.failed));
+}
+
+test "sendCall checks the room and puts the call event under its type" {
+    const allocator = std.testing.allocator;
+    var fixture: Fixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    var outcome = try fixture.client.sendCall(allocator, invite, .{});
+    defer outcome.deinit(allocator);
+    try std.testing.expectEqualStrings("$sent", outcome.sent.event_id);
+    try std.testing.expectEqualStrings(room_path ++ "/send/m.call.invite/txn%201%2F%3F%23", fixture.server.lastTarget());
+    try std.testing.expectEqualStrings(
+        "{\"call_id\":\"c1\",\"party_id\":\"p1\",\"version\":\"1\",\"offer\":{\"type\":\"offer\",\"sdp\":\"v=0 192.0.2.1\"},\"lifetime\":90000}",
+        fixture.server.lastBody(),
+    );
+    try fixture.expectCounts(2, 1);
+}
+
+test "sendCall never sends into an encrypted or unjoined room, or invalid content" {
+    var fixture: Fixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    var other = invite;
+    other.room_id = "!other:example.org";
+    try expectCallFailure(&fixture, other, .not_joined);
+    var invalid = invite;
+    invalid.content.party_id = "a b";
+    try expectCallFailure(&fixture, invalid, .invalid_request);
+    var dotted = invite;
+    dotted.transaction_id = "..";
+    try expectCallFailure(&fixture, dotted, .invalid_request);
+    try std.testing.expectEqual(0, fixture.server.accepted.load(.acquire));
+
+    try fixture.usePath("/check-encrypted");
+    try expectCallFailure(&fixture, invite, .encrypted_room);
+    try fixture.usePath("/check-forbidden");
+    try expectCallFailure(&fixture, invite, .encryption_check);
+    try fixture.expectCounts(2, 0);
+
+    try step(&fixture.client.store, null, comptime batch("s1", "join", message.room_id, "{\"timeline\":{\"events\":[" ++ encryption ++ "]}}"));
+    try fixture.usePath("");
+    try expectCallFailure(&fixture, invite, .encrypted_room);
+    try fixture.expectCounts(2, 0);
+}
+
+test "sendCall cleans up after every allocation failure" {
+    var fixture: Fixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    var fail_index: usize = 0;
+    while (true) : (fail_index += 1) {
+        var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = fail_index, .resize_fail_index = 0 });
+        const result = fixture.client.sendCall(failing.allocator(), invite, .{});
+        if (result) |outcome| {
+            var owned = outcome;
+            owned.deinit(failing.allocator());
+        } else |err| try std.testing.expectEqual(error.OutOfMemory, err);
+        try std.testing.expectEqual(failing.allocated_bytes, failing.freed_bytes);
+        if (!failing.has_induced_failure) break;
+        try std.testing.expect(std.meta.isError(result));
+    }
+}

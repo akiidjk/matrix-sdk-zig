@@ -6,6 +6,12 @@ Run `zig build fuzz --fuzz=10000` for a bounded LLVM fuzz campaign on UserId. Ad
 
 Run `zig build test-sqlite` for the optional `matrix_sqlite` module. Builds of this repository include it by default, so the first one downloads the pinned SQLite source. Pass `-Dsqlite=false` to work without it, which also drops the Synapse probe and the sync example. One test repeatedly kills a process while it saves sync batches and outbox writes and checks that the database reopens at a complete checkpoint with intact outbox entries. It does not simulate power loss. When updating the pin, compare the archive with the SHA3-256 published on sqlite.org, then take the package hash from the mismatch error of `zig build`. Avoid `zig fetch`: in Zig 0.17.1 it caches zip archives with an extra directory, which breaks later builds.
 
+## Search, push rules and calls
+
+`zig build test` exercises [search](../tests/search.zig), [push rules](../tests/push_rules.zig) and [call signaling](../tests/calls.zig), with the plaintext refusal of `sendCall` in [send tests](../tests/send.zig). `zig build ci -Dcrypto=true` also sends call events through an encrypted room offline. Add `-Dfuzz-filter="fuzz glob"` to the fuzz command to target push rule pattern matching. Search, ruleset and call parsers have fuzz tests too.
+
+The [advanced probe](../tests/synapse_advanced.zig) in `zig build test-integration` uses two accounts. It pages through search results, manages push rules, exchanges call events, requests TURN credentials and compares local push evaluation with the unread and highlight counts of Synapse in v11 and v12 rooms. The disposable homeserver advertises synthetic TURN addresses and a synthetic shared secret; no TURN server runs. The unconfigured TURN response, encrypted calls, non-ASCII matching and rules the probe does not trigger are covered offline only or not at all.
+
 ## Communities
 
 `zig build test` exercises [community event decoding](../tests/community_events.zig), [room requests](../tests/rooms.zig) and [permission predictions](../tests/permissions.zig). Cases include legacy power level formats, creator privileges in room version 12, equal power levels, incomplete state and restricted joins. [Sync tests](../tests/sync_store.zig) check that a redaction strips only the matching current state event. `zig build test-sqlite` checks that the change survives reopening the store.
