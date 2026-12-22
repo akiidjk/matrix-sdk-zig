@@ -12,6 +12,11 @@ const page_body =
     \\ 7, {"type":"x","event_id":"$1","content":{}}],"state":[{"type":"m.room.member","state_key":"@a:x","event_id":"$m","content":{}}]}
 ;
 
+fn replyWithRetryAfter(w: *std.Io.Writer, status: []const u8, body: []const u8) !bool {
+    try w.print("HTTP/1.1 {s}\r\nRetry-After: 7\r\nContent-Length: {d}\r\n\r\n{s}", .{ status, body.len, body });
+    return true;
+}
+
 test "parsePage keeps events undecoded, so a hostile one does not hide the others" {
     const deep = &(@as([1000]u8, @splat('[')) ++ @as([1000]u8, @splat(']')));
     const doc = try messages.parsePage(std.testing.allocator, "{\"start\":\"s\",\"chunk\":[" ++ deep ++ ",{\"type\":1},{\"type\":\"ok\",\"content\":{}}],\"extra\":{}}");
@@ -51,10 +56,10 @@ fn handle(_: std.Io, target: []const u8, w: *std.Io.Writer, state: *TestServer) 
     if (std.mem.startsWith(u8, target, "/forbidden")) return TestServer.replyJson(w, "403 Forbidden", "{\"errcode\":\"M_FORBIDDEN\",\"error\":\"No\"}");
     if (std.mem.startsWith(u8, target, "/missing")) return TestServer.replyJson(w, "404 Not Found", "{\"errcode\":\"M_NOT_FOUND\",\"error\":\"No\"}");
     if (std.mem.startsWith(u8, target, "/limited"))
-        return TestServer.replyJson(w, "429 Too Many Requests", "{\"errcode\":\"M_LIMIT_EXCEEDED\",\"error\":\"Slow\",\"retry_after_ms\":0}");
+        return replyWithRetryAfter(w, "429 Too Many Requests", "{\"errcode\":\"M_LIMIT_EXCEEDED\",\"error\":\"Slow\",\"retry_after_ms\":0}");
     if (std.mem.startsWith(u8, target, "/retry") and state.requests.load(.acquire) == 1)
         return TestServer.replyJson(w, "503 Service Unavailable", "{}");
-    if (std.mem.startsWith(u8, target, "/gateway")) return TestServer.replyJson(w, "502 Bad Gateway", "oops");
+    if (std.mem.startsWith(u8, target, "/gateway")) return replyWithRetryAfter(w, "502 Bad Gateway", "oops");
     if (std.mem.startsWith(u8, target, "/malformed")) return TestServer.replyJson(w, "200 OK", "{\"chunk\":[]}");
     if (std.mem.startsWith(u8, target, "/drop")) return false;
     if (std.mem.startsWith(u8, target, "/redirect")) {
@@ -149,7 +154,7 @@ test "get classifies failures after one attempt" {
         .{ .path = "/limited", .expected = .matrix_error, .status = 429 },
         .{ .path = "/gateway", .expected = .http_status, .status = 502 },
         .{ .path = "/redirect", .expected = .http_status, .status = 302 },
-        .{ .path = "/malformed", .expected = .invalid_messages_response },
+        .{ .path = "/malformed", .expected = .invalid_response },
         .{ .path = "/drop", .expected = .transport },
         .{ .path = "", .options = .{ .max_body_bytes = 100 }, .expected = .response_too_large },
     }, 1..) |case, count| {
@@ -158,8 +163,14 @@ test "get classifies failures after one attempt" {
         defer outcome.deinit(allocator);
         try std.testing.expectEqual(case.expected, std.meta.activeTag(outcome.failed));
         switch (outcome.failed) {
-            .matrix_error => |err| try std.testing.expectEqual(case.status, err.value.status),
-            .http_status => |status| try std.testing.expectEqual(case.status, status),
+            .matrix_error => |err| {
+                try std.testing.expectEqual(case.status, err.value.status);
+                if (case.status == 429) try std.testing.expectEqualStrings("7", err.retry_after.?);
+            },
+            .http_status => |status| {
+                try std.testing.expectEqual(case.status, status.status);
+                if (case.status == 502) try std.testing.expectEqualStrings("7", status.retry_after.?);
+            },
             else => {},
         }
         try std.testing.expectEqual(count, fixture.server.requests.load(.acquire));

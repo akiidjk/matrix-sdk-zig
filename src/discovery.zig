@@ -2,7 +2,7 @@ const std = @import("std");
 const json = @import("json.zig");
 const HttpClient = @import("HttpClient.zig");
 const ServerName = @import("ServerName.zig");
-const transport_error = @import("transport_error.zig");
+const errors = @import("errors.zig");
 
 pub const default_max_well_known_bytes: usize = 64 * 1024;
 pub const default_max_versions_bytes: usize = 64 * 1024;
@@ -20,25 +20,41 @@ pub const SchemePolicy = enum {
     allow_loopback_http,
 };
 
-pub const TransportFailure = transport_error.TransportFailure;
+const TransportFailure = errors.TransportFailure;
 
 pub const PromptReason = union(enum) {
-    http_status: u16,
+    http_status: errors.HttpStatus,
     empty_body,
     response_too_large,
     invalid_json,
     missing_homeserver,
     missing_base_url,
     transport: TransportFailure,
+
+    pub fn deinit(self: *PromptReason) void {
+        switch (self.*) {
+            .http_status => |*status| status.deinit(),
+            else => {},
+        }
+        self.* = undefined;
+    }
 };
 
 pub const ErrorReason = union(enum) {
     invalid_base_url,
     insecure_base_url,
-    http_status: u16,
+    http_status: errors.HttpStatus,
     response_too_large,
-    invalid_versions,
+    invalid_response,
     transport: TransportFailure,
+
+    pub fn deinit(self: *ErrorReason) void {
+        switch (self.*) {
+            .http_status => |*status| status.deinit(),
+            else => {},
+        }
+        self.* = undefined;
+    }
 };
 
 pub const UnstableFeature = struct {
@@ -101,7 +117,8 @@ pub const WellKnownOutcome = union(enum) {
     pub fn deinit(self: *WellKnownOutcome, allocator: std.mem.Allocator) void {
         switch (self.*) {
             .homeserver_url => |url| allocator.free(url),
-            .ignore, .fail_prompt, .fail_error => {},
+            .ignore => {},
+            inline .fail_prompt, .fail_error => |*reason| reason.deinit(),
         }
         self.* = undefined;
     }
@@ -114,7 +131,7 @@ pub const ValidationOutcome = union(enum) {
     pub fn deinit(self: *ValidationOutcome, allocator: std.mem.Allocator) void {
         switch (self.*) {
             .valid => |*homeserver| homeserver.deinit(allocator),
-            .failed => {},
+            .failed => |*reason| reason.deinit(),
         }
         self.* = undefined;
     }
@@ -133,7 +150,8 @@ pub const Outcome = union(enum) {
     pub fn deinit(self: *Outcome, allocator: std.mem.Allocator) void {
         switch (self.*) {
             .discovered => |*homeserver| homeserver.deinit(allocator),
-            .ignore, .fail_prompt, .fail_error => {},
+            .ignore => {},
+            inline .fail_prompt, .fail_error => |*reason| reason.deinit(),
         }
         self.* = undefined;
     }
@@ -302,7 +320,7 @@ pub fn parseWellKnownResponse(
     max_bytes: usize,
 ) std.mem.Allocator.Error!WellKnownOutcome {
     if (status == 404) return .ignore;
-    if (status != 200) return .{ .fail_prompt = .{ .http_status = status } };
+    if (status != 200) return .{ .fail_prompt = .{ .http_status = .{ .status = status } } };
     if (body.len == 0) return .{ .fail_prompt = .empty_body };
     if (body.len > max_bytes) return .{ .fail_prompt = .response_too_large };
 
@@ -440,18 +458,18 @@ fn verifyNormalizedHomeserverWith(
         error.Canceled => return error.Canceled,
         error.ConcurrencyUnavailable => return error.ConcurrencyUnavailable,
         error.ResponseTooLarge => return .{ .failed = .response_too_large },
-        else => return .{ .failed = .{ .transport = transport_error.map(err) } },
+        else => return .{ .failed = .{ .transport = errors.map(err) } },
     };
     defer response.deinit(allocator);
 
     if (response.status != 200) {
-        return .{ .failed = .{ .http_status = response.status } };
+        return .{ .failed = .{ .http_status = try .init(allocator, response) } };
     }
 
     const versions = parseVersions(allocator, response.body, max_versions_bytes) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         error.ResponseTooLarge => return .{ .failed = .response_too_large },
-        error.InvalidVersions => return .{ .failed = .invalid_versions },
+        error.InvalidVersions => return .{ .failed = .invalid_response },
     };
 
     const base_url = owned_base_url.?;
@@ -481,9 +499,13 @@ fn discoverWith(
         error.Canceled => return error.Canceled,
         error.ConcurrencyUnavailable => return error.ConcurrencyUnavailable,
         error.ResponseTooLarge => return .{ .fail_prompt = .response_too_large },
-        else => return .{ .fail_prompt = .{ .transport = transport_error.map(err) } },
+        else => return .{ .fail_prompt = .{ .transport = errors.map(err) } },
     };
     defer wk_response.deinit(allocator);
+    // `parseWellKnownResponse` sees no headers.
+    if (wk_response.status != 200 and wk_response.status != 404) {
+        return .{ .fail_prompt = .{ .http_status = try .init(allocator, wk_response) } };
+    }
 
     const parsed = try parseWellKnownResponse(
         allocator,
@@ -581,7 +603,7 @@ const StubStep = struct {
     expected_url: []const u8 = "https://example.org/.well-known/matrix/client",
     expected_redirects: HttpClient.RedirectPolicy = default_well_known_redirects,
     result: union(enum) {
-        ok: struct { status: u16, body: []const u8, content_type: ?[]const u8 = null },
+        ok: struct { status: u16, body: []const u8, content_type: ?[]const u8 = null, retry_after: ?[]const u8 = null },
         err: HttpClient.Error,
     },
 };
@@ -623,7 +645,9 @@ const StubTransport = struct {
                 const body = try alloc.dupe(u8, ok.body);
                 errdefer alloc.free(body);
                 const ct = if (ok.content_type) |val| try alloc.dupe(u8, val) else null;
-                break :blk .{ .status = ok.status, .body = body, .content_type = ct };
+                errdefer if (ct) |val| alloc.free(val);
+                const retry_after = if (ok.retry_after) |val| try alloc.dupe(u8, val) else null;
+                break :blk .{ .status = ok.status, .body = body, .content_type = ct, .retry_after = retry_after };
             },
         };
     }
@@ -710,7 +734,25 @@ test "discovery retains the versions HTTP failure status" {
     var outcome = try stub.discover(.{});
     defer outcome.deinit(std.testing.allocator);
     try std.testing.expectEqual(@as(usize, 2), stub.index);
-    try std.testing.expectEqual(Outcome{ .fail_error = .{ .http_status = 503 } }, outcome);
+    try std.testing.expectEqual(503, outcome.fail_error.http_status.status);
+}
+
+test "discovery keeps the Retry-After header of both requests" {
+    const limited: @FieldType(StubStep, "result") = .{ .ok = .{ .status = 429, .body = "", .retry_after = "7" } };
+    {
+        var stub: StubTransport = .{ .steps = &.{.{ .result = limited }} };
+        var outcome = try stub.discover(.{});
+        defer outcome.deinit(std.testing.allocator);
+        try std.testing.expectEqualStrings("7", outcome.fail_prompt.http_status.retry_after.?);
+    }
+    var stub: StubTransport = .{ .steps = &.{ StubTransport.valid_well_known, .{
+        .expected_url = "https://hs.example.org/_matrix/client/versions",
+        .expected_redirects = .none,
+        .result = limited,
+    } } };
+    var outcome = try stub.discover(.{});
+    defer outcome.deinit(std.testing.allocator);
+    try std.testing.expectEqualStrings("7", outcome.fail_error.http_status.retry_after.?);
 }
 
 test "discovery reports a TLS failure during versions validation" {
@@ -799,7 +841,7 @@ test "discovery rejects an invalid versions schema" {
     var stub: StubTransport = .{ .steps = &steps };
     var outcome = try stub.discover(.{});
     defer outcome.deinit(std.testing.allocator);
-    try std.testing.expectEqual(Outcome{ .fail_error = .invalid_versions }, outcome);
+    try std.testing.expectEqual(Outcome{ .fail_error = .invalid_response }, outcome);
 }
 
 test "discovery reports a versions timeout" {

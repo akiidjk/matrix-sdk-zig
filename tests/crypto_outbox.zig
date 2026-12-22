@@ -19,10 +19,10 @@ fn makeMatrixHttpError(
     status: u16,
     json: []const u8,
     retry_after: ?[]const u8,
-) !endpoints.MatrixHttpError {
+) !matrix.errors.MatrixHttpError {
     const parsed = try matrix.parseJson(allocator, json);
     const value = matrix.MatrixError.fromValue(status, parsed.value) catch unreachable;
-    var out: endpoints.MatrixHttpError = .{
+    var out: matrix.errors.MatrixHttpError = .{
         .parsed = parsed,
         .value = value,
     };
@@ -573,7 +573,7 @@ test "sendWithRetry handles all MessageTypes, retries 503/429 with same txn_id, 
         defer out.deinit(allocator);
 
         try std.testing.expect(out == .failed and out.failed == .http and out.failed.http == .transport);
-        try std.testing.expectEqual(endpoints.TransportFailure.timeout, out.failed.http.transport);
+        try std.testing.expectEqual(matrix.errors.TransportFailure.timeout, out.failed.http.transport);
         try std.testing.expectEqual(before + 2, server.sendAttempts());
         // If attempt 2 received a fresh 1500ms timeout after the 750ms backoff, elapsed would be >= 2250ms.
         try std.testing.expect(elapsed_ms < 2100);

@@ -435,7 +435,7 @@ test "getLoginFlows enforces scheme policy, preserves base path, disables redire
         try std.testing.expectEqualStrings("M_UNRECOGNIZED", outcome.failed.matrix_error.value.errcode);
     }
 
-    // 400 with non-Matrix JSON falls back to plain http_status rather than matrix_error or invalid_login_flows
+    // 400 with non-Matrix JSON falls back to plain http_status rather than matrix_error or invalid_response
     {
         const url = try server.url(&url_buf, "/bad-error-json");
         var outcome = try auth.getLoginFlows(&client, allocator, url, .{
@@ -443,7 +443,7 @@ test "getLoginFlows enforces scheme policy, preserves base path, disables redire
         });
         defer outcome.deinit(allocator);
         try std.testing.expect(outcome == .failed and outcome.failed == .http_status);
-        try std.testing.expectEqual(@as(u16, 400), outcome.failed.http_status);
+        try std.testing.expectEqual(@as(u16, 400), outcome.failed.http_status.status);
     }
 
     // 200 OK with a Matrix error body is treated as malformed login flows, not a Matrix HTTP error
@@ -453,7 +453,7 @@ test "getLoginFlows enforces scheme policy, preserves base path, disables redire
             .scheme_policy = .allow_loopback_http,
         });
         defer outcome.deinit(allocator);
-        try std.testing.expect(outcome == .failed and outcome.failed == .invalid_login_flows);
+        try std.testing.expect(outcome == .failed and outcome.failed == .invalid_response);
     }
 
     // Non-Matrix HTTP error preserves HTTP status
@@ -464,7 +464,7 @@ test "getLoginFlows enforces scheme policy, preserves base path, disables redire
         });
         defer outcome.deinit(allocator);
         try std.testing.expect(outcome == .failed and outcome.failed == .http_status);
-        try std.testing.expectEqual(@as(u16, 502), outcome.failed.http_status);
+        try std.testing.expectEqual(@as(u16, 502), outcome.failed.http_status.status);
     }
 
     // Redirect 302 is never followed
@@ -476,7 +476,7 @@ test "getLoginFlows enforces scheme policy, preserves base path, disables redire
         });
         defer outcome.deinit(allocator);
         try std.testing.expect(outcome == .failed and outcome.failed == .http_status);
-        try std.testing.expectEqual(@as(u16, 302), outcome.failed.http_status);
+        try std.testing.expectEqual(@as(u16, 302), outcome.failed.http_status.status);
         try std.testing.expectEqual(before + 1, server.requests.load(.acquire));
     }
 
@@ -487,7 +487,7 @@ test "getLoginFlows enforces scheme policy, preserves base path, disables redire
             .scheme_policy = .allow_loopback_http,
         });
         defer outcome.deinit(allocator);
-        try std.testing.expect(outcome == .failed and outcome.failed == .invalid_login_flows);
+        try std.testing.expect(outcome == .failed and outcome.failed == .invalid_response);
     }
 
     // Oversized body
@@ -509,7 +509,7 @@ test "getLoginFlows enforces scheme policy, preserves base path, disables redire
         });
         defer outcome.deinit(allocator);
         try std.testing.expect(outcome == .failed and outcome.failed == .transport);
-        try std.testing.expectEqual(auth.TransportFailure.truncated_response, outcome.failed.transport);
+        try std.testing.expectEqual(matrix.errors.TransportFailure.truncated_response, outcome.failed.transport);
     }
 }
 
@@ -700,7 +700,7 @@ test "getLoginFlows enforces timeout and propagates external cancellation" {
         });
         defer outcome.deinit(allocator);
         try std.testing.expect(outcome == .failed and outcome.failed == .transport);
-        try std.testing.expectEqual(auth.TransportFailure.timeout, outcome.failed.transport);
+        try std.testing.expectEqual(matrix.errors.TransportFailure.timeout, outcome.failed.transport);
     }
 
     try server.releaseStall();
@@ -976,7 +976,7 @@ test "login classifies Matrix errors, never follows redirects and never retries"
         });
         defer outcome.deinit(allocator);
         try std.testing.expect(outcome == .failed and outcome.failed == .http_status);
-        try std.testing.expectEqual(@as(u16, 302), outcome.failed.http_status);
+        try std.testing.expectEqual(@as(u16, 302), outcome.failed.http_status.status);
         try std.testing.expectEqual(@as(usize, 1), server.requests.load(.acquire));
     }
     {
@@ -984,7 +984,7 @@ test "login classifies Matrix errors, never follows redirects and never retries"
             .scheme_policy = .allow_loopback_http,
         });
         defer outcome.deinit(allocator);
-        try std.testing.expect(outcome == .failed and outcome.failed == .invalid_login_response);
+        try std.testing.expect(outcome == .failed and outcome.failed == .invalid_response);
     }
     {
         var outcome = try auth.login(&client, allocator, try server.url(&url_buf, ""), token_request, .{
@@ -1020,7 +1020,7 @@ test "login enforces timeout and propagates cancellation without retrying" {
         });
         defer outcome.deinit(allocator);
         try std.testing.expect(outcome == .failed and outcome.failed == .transport);
-        try std.testing.expectEqual(auth.TransportFailure.timeout, outcome.failed.transport);
+        try std.testing.expectEqual(matrix.errors.TransportFailure.timeout, outcome.failed.transport);
     }
     try server.releaseStall();
     try std.testing.expectEqual(@as(usize, 1), server.requests.load(.acquire));
@@ -1240,7 +1240,7 @@ test "whoami supports opt-in retries while whoami and logout reject redirects an
             .scheme_policy = .allow_loopback_http,
         });
         defer who.deinit(allocator);
-        try std.testing.expect(who == .failed and who.failed == .http_status and who.failed.http_status == 302);
+        try std.testing.expect(who == .failed and who.failed == .http_status and who.failed.http_status.status == 302);
         try std.testing.expectEqual(@as(usize, 1), server.requests.load(.acquire));
     }
 
@@ -1259,7 +1259,7 @@ test "whoami supports opt-in retries while whoami and logout reject redirects an
             .scheme_policy = .allow_loopback_http,
         });
         defer who.deinit(allocator);
-        try std.testing.expect(who == .failed and who.failed == .invalid_whoami_response);
+        try std.testing.expect(who == .failed and who.failed == .invalid_response);
     }
 
     {
@@ -1277,7 +1277,7 @@ test "whoami supports opt-in retries while whoami and logout reject redirects an
             .scheme_policy = .allow_loopback_http,
         });
         defer out.deinit();
-        try std.testing.expect(out == .failed and out.failed == .http_status and out.failed.http_status == 302);
+        try std.testing.expect(out == .failed and out.failed == .http_status and out.failed.http_status.status == 302);
         try std.testing.expectEqual(@as(usize, 1), server.requests.load(.acquire));
     }
 
@@ -1305,7 +1305,7 @@ test "whoami supports opt-in retries while whoami and logout reject redirects an
             .scheme_policy = .allow_loopback_http,
         });
         defer out.deinit();
-        try std.testing.expect(out == .failed and out.failed == .invalid_logout_response);
+        try std.testing.expect(out == .failed and out.failed == .invalid_response);
     }
 }
 
@@ -1333,7 +1333,7 @@ test "whoami and logout enforce timeout and propagate cancellation" {
         });
         defer who.deinit(allocator);
         try std.testing.expect(who == .failed and who.failed == .transport);
-        try std.testing.expectEqual(auth.TransportFailure.timeout, who.failed.transport);
+        try std.testing.expectEqual(matrix.errors.TransportFailure.timeout, who.failed.transport);
     }
     try server.releaseStall();
 
@@ -1344,7 +1344,7 @@ test "whoami and logout enforce timeout and propagate cancellation" {
         });
         defer out.deinit();
         try std.testing.expect(out == .failed and out.failed == .transport);
-        try std.testing.expectEqual(auth.TransportFailure.timeout, out.failed.transport);
+        try std.testing.expectEqual(matrix.errors.TransportFailure.timeout, out.failed.transport);
     }
     try server.releaseStall();
 
@@ -1577,7 +1577,7 @@ test "refresh classifies errors, rejects redirects and retries, enforces timeout
             .scheme_policy = .allow_loopback_http,
         });
         defer outcome.deinit(allocator);
-        try std.testing.expect(outcome == .failed and outcome.failed == .http_status and outcome.failed.http_status == 302);
+        try std.testing.expect(outcome == .failed and outcome.failed == .http_status and outcome.failed.http_status.status == 302);
         try std.testing.expectEqual(@as(usize, 1), server.requests.load(.acquire));
     }
     {
@@ -1602,7 +1602,7 @@ test "refresh classifies errors, rejects redirects and retries, enforces timeout
             .scheme_policy = .allow_loopback_http,
         });
         defer outcome.deinit(allocator);
-        try std.testing.expect(outcome == .failed and outcome.failed == .invalid_refresh_response);
+        try std.testing.expect(outcome == .failed and outcome.failed == .invalid_response);
     }
     {
         var outcome = try auth.refresh(&client, allocator, try server.url(&url_buf, ""), "synthetic_tok_refresh", .{
@@ -1653,7 +1653,7 @@ test "refresh classifies errors, rejects redirects and retries, enforces timeout
         });
         defer outcome.deinit(allocator);
         try std.testing.expect(outcome == .failed and outcome.failed == .transport);
-        try std.testing.expectEqual(auth.TransportFailure.timeout, outcome.failed.transport);
+        try std.testing.expectEqual(matrix.errors.TransportFailure.timeout, outcome.failed.transport);
     }
     try stall_server.releaseStall();
 

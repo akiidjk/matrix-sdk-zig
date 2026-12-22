@@ -5,6 +5,7 @@ const matrix = @import("matrix");
 const HttpClient = matrix.HttpClient;
 const Session = matrix.auth.Session;
 const discovery = matrix.discovery;
+const errors = matrix.errors;
 
 pub const default_max_body_bytes: usize = 1024 * 1024;
 const bearer_prefix = "Bearer ";
@@ -21,45 +22,6 @@ pub const GetOptions = struct {
     retry: HttpClient.RetryPolicy = .none,
 };
 
-pub const MatrixHttpError = struct {
-    /// Owns the parsed JSON tree referenced by `value`.
-    parsed: std.json.Parsed(std.json.Value),
-    /// Decoded Matrix standard error response; valid until `deinit`.
-    value: matrix.MatrixError,
-    /// HTTP Retry-After header, owned by `parsed` when present.
-    retry_after: ?[]const u8 = null,
-
-    pub fn deinit(self: *MatrixHttpError) void {
-        self.parsed.deinit();
-        self.* = undefined;
-    }
-};
-
-pub const HttpStatus = struct {
-    status: u16,
-    /// HTTP Retry-After header, valid until `deinit`.
-    retry_after: ?[]const u8 = null,
-    allocator: std.mem.Allocator = .failing,
-
-    pub fn deinit(self: *HttpStatus) void {
-        if (self.retry_after) |header| self.allocator.free(header);
-        self.* = undefined;
-    }
-};
-
-pub const TransportFailure = enum {
-    connection_failed,
-    tls_failed,
-    invalid_response,
-    truncated_response,
-    unsupported_content_encoding,
-    too_many_redirects,
-    invalid_redirect,
-    insecure_redirect,
-    timeout,
-    unsupported_host,
-};
-
 pub const Failure = union(enum) {
     invalid_request,
     invalid_base_url,
@@ -70,13 +32,13 @@ pub const Failure = union(enum) {
     /// The room's `m.room.encryption` algorithm is not supported (`m.megolm.v1.aes-sha2`).
     unsupported_encryption,
     /// Non-200 HTTP error carrying a valid Matrix standard error JSON payload.
-    matrix_error: MatrixHttpError,
+    matrix_error: errors.MatrixHttpError,
     /// Non-200 HTTP response without a valid Matrix error payload (including unfollowed 3xx).
-    http_status: HttpStatus,
+    http_status: errors.HttpStatus,
     response_too_large,
     /// HTTP 200 response whose body failed expected JSON or protocol validation.
     invalid_response,
-    transport: TransportFailure,
+    transport: errors.TransportFailure,
 
     pub fn deinit(self: *Failure) void {
         switch (self.*) {
@@ -362,7 +324,7 @@ pub fn uploadSigningKeys(
             error.InvalidUiaChallenge, error.ResponseTooLarge => {},
         }
     }
-    if (response.status != 200) return .{ .failed = try statusFailure(allocator, response) };
+    if (response.status != 200) return .{ .failed = try errors.statusFailure(Failure, allocator, response) };
     if (!try isSuccessObject(allocator, response.body)) return .{ .failed = .invalid_response };
     return .uploaded;
 }
@@ -470,12 +432,12 @@ pub fn roomEncryption(
         error.Canceled => return error.Canceled,
         error.ConcurrencyUnavailable => return error.ConcurrencyUnavailable,
         error.ResponseTooLarge => return .{ .failed = .response_too_large },
-        else => return .{ .failed = .{ .transport = mapTransport(err) } },
+        else => return .{ .failed = .{ .transport = errors.map(err) } },
     };
     defer response.deinit(allocator);
 
     if (response.status != 200) {
-        var failure = try statusFailure(allocator, response);
+        var failure = try errors.statusFailure(Failure, allocator, response);
         if (failure == .matrix_error and response.status == 404 and std.mem.eql(u8, failure.matrix_error.value.errcode, "M_NOT_FOUND")) {
             failure.deinit();
             return .{ .failed = .not_encrypted };
@@ -536,12 +498,12 @@ pub fn joinedMembers(
         error.Canceled => return error.Canceled,
         error.ConcurrencyUnavailable => return error.ConcurrencyUnavailable,
         error.ResponseTooLarge => return .{ .failed = .response_too_large },
-        else => return .{ .failed = .{ .transport = mapTransport(err) } },
+        else => return .{ .failed = .{ .transport = errors.map(err) } },
     };
     defer response.deinit(allocator);
 
     if (response.status != 200) {
-        return .{ .failed = try statusFailure(allocator, response) };
+        return .{ .failed = try errors.statusFailure(Failure, allocator, response) };
     }
 
     const doc = matrix.parseJson(allocator, response.body) catch |err| switch (err) {
@@ -810,7 +772,7 @@ fn lookup(http: *HttpClient, allocator: std.mem.Allocator, session: *const Sessi
         error.Canceled => return error.Canceled,
         error.ConcurrencyUnavailable => return error.ConcurrencyUnavailable,
         error.ResponseTooLarge => return .{ .failed = .response_too_large },
-        else => return .{ .failed = .{ .transport = mapTransport(err) } },
+        else => return .{ .failed = .{ .transport = errors.map(err) } },
     };
     defer response.deinit(allocator);
     if (response.status != 200) {
@@ -833,7 +795,7 @@ fn putJson(http: *HttpClient, allocator: std.mem.Allocator, session: *const Sess
 
 /// Null for HTTP 404 `M_NOT_FOUND`, and otherwise the failure.
 fn notFound(allocator: std.mem.Allocator, response: HttpClient.Response) std.mem.Allocator.Error!?Failure {
-    var failure = try statusFailure(allocator, response);
+    var failure = try errors.statusFailure(Failure, allocator, response);
     if (response.status != 404 or failure != .matrix_error or !std.mem.eql(u8, failure.matrix_error.value.errcode, "M_NOT_FOUND")) return failure;
     failure.deinit();
     return null;
@@ -971,7 +933,7 @@ fn exchange(
         error.Canceled => return error.Canceled,
         error.ConcurrencyUnavailable => return error.ConcurrencyUnavailable,
         error.ResponseTooLarge => return .{ .failed = .response_too_large },
-        else => return .{ .failed = .{ .transport = mapTransport(err) } },
+        else => return .{ .failed = .{ .transport = errors.map(err) } },
     };
     return .{ .response = response };
 }
@@ -1000,63 +962,11 @@ fn sendJsonBody(
     };
     defer response.deinit(allocator);
 
-    if (response.status != 200) return .{ .failed = try statusFailure(allocator, response) };
+    if (response.status != 200) return .{ .failed = try errors.statusFailure(Failure, allocator, response) };
     if (!try isSuccessObject(allocator, response.body)) return .{ .failed = .invalid_response };
     const body = response.body;
     response.body = &.{};
     return .{ .ok = body };
-}
-
-fn statusFailure(allocator: std.mem.Allocator, response: HttpClient.Response) std.mem.Allocator.Error!Failure {
-    if (response.status >= 400 and response.body.len != 0) {
-        const parsed = matrix.parseJson(allocator, response.body) catch |err| switch (err) {
-            error.OutOfMemory => return error.OutOfMemory,
-            else => null,
-        };
-        if (parsed) |doc| {
-            if (matrix.MatrixError.fromValue(response.status, doc.value)) |value| {
-                var matrix_err: MatrixHttpError = .{
-                    .parsed = doc,
-                    .value = value,
-                };
-                errdefer matrix_err.deinit();
-                if (response.retry_after) |header| {
-                    matrix_err.retry_after = try matrix_err.parsed.arena.allocator().dupe(u8, header);
-                }
-                return .{ .matrix_error = matrix_err };
-            } else |_| {
-                doc.deinit();
-            }
-        }
-    }
-    return .{ .http_status = .{
-        .status = response.status,
-        .retry_after = if (response.retry_after) |header| try allocator.dupe(u8, header) else null,
-        .allocator = allocator,
-    } };
-}
-
-fn mapTransport(err: HttpClient.Error) TransportFailure {
-    return switch (err) {
-        error.ConnectionFailed => .connection_failed,
-        error.TlsFailed => .tls_failed,
-        error.InvalidResponse => .invalid_response,
-        error.TruncatedResponse => .truncated_response,
-        error.UnsupportedContentEncoding => .unsupported_content_encoding,
-        error.TooManyRedirects => .too_many_redirects,
-        error.InvalidRedirect => .invalid_redirect,
-        error.InsecureRedirect => .insecure_redirect,
-        error.Timeout => .timeout,
-        error.InvalidUrl, error.UnsupportedScheme => .unsupported_host,
-        error.InvalidHeader,
-        error.UnsupportedOptions,
-        error.InsecureCredentials,
-        error.ResponseTooLarge,
-        error.Canceled,
-        error.ConcurrencyUnavailable,
-        error.OutOfMemory,
-        => unreachable,
-    };
 }
 
 fn isUnreserved(byte: u8) bool {

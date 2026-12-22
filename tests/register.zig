@@ -120,7 +120,7 @@ test "checkUsernameAvailable reports availability and Matrix errors over loopbac
         f.server.requests.store(0, .release);
         var outcome = try auth.checkUsernameAvailable(&f.client, allocator, try f.url("/redirect"), "alice", options);
         defer outcome.deinit();
-        try std.testing.expectEqual(302, outcome.failed.http_status);
+        try std.testing.expectEqual(302, outcome.failed.http_status.status);
         try std.testing.expectEqual(1, f.server.requests.load(.acquire));
     }
     // No retry unless asked for.
@@ -222,7 +222,7 @@ test "register handles inhibit_login and guests, and never retries or redirects"
         f.server.requests.store(0, .release);
         var outcome = try auth.register(&f.client, allocator, try f.url("/redirect"), .{}, loopback);
         defer outcome.deinit(allocator);
-        try std.testing.expectEqual(307, outcome.failed.http_status);
+        try std.testing.expectEqual(307, outcome.failed.http_status.status);
         try std.testing.expectEqual(1, f.server.requests.load(.acquire));
     }
 }
@@ -244,13 +244,13 @@ test "register and checkUsernameAvailable enforce timeouts and propagate cancell
     {
         var outcome = try auth.register(&f.client, allocator, url, .{}, .{ .scheme_policy = .allow_loopback_http, .timeout = short });
         defer outcome.deinit(allocator);
-        try std.testing.expectEqual(auth.TransportFailure.timeout, outcome.failed.transport);
+        try std.testing.expectEqual(matrix.errors.TransportFailure.timeout, outcome.failed.transport);
     }
     try f.server.releaseStall();
     {
         var outcome = try auth.checkUsernameAvailable(&f.client, allocator, url, "alice", .{ .scheme_policy = .allow_loopback_http, .timeout = short });
         defer outcome.deinit();
-        try std.testing.expectEqual(auth.TransportFailure.timeout, outcome.failed.transport);
+        try std.testing.expectEqual(matrix.errors.TransportFailure.timeout, outcome.failed.transport);
     }
     try f.server.releaseStall();
 

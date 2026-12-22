@@ -106,7 +106,7 @@ test "getAuthMetadata defaults to HTTPS, preserves the base path and classifies 
         server.requests.store(0, .release);
         var single = try oauth.getAuthMetadata(&client, allocator, try server.url(&url_buf, "/retry-once"), loopback_metadata);
         defer single.deinit(allocator);
-        try std.testing.expect(single == .failed and single.failed == .http_status and single.failed.http_status == 503);
+        try std.testing.expect(single == .failed and single.failed == .http_status and single.failed.http_status.status == 503);
         try std.testing.expectEqual(@as(usize, 1), server.requests.load(.acquire));
 
         metadata_attempts.store(0, .release);
@@ -136,13 +136,13 @@ test "getAuthMetadata defaults to HTTPS, preserves the base path and classifies 
         server.requests.store(0, .release);
         var redirect = try oauth.getAuthMetadata(&client, allocator, try server.url(&url_buf, "/redirect"), loopback_metadata);
         defer redirect.deinit(allocator);
-        try std.testing.expect(redirect.failed == .http_status and redirect.failed.http_status == 302);
+        try std.testing.expect(redirect.failed == .http_status and redirect.failed.http_status.status == 302);
         try std.testing.expectEqual(@as(usize, 1), server.requests.load(.acquire));
     }
     {
         var malformed = try oauth.getAuthMetadata(&client, allocator, try server.url(&url_buf, "/malformed"), loopback_metadata);
         defer malformed.deinit(allocator);
-        try std.testing.expect(malformed.failed == .invalid_metadata);
+        try std.testing.expect(malformed.failed == .invalid_response);
         var options = loopback_metadata;
         options.max_body_bytes = 16;
         var large = try oauth.getAuthMetadata(&client, allocator, try server.url(&url_buf, ""), options);
@@ -228,8 +228,8 @@ test "token exchange, refresh and revocation POST form bodies once without redir
             try std.testing.expectEqual(case.status, tokens.failed.oauth_error.status);
             try std.testing.expectEqualStrings(code, revoked.failed.oauth_error.info.err);
         } else {
-            try std.testing.expectEqual(case.status, tokens.failed.http_status);
-            try std.testing.expectEqual(case.status, revoked.failed.http_status);
+            try std.testing.expectEqual(case.status, tokens.failed.http_status.status);
+            try std.testing.expectEqual(case.status, revoked.failed.http_status.status);
         }
     }
 }
@@ -255,19 +255,19 @@ test "OAuth requests enforce timeouts and propagate cancellation" {
     {
         var outcome = try oauth.getAuthMetadata(&client, allocator, url, .{ .scheme_policy = .allow_loopback_http, .timeout = short });
         defer outcome.deinit(allocator);
-        try std.testing.expectEqual(oauth.TransportFailure.timeout, outcome.failed.transport);
+        try std.testing.expectEqual(matrix.errors.TransportFailure.timeout, outcome.failed.transport);
     }
     try server.releaseStall();
     {
         var outcome = try oauth.exchangeAuthorizationCode(&client, allocator, url, exchange_request, .{ .scheme_policy = .allow_loopback_http, .timeout = short });
         defer outcome.deinit(allocator);
-        try std.testing.expectEqual(oauth.TransportFailure.timeout, outcome.failed.transport);
+        try std.testing.expectEqual(matrix.errors.TransportFailure.timeout, outcome.failed.transport);
     }
     try server.releaseStall();
     {
         var outcome = try oauth.revokeToken(&client, allocator, url, revoke_request, .{ .scheme_policy = .allow_loopback_http, .timeout = short });
         defer outcome.deinit(allocator);
-        try std.testing.expectEqual(oauth.TransportFailure.timeout, outcome.failed.transport);
+        try std.testing.expectEqual(matrix.errors.TransportFailure.timeout, outcome.failed.transport);
     }
     try server.releaseStall();
 

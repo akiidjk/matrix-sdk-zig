@@ -4,7 +4,7 @@ const discovery = @import("discovery.zig");
 const HttpClient = @import("HttpClient.zig");
 const json = @import("json.zig");
 const sync_api = @import("sync.zig");
-const transport_error = @import("transport_error.zig");
+const errors = @import("errors.zig");
 const uia = @import("uia.zig");
 const uri = @import("uri.zig");
 const UserId = @import("UserId.zig");
@@ -24,8 +24,8 @@ const logout_all_path = "/_matrix/client/v3/logout/all";
 const refresh_path = "/_matrix/client/v3/refresh";
 const register_path = "/_matrix/client/v3/register";
 const register_available_path = "/_matrix/client/v3/register/available";
-const statusFailure = transport_error.statusFailure;
-const isUnrecognized = transport_error.isUnrecognized;
+const statusFailure = errors.statusFailure;
+const isUnrecognized = errors.isUnrecognized;
 const ZeroingAllocator = @import("secret.zig").ZeroingAllocator;
 const freeSecret = @import("secret.zig").freeSecret;
 const isValidToken = @import("secret.zig").isValidToken;
@@ -34,7 +34,7 @@ const credentialPolicy = @import("endpoint.zig").credentialPolicy;
 const formatBearerHeader = @import("endpoint.zig").formatBearerHeader;
 
 pub const SchemePolicy = discovery.SchemePolicy;
-pub const TransportFailure = transport_error.TransportFailure;
+const TransportFailure = errors.TransportFailure;
 
 pub const IdentityProvider = struct {
     id: []u8,
@@ -133,7 +133,7 @@ pub const LoginFlows = struct {
     }
 };
 
-pub const MatrixHttpError = transport_error.MatrixHttpError;
+const MatrixHttpError = errors.MatrixHttpError;
 
 pub const ErrorReason = union(enum) {
     invalid_base_url,
@@ -141,22 +141,17 @@ pub const ErrorReason = union(enum) {
     /// Non-200 HTTP error carrying a valid Matrix standard error JSON payload.
     matrix_error: MatrixHttpError,
     /// Non-200 HTTP response without a valid Matrix error payload (including unfollowed 3xx).
-    http_status: u16,
+    http_status: errors.HttpStatus,
     response_too_large,
     /// HTTP 200 response that was empty, invalid JSON, or failed login-flow schema checks.
-    invalid_login_flows,
+    invalid_response,
     transport: TransportFailure,
 
     pub fn deinit(self: *ErrorReason) void {
         switch (self.*) {
             .matrix_error => |*err| err.deinit(),
-            .invalid_base_url,
-            .insecure_base_url,
-            .http_status,
-            .response_too_large,
-            .invalid_login_flows,
-            .transport,
-            => {},
+            .http_status => |*status| status.deinit(),
+            else => {},
         }
         self.* = undefined;
     }
@@ -420,7 +415,7 @@ fn getLoginFlowsWith(
         error.Canceled => return error.Canceled,
         error.ConcurrencyUnavailable => return error.ConcurrencyUnavailable,
         error.ResponseTooLarge => return .{ .failed = .response_too_large },
-        else => return .{ .failed = .{ .transport = transport_error.map(err) } },
+        else => return .{ .failed = .{ .transport = errors.map(err) } },
     };
     defer response.deinit(allocator);
 
@@ -429,7 +424,7 @@ fn getLoginFlowsWith(
     const flows = parseLoginFlows(allocator, response.body, options.max_body_bytes) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         error.ResponseTooLarge => return .{ .failed = .response_too_large },
-        error.InvalidLoginFlows => return .{ .failed = .invalid_login_flows },
+        error.InvalidLoginFlows => return .{ .failed = .invalid_response },
     };
     return .{ .flows = flows };
 }
@@ -734,15 +729,16 @@ pub const LoginFailure = union(enum) {
     /// Non-200 HTTP error carrying a valid Matrix standard error JSON payload.
     matrix_error: MatrixHttpError,
     /// Non-200 HTTP response without a valid Matrix error payload (including unfollowed 3xx).
-    http_status: u16,
+    http_status: errors.HttpStatus,
     response_too_large,
     /// HTTP 200 response that was empty, invalid JSON, or failed login response schema checks.
-    invalid_login_response,
+    invalid_response,
     transport: TransportFailure,
 
     pub fn deinit(self: *LoginFailure) void {
         switch (self.*) {
             .matrix_error => |*err| err.deinit(),
+            .http_status => |*status| status.deinit(),
             else => {},
         }
         self.* = undefined;
@@ -936,7 +932,7 @@ fn loginWith(
         error.Canceled => return error.Canceled,
         error.ConcurrencyUnavailable => return error.ConcurrencyUnavailable,
         error.ResponseTooLarge => return .{ .failed = .response_too_large },
-        else => return .{ .failed = .{ .transport = transport_error.map(err) } },
+        else => return .{ .failed = .{ .transport = errors.map(err) } },
     };
     defer response.deinit(response_zeroing.allocator());
 
@@ -945,7 +941,7 @@ fn loginWith(
     const session = parseLoginResponse(allocator, response.body, options.max_body_bytes) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         error.ResponseTooLarge => return .{ .failed = .response_too_large },
-        error.InvalidLoginResponse => return .{ .failed = .invalid_login_response },
+        error.InvalidLoginResponse => return .{ .failed = .invalid_response },
     };
     return .{ .authenticated = session };
 }
@@ -978,15 +974,16 @@ pub const WhoamiFailure = union(enum) {
     /// Non-200 HTTP error carrying a valid Matrix standard error JSON payload.
     matrix_error: MatrixHttpError,
     /// Non-200 HTTP response without a valid Matrix error payload (including unfollowed 3xx).
-    http_status: u16,
+    http_status: errors.HttpStatus,
     response_too_large,
     /// HTTP 200 response that was empty, invalid JSON, or failed whoami response schema checks.
-    invalid_whoami_response,
+    invalid_response,
     transport: TransportFailure,
 
     pub fn deinit(self: *WhoamiFailure) void {
         switch (self.*) {
             .matrix_error => |*err| err.deinit(),
+            .http_status => |*status| status.deinit(),
             else => {},
         }
         self.* = undefined;
@@ -1110,7 +1107,7 @@ fn whoamiWith(
         error.Canceled => return error.Canceled,
         error.ConcurrencyUnavailable => return error.ConcurrencyUnavailable,
         error.ResponseTooLarge => return .{ .failed = .response_too_large },
-        else => return .{ .failed = .{ .transport = transport_error.map(err) } },
+        else => return .{ .failed = .{ .transport = errors.map(err) } },
     };
     defer response.deinit(allocator);
 
@@ -1119,7 +1116,7 @@ fn whoamiWith(
     const info = parseWhoamiResponse(allocator, response.body, options.max_body_bytes) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         error.ResponseTooLarge => return .{ .failed = .response_too_large },
-        error.InvalidWhoamiResponse => return .{ .failed = .invalid_whoami_response },
+        error.InvalidWhoamiResponse => return .{ .failed = .invalid_response },
     };
     return .{ .authenticated = info };
 }
@@ -1132,15 +1129,16 @@ pub const LogoutFailure = union(enum) {
     /// Non-200 HTTP error carrying a valid Matrix standard error JSON payload.
     matrix_error: MatrixHttpError,
     /// Non-200 HTTP response without a valid Matrix error payload (including unfollowed 3xx).
-    http_status: u16,
+    http_status: errors.HttpStatus,
     response_too_large,
     /// HTTP 200 response that was empty, invalid JSON, or not a JSON object.
-    invalid_logout_response,
+    invalid_response,
     transport: TransportFailure,
 
     pub fn deinit(self: *LogoutFailure) void {
         switch (self.*) {
             .matrix_error => |*err| err.deinit(),
+            .http_status => |*status| status.deinit(),
             else => {},
         }
         self.* = undefined;
@@ -1233,17 +1231,17 @@ fn logoutWith(
         error.Canceled => return error.Canceled,
         error.ConcurrencyUnavailable => return error.ConcurrencyUnavailable,
         error.ResponseTooLarge => return .{ .failed = .response_too_large },
-        else => return .{ .failed = .{ .transport = transport_error.map(err) } },
+        else => return .{ .failed = .{ .transport = errors.map(err) } },
     };
     defer response.deinit(allocator);
 
     if (response.status != 200) return .{ .failed = try statusFailure(LogoutFailure, allocator, response) };
     if (response.body.len > options.max_body_bytes) return .{ .failed = .response_too_large };
-    if (response.body.len == 0) return .{ .failed = .invalid_logout_response };
+    if (response.body.len == 0) return .{ .failed = .invalid_response };
 
     const doc = json.parse(struct {}, allocator, response.body) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
-        else => return .{ .failed = .invalid_logout_response },
+        else => return .{ .failed = .invalid_response },
     };
     doc.deinit();
     return .logged_out;
@@ -1282,15 +1280,16 @@ pub const RefreshFailure = union(enum) {
     /// Non-200 HTTP error carrying a valid Matrix standard error JSON payload.
     matrix_error: MatrixHttpError,
     /// Non-200 HTTP response without a valid Matrix error payload (including unfollowed 3xx).
-    http_status: u16,
+    http_status: errors.HttpStatus,
     response_too_large,
     /// HTTP 200 response that was empty, invalid JSON, or failed refresh response schema checks.
-    invalid_refresh_response,
+    invalid_response,
     transport: TransportFailure,
 
     pub fn deinit(self: *RefreshFailure) void {
         switch (self.*) {
             .matrix_error => |*err| err.deinit(),
+            .http_status => |*status| status.deinit(),
             else => {},
         }
         self.* = undefined;
@@ -1435,7 +1434,7 @@ fn refreshWith(
         error.Canceled => return error.Canceled,
         error.ConcurrencyUnavailable => return error.ConcurrencyUnavailable,
         error.ResponseTooLarge => return .{ .failed = .response_too_large },
-        else => return .{ .failed = .{ .transport = transport_error.map(err) } },
+        else => return .{ .failed = .{ .transport = errors.map(err) } },
     };
     defer response.deinit(response_zeroing.allocator());
 
@@ -1444,7 +1443,7 @@ fn refreshWith(
     const tokens = parseRefreshResponse(allocator, response.body, options.max_body_bytes) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         error.ResponseTooLarge => return .{ .failed = .response_too_large },
-        error.InvalidRefreshResponse => return .{ .failed = .invalid_refresh_response },
+        error.InvalidRefreshResponse => return .{ .failed = .invalid_response },
     };
     return .{ .refreshed = tokens };
 }
@@ -1457,7 +1456,7 @@ pub const AvailabilityFailure = union(enum) {
     invalid_username,
     /// Includes `400 M_USER_IN_USE`, `M_INVALID_USERNAME` and `M_EXCLUSIVE`.
     matrix_error: MatrixHttpError,
-    http_status: u16,
+    http_status: errors.HttpStatus,
     response_too_large,
     invalid_response,
     transport: TransportFailure,
@@ -1465,6 +1464,7 @@ pub const AvailabilityFailure = union(enum) {
     pub fn deinit(self: *AvailabilityFailure) void {
         switch (self.*) {
             .matrix_error => |*err| err.deinit(),
+            .http_status => |*status| status.deinit(),
             else => {},
         }
         self.* = undefined;
@@ -1539,7 +1539,7 @@ fn checkUsernameAvailableWith(
         error.Canceled => return error.Canceled,
         error.ConcurrencyUnavailable => return error.ConcurrencyUnavailable,
         error.ResponseTooLarge => return .{ .failed = .response_too_large },
-        else => return .{ .failed = .{ .transport = transport_error.map(err) } },
+        else => return .{ .failed = .{ .transport = errors.map(err) } },
     };
     defer response.deinit(allocator);
 
@@ -1661,14 +1661,15 @@ pub const RegisterFailure = union(enum) {
     /// The request failed local validation; nothing was sent.
     invalid_request,
     matrix_error: MatrixHttpError,
-    http_status: u16,
+    http_status: errors.HttpStatus,
     response_too_large,
-    invalid_register_response,
+    invalid_response,
     transport: TransportFailure,
 
     pub fn deinit(self: *RegisterFailure) void {
         switch (self.*) {
             .matrix_error => |*err| err.deinit(),
+            .http_status => |*status| status.deinit(),
             else => {},
         }
         self.* = undefined;
@@ -1754,7 +1755,7 @@ fn registerWith(
         error.Canceled => return error.Canceled,
         error.ConcurrencyUnavailable => return error.ConcurrencyUnavailable,
         error.ResponseTooLarge => return .{ .failed = .response_too_large },
-        else => return .{ .failed = .{ .transport = transport_error.map(err) } },
+        else => return .{ .failed = .{ .transport = errors.map(err) } },
     };
     defer response.deinit(response_zeroing.allocator());
 
@@ -1772,14 +1773,14 @@ fn registerWith(
     if (request.inhibit_login) {
         const user = parseRegisteredUser(allocator, response.body) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
-            error.InvalidRegisterResponse => return .{ .failed = .invalid_register_response },
+            error.InvalidRegisterResponse => return .{ .failed = .invalid_response },
         };
         return .{ .registered = user };
     }
     const session = parseLoginResponse(allocator, response.body, options.max_body_bytes) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         error.ResponseTooLarge => return .{ .failed = .response_too_large },
-        error.InvalidLoginResponse => return .{ .failed = .invalid_register_response },
+        error.InvalidLoginResponse => return .{ .failed = .invalid_response },
     };
     return .{ .authenticated = session };
 }
@@ -2229,7 +2230,7 @@ test "getLoginFlows classifies transport, cancellation, concurrency and non-200 
         var outcome = try getLoginFlowsWith(&stub, std.testing.allocator, "https://hs.example.org", .{});
         defer outcome.deinit(std.testing.allocator);
         try std.testing.expect(outcome == .failed and outcome.failed == .http_status);
-        try std.testing.expectEqual(@as(u16, 302), outcome.failed.http_status);
+        try std.testing.expectEqual(@as(u16, 302), outcome.failed.http_status.status);
     }
     // 204 No Content is non-200 http_status
     {
@@ -2239,7 +2240,7 @@ test "getLoginFlows classifies transport, cancellation, concurrency and non-200 
         var outcome = try getLoginFlowsWith(&stub, std.testing.allocator, "https://hs.example.org", .{});
         defer outcome.deinit(std.testing.allocator);
         try std.testing.expect(outcome == .failed and outcome.failed == .http_status);
-        try std.testing.expectEqual(@as(u16, 204), outcome.failed.http_status);
+        try std.testing.expectEqual(@as(u16, 204), outcome.failed.http_status.status);
     }
 }
 
@@ -2575,8 +2576,8 @@ test "login classifies Matrix errors, statuses, malformed bodies and transport f
         .{ .status = 302, .body = "{\"errcode\":\"M_UNKNOWN\",\"error\":\"moved\"}", .expect = .{ .status = 302 } },
         .{ .status = 502, .body = "Bad Gateway", .expect = .{ .status = 502 } },
         .{ .status = 401, .body = "", .expect = .{ .status = 401 } },
-        .{ .status = 200, .body = "{\"errcode\":\"M_UNKNOWN\",\"error\":\"x\"}", .expect = .{ .tag = .invalid_login_response } },
-        .{ .status = 200, .body = "", .expect = .{ .tag = .invalid_login_response } },
+        .{ .status = 200, .body = "{\"errcode\":\"M_UNKNOWN\",\"error\":\"x\"}", .expect = .{ .tag = .invalid_response } },
+        .{ .status = 200, .body = "", .expect = .{ .tag = .invalid_response } },
     };
     for (cases) |c| {
         var stub: StubTransport = .{ .result = .{ .ok = .{ .status = c.status, .body = c.body } } };
@@ -2592,7 +2593,7 @@ test "login classifies Matrix errors, statuses, malformed bodies and transport f
             },
             .status => |status| {
                 try std.testing.expect(outcome.failed == .http_status);
-                try std.testing.expectEqual(status, outcome.failed.http_status);
+                try std.testing.expectEqual(status, outcome.failed.http_status.status);
             },
             .tag => |tag| try std.testing.expectEqual(tag, std.meta.activeTag(outcome.failed)),
         }
@@ -2805,8 +2806,8 @@ test "whoami classifies Matrix errors, statuses, malformed bodies, transport fai
         .{ .status = 429, .body = "{\"errcode\":\"M_LIMIT_EXCEEDED\",\"error\":\"Slow\",\"retry_after_ms\":10}", .expect = .{ .matrix = .{ .status = 429, .errcode = "M_LIMIT_EXCEEDED" } } },
         .{ .status = 302, .body = "{\"errcode\":\"M_UNKNOWN\",\"error\":\"moved\"}", .expect = .{ .status = 302 } },
         .{ .status = 502, .body = "Bad Gateway", .expect = .{ .status = 502 } },
-        .{ .status = 200, .body = "", .expect = .{ .tag = .invalid_whoami_response } },
-        .{ .status = 200, .body = "{\"errcode\":\"M_UNKNOWN\",\"error\":\"x\"}", .expect = .{ .tag = .invalid_whoami_response } },
+        .{ .status = 200, .body = "", .expect = .{ .tag = .invalid_response } },
+        .{ .status = 200, .body = "{\"errcode\":\"M_UNKNOWN\",\"error\":\"x\"}", .expect = .{ .tag = .invalid_response } },
     };
     for (cases) |c| {
         var stub: StubTransport = .{
@@ -2824,7 +2825,7 @@ test "whoami classifies Matrix errors, statuses, malformed bodies, transport fai
             },
             .status => |status| {
                 try std.testing.expect(outcome.failed == .http_status);
-                try std.testing.expectEqual(status, outcome.failed.http_status);
+                try std.testing.expectEqual(status, outcome.failed.http_status.status);
             },
             .tag => |tag| try std.testing.expectEqual(tag, std.meta.activeTag(outcome.failed)),
         }
@@ -2937,12 +2938,12 @@ test "logout classifies Matrix errors, legacy unsupported, malformed 200 bodies,
         .{ .status = 429, .body = "{\"errcode\":\"M_LIMIT_EXCEEDED\",\"error\":\"Slow\",\"retry_after_ms\":10}", .expect = .{ .matrix = .{ .status = 429, .errcode = "M_LIMIT_EXCEEDED" } } },
         .{ .status = 302, .body = "{\"errcode\":\"M_UNKNOWN\",\"error\":\"moved\"}", .expect = .{ .status = 302 } },
         .{ .status = 502, .body = "Bad Gateway", .expect = .{ .status = 502 } },
-        .{ .status = 200, .body = "", .expect = .{ .tag = .invalid_logout_response } },
-        .{ .status = 200, .body = "[]", .expect = .{ .tag = .invalid_logout_response } },
-        .{ .status = 200, .body = "null", .expect = .{ .tag = .invalid_logout_response } },
-        .{ .status = 200, .body = "{} trailing", .expect = .{ .tag = .invalid_logout_response } },
-        .{ .status = 200, .body = "{\"a\":1,\"a\":2}", .expect = .{ .tag = .invalid_logout_response } },
-        .{ .status = 200, .body = "{\"a\":" ++ deep ++ "}", .expect = .{ .tag = .invalid_logout_response } },
+        .{ .status = 200, .body = "", .expect = .{ .tag = .invalid_response } },
+        .{ .status = 200, .body = "[]", .expect = .{ .tag = .invalid_response } },
+        .{ .status = 200, .body = "null", .expect = .{ .tag = .invalid_response } },
+        .{ .status = 200, .body = "{} trailing", .expect = .{ .tag = .invalid_response } },
+        .{ .status = 200, .body = "{\"a\":1,\"a\":2}", .expect = .{ .tag = .invalid_response } },
+        .{ .status = 200, .body = "{\"a\":" ++ deep ++ "}", .expect = .{ .tag = .invalid_response } },
     };
     for (cases) |c| {
         var stub: StubTransport = .{
@@ -2961,7 +2962,7 @@ test "logout classifies Matrix errors, legacy unsupported, malformed 200 bodies,
             },
             .status => |status| {
                 try std.testing.expect(outcome.failed == .http_status);
-                try std.testing.expectEqual(status, outcome.failed.http_status);
+                try std.testing.expectEqual(status, outcome.failed.http_status.status);
                 try std.testing.expect(!outcome.legacyAuthUnsupported());
             },
             .tag => |tag| try std.testing.expectEqual(tag, std.meta.activeTag(outcome.failed)),
@@ -3320,7 +3321,7 @@ test "refresh validates URL and token before I/O, sends JSON POST without header
         };
         var outcome = try refreshWith(&stub, fba.allocator(), "https://hs.example.org", req_secret, .{});
         defer outcome.deinit(fba.allocator());
-        try std.testing.expect(outcome == .failed and outcome.failed == .invalid_refresh_response);
+        try std.testing.expect(outcome == .failed and outcome.failed == .invalid_response);
         try std.testing.expect(std.mem.find(u8, &backing, req_secret) == null);
         try std.testing.expect(std.mem.find(u8, &backing, resp_secret) == null);
     }
@@ -3334,7 +3335,7 @@ test "refresh classifies Matrix errors, legacy unsupported, transport failures a
         .{ .status = 429, .body = "{\"errcode\":\"M_LIMIT_EXCEEDED\",\"error\":\"Slow\",\"retry_after_ms\":10}", .expect = .{ .matrix = .{ .status = 429, .errcode = "M_LIMIT_EXCEEDED" } } },
         .{ .status = 302, .body = "{\"errcode\":\"M_UNKNOWN\",\"error\":\"moved\"}", .expect = .{ .status = 302 } },
         .{ .status = 502, .body = "Bad Gateway", .expect = .{ .status = 502 } },
-        .{ .status = 200, .body = "", .expect = .{ .tag = .invalid_refresh_response } },
+        .{ .status = 200, .body = "", .expect = .{ .tag = .invalid_response } },
     };
     for (cases) |c| {
         var stub: StubTransport = .{
@@ -3353,7 +3354,7 @@ test "refresh classifies Matrix errors, legacy unsupported, transport failures a
             },
             .status => |status| {
                 try std.testing.expect(outcome.failed == .http_status);
-                try std.testing.expectEqual(status, outcome.failed.http_status);
+                try std.testing.expectEqual(status, outcome.failed.http_status.status);
             },
             .tag => |tag| try std.testing.expectEqual(tag, std.meta.activeTag(outcome.failed)),
         }
@@ -3799,13 +3800,13 @@ test "register posts JSON to the user or guest endpoint and decodes the session 
         var stub: StubTransport = .{ .expected_url = register_url, .result = .{ .ok = .{ .status = 200, .body = registered_body } } };
         var outcome = try registerWith(&stub, std.testing.allocator, "https://hs.example.org", .{}, .{});
         defer outcome.deinit(std.testing.allocator);
-        try std.testing.expect(outcome == .failed and outcome.failed == .invalid_register_response);
+        try std.testing.expect(outcome == .failed and outcome.failed == .invalid_response);
     }
     for ([_][]const u8{ "", "{}", "[]", "{\"user_id\":1}", "{\"user_id\":[65]}", "{\"user_id\":\"alice\"}", "{\"user_id\":\"@a:b\",\"user_id\":\"@a:b\"}" }) |body| {
         var stub: StubTransport = .{ .expected_url = register_url, .result = .{ .ok = .{ .status = 200, .body = body } } };
         var outcome = try registerWith(&stub, std.testing.allocator, "https://hs.example.org", .{ .inhibit_login = true }, .{});
         defer outcome.deinit(std.testing.allocator);
-        try std.testing.expect(outcome == .failed and outcome.failed == .invalid_register_response);
+        try std.testing.expect(outcome == .failed and outcome.failed == .invalid_response);
     }
 }
 
@@ -3835,7 +3836,7 @@ test "register separates UIA challenges from Matrix errors, statuses and transpo
         if (case.errcode) |errcode| {
             try std.testing.expectEqualStrings(errcode, outcome.failed.matrix_error.value.errcode);
         } else {
-            try std.testing.expectEqual(case.status, outcome.failed.http_status);
+            try std.testing.expectEqual(case.status, outcome.failed.http_status.status);
         }
         try std.testing.expectEqual(case.status == 404, outcome.legacyAuthUnsupported());
         try std.testing.expectEqual(1, stub.post_calls);

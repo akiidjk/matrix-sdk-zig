@@ -95,7 +95,7 @@ fn writeOutcomeError(w: *std.Io.Writer, outcome: matrix.discovery.Outcome) std.I
         .discovered => unreachable,
         .ignore => try w.writeAll("discovery ignored: well-known endpoint returned HTTP 404\n"),
         .fail_prompt => |reason| switch (reason) {
-            .http_status => |status| try w.print("discovery failed (prompt): well-known endpoint returned HTTP {d}\n", .{status}),
+            .http_status => |status| try w.print("discovery failed (prompt): well-known endpoint returned HTTP {d}\n", .{status.status}),
             .empty_body => try w.writeAll("discovery failed (prompt): well-known response body was empty\n"),
             .response_too_large => try w.writeAll("discovery failed (prompt): well-known response exceeded size limit\n"),
             .invalid_json => try w.writeAll("discovery failed (prompt): well-known response was not valid JSON\n"),
@@ -106,9 +106,9 @@ fn writeOutcomeError(w: *std.Io.Writer, outcome: matrix.discovery.Outcome) std.I
         .fail_error => |reason| switch (reason) {
             .invalid_base_url => try w.writeAll("discovery failed (error): advertised homeserver base URL is invalid\n"),
             .insecure_base_url => try w.writeAll("discovery failed (error): advertised homeserver base URL must use HTTPS\n"),
-            .http_status => |status| try w.print("discovery failed (error): /_matrix/client/versions returned HTTP {d}\n", .{status}),
+            .http_status => |status| try w.print("discovery failed (error): /_matrix/client/versions returned HTTP {d}\n", .{status.status}),
             .response_too_large => try w.writeAll("discovery failed (error): /_matrix/client/versions response exceeded size limit\n"),
-            .invalid_versions => try w.writeAll("discovery failed (error): /_matrix/client/versions response was invalid\n"),
+            .invalid_response => try w.writeAll("discovery failed (error): /_matrix/client/versions response was invalid\n"),
             .transport => |failure| try w.print("discovery failed (error): /_matrix/client/versions request failed ({t})\n", .{failure}),
         },
     }
@@ -180,6 +180,6 @@ test "sanitized failure messages omit raw input" {
     try std.testing.expectEqualStrings("discovery failed (prompt): well-known request failed (timeout)\n", w.buffered());
 
     w = std.Io.Writer.fixed(&buf);
-    try writeOutcomeError(&w, .{ .fail_error = .{ .http_status = 503 } });
+    try writeOutcomeError(&w, .{ .fail_error = .{ .http_status = .{ .status = 503 } } });
     try std.testing.expectEqualStrings("discovery failed (error): /_matrix/client/versions returned HTTP 503\n", w.buffered());
 }

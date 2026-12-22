@@ -339,7 +339,7 @@ test "endpoints validate JSON, room encryption, member IDs cleanly without leaks
         });
         defer out.deinit(allocator);
         try std.testing.expect(out == .failed and out.failed == .transport);
-        try std.testing.expectEqual(endpoints.TransportFailure.timeout, out.failed.transport);
+        try std.testing.expectEqual(matrix.errors.TransportFailure.timeout, out.failed.transport);
         try server.releaseStall();
 
         var future = try io.concurrent(endpoints.joinedMembers, .{ &http, allocator, &session, room_id, endpoints.GetOptions{} });
@@ -388,12 +388,12 @@ test "session mismatch and expired deadlines fail before any network I/O" {
     var f_to = try client.flushOutgoingRequests(io, allocator, &http, &ok_session, .{ .timeout = expired_deadline });
     defer f_to.deinit(allocator);
     try std.testing.expect(f_to == .failed and f_to.failed.reason == .http and f_to.failed.reason.http == .transport);
-    try std.testing.expectEqual(endpoints.TransportFailure.timeout, f_to.failed.reason.http.transport);
+    try std.testing.expectEqual(matrix.errors.TransportFailure.timeout, f_to.failed.reason.http.transport);
 
     var s_to = try client.sendEncryptedText(io, allocator, &http, &ok_session, room_id, "t2", "hi", .{ .timeout = expired_deadline });
     defer s_to.deinit(allocator);
     try std.testing.expect(s_to == .failed and s_to.failed == .http and s_to.failed.http == .transport);
-    try std.testing.expectEqual(endpoints.TransportFailure.timeout, s_to.failed.http.transport);
+    try std.testing.expectEqual(matrix.errors.TransportFailure.timeout, s_to.failed.http.transport);
     try std.testing.expectEqual(@as(usize, 0), server.requests.load(.acquire));
 
     // Lock contention honors caller's deadline while another call is stalled in flight.
@@ -422,14 +422,14 @@ test "session mismatch and expired deadlines fail before any network I/O" {
     });
     defer waiter.deinit(allocator);
     try std.testing.expect(waiter == .failed and waiter.failed.reason == .http and waiter.failed.reason.http == .transport);
-    try std.testing.expectEqual(endpoints.TransportFailure.timeout, waiter.failed.reason.http.transport);
+    try std.testing.expectEqual(matrix.errors.TransportFailure.timeout, waiter.failed.reason.http.transport);
 
     var waiter_send = try client.sendEncryptedText(io, allocator, &http, &ok_session, room_id, "t-contend", "hi", .{
         .timeout = .{ .duration = .{ .raw = .fromMilliseconds(50), .clock = .awake } },
     });
     defer waiter_send.deinit(allocator);
     try std.testing.expect(waiter_send == .failed and waiter_send.failed == .http and waiter_send.failed.http == .transport);
-    try std.testing.expectEqual(endpoints.TransportFailure.timeout, waiter_send.failed.http.transport);
+    try std.testing.expectEqual(matrix.errors.TransportFailure.timeout, waiter_send.failed.http.transport);
 
     // Both waiters must time out promptly at ~50ms, well before the holder's 30s default timeout.
     const elapsed_ns = std.Io.Clock.Timestamp.now(io, .awake).raw.nanoseconds - wait_start.raw.nanoseconds;

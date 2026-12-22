@@ -175,9 +175,9 @@ test "sendText classifies failures after one attempt" {
         .{ .path = "/limited", .expected = .matrix_error },
         .{ .path = "/gateway", .expected = .http_status },
         .{ .path = "/redirect", .expected = .http_status },
-        .{ .path = "/missing-id", .expected = .invalid_send_response },
-        .{ .path = "/bad-id", .expected = .invalid_send_response },
-        .{ .path = "/number-id", .expected = .invalid_send_response },
+        .{ .path = "/missing-id", .expected = .invalid_response },
+        .{ .path = "/bad-id", .expected = .invalid_response },
+        .{ .path = "/number-id", .expected = .invalid_response },
         .{ .path = "/drop", .expected = .transport },
         .{ .path = "/long-id", .options = .{ .max_body_bytes = 128 }, .expected = .response_too_large },
     }, 1..) |case, count| {

@@ -4,6 +4,11 @@ const sync = matrix.sync;
 
 const full_body = @embedFile("fixtures/sync_response.json");
 
+fn replyWithRetryAfter(w: *std.Io.Writer, status: []const u8, body: []const u8) !bool {
+    try w.print("HTTP/1.1 {s}\r\nRetry-After: 7\r\nContent-Length: {d}\r\n\r\n{s}", .{ status, body.len, body });
+    return true;
+}
+
 test "parseBatch decodes every v1.19 section" {
     const doc = try sync.parseBatch(std.testing.allocator, full_body);
     defer doc.deinit();
@@ -113,10 +118,10 @@ fn handleSync(_: std.Io, target: []const u8, w: *std.Io.Writer, state: *TestServ
     if (!std.mem.eql(u8, state.lastHeader("authorization") orelse "", "Bearer " ++ token))
         return TestServer.replyJson(w, "401 Unauthorized", "{\"errcode\":\"M_UNKNOWN_TOKEN\",\"error\":\"Invalid token\",\"soft_logout\":true}");
     if (std.mem.startsWith(u8, target, "/limited"))
-        return TestServer.replyJson(w, "429 Too Many Requests", "{\"errcode\":\"M_LIMIT_EXCEEDED\",\"error\":\"Slow\",\"retry_after_ms\":1500}");
+        return replyWithRetryAfter(w, "429 Too Many Requests", "{\"errcode\":\"M_LIMIT_EXCEEDED\",\"error\":\"Slow\",\"retry_after_ms\":1500}");
     if (std.mem.startsWith(u8, target, "/retry") and state.requests.load(.acquire) == 1)
         return TestServer.replyJson(w, "503 Service Unavailable", "{}");
-    if (std.mem.startsWith(u8, target, "/gateway")) return TestServer.replyJson(w, "502 Bad Gateway", "oops");
+    if (std.mem.startsWith(u8, target, "/gateway")) return replyWithRetryAfter(w, "502 Bad Gateway", "oops");
     if (std.mem.startsWith(u8, target, "/malformed")) return TestServer.replyJson(w, "200 OK", "{\"rooms\":{}}");
     if (std.mem.startsWith(u8, target, "/redirect")) {
         try w.writeAll("HTTP/1.1 302 Found\r\nLocation: " ++ sync_target ++ "0\r\nContent-Length: 0\r\n\r\n");
@@ -211,7 +216,7 @@ test "sync classifies failures" {
         .{ .path = "/limited", .expected = .matrix_error, .status = 429 },
         .{ .path = "/gateway", .expected = .http_status, .status = 502 },
         .{ .path = "/redirect", .expected = .http_status, .status = 302 },
-        .{ .path = "/malformed", .expected = .invalid_sync_response },
+        .{ .path = "/malformed", .expected = .invalid_response },
         .{ .path = "", .options = .{ .max_body_bytes = 100 }, .expected = .response_too_large },
     }) |case| {
         var outcome = try fixture.request(allocator, case.path, case.options);
@@ -221,8 +226,12 @@ test "sync classifies failures" {
             .matrix_error => |err| {
                 try std.testing.expectEqual(case.status, err.value.status);
                 try std.testing.expectEqual(1500, err.value.retry_after_ms.?);
+                try std.testing.expectEqualStrings("7", err.retry_after.?);
             },
-            .http_status => |status| try std.testing.expectEqual(case.status, status),
+            .http_status => |status| {
+                try std.testing.expectEqual(case.status, status.status);
+                if (case.status == 502) try std.testing.expectEqualStrings("7", status.retry_after.?);
+            },
             else => {},
         }
     }

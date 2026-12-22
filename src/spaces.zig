@@ -13,7 +13,7 @@ const secret = @import("secret.zig");
 const Session = @import("auth.zig").Session;
 const sync = @import("sync.zig");
 const SyncStore = @import("SyncStore.zig");
-const transport_error = @import("transport_error.zig");
+const errors = @import("errors.zig");
 const uri = @import("uri.zig");
 const UserId = @import("UserId.zig");
 const RoomId = identifiers.RoomId;
@@ -229,10 +229,10 @@ pub fn hierarchy(
         error.Canceled => return error.Canceled,
         error.ConcurrencyUnavailable => return error.ConcurrencyUnavailable,
         error.ResponseTooLarge => return .{ .failed = .response_too_large },
-        else => return .{ .failed = .{ .transport = transport_error.map(err) } },
+        else => return .{ .failed = .{ .transport = errors.map(err) } },
     };
     defer response.deinit(allocator);
-    if (response.status != 200) return .{ .failed = try transport_error.statusFailure(Failure, allocator, response) };
+    if (response.status != 200) return .{ .failed = try errors.statusFailure(Failure, allocator, response) };
     const page = parsePage(allocator, response.body) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         error.InvalidHierarchyResponse => return .{ .failed = .invalid_response },

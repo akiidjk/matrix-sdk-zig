@@ -9,7 +9,7 @@ const json = @import("json.zig");
 const media_events = @import("media_events.zig");
 const secret = @import("secret.zig");
 const SyncClient = @import("SyncClient.zig");
-const transport_error = @import("transport_error.zig");
+const errors = @import("errors.zig");
 const uri = @import("uri.zig");
 
 pub const default_max_body_bytes: usize = 64 * 1024;
@@ -57,7 +57,7 @@ pub const Sent = struct {
     event_id: []u8,
 };
 
-/// The message may have been sent after `transport`, `response_too_large`, `invalid_send_response`
+/// The message may have been sent after `transport`, `response_too_large`, `invalid_response`
 /// and 5xx statuses. No other failure sent it.
 pub const Failure = union(enum) {
     /// The room has an `m.room.encryption` event, in the store or on the server.
@@ -72,13 +72,13 @@ pub const Failure = union(enum) {
     insecure_base_url,
     invalid_access_token,
     /// Non-200 HTTP error carrying a valid Matrix standard error JSON payload.
-    matrix_error: transport_error.MatrixHttpError,
+    matrix_error: errors.MatrixHttpError,
     /// Non-200 HTTP response without a valid Matrix error payload (including unfollowed 3xx).
     http_status: HttpStatus,
     response_too_large,
     /// HTTP 200 response without a valid event ID.
-    invalid_send_response,
-    transport: transport_error.TransportFailure,
+    invalid_response,
+    transport: errors.TransportFailure,
 
     pub fn deinit(self: *Failure) void {
         switch (self.*) {
@@ -91,14 +91,14 @@ pub const Failure = union(enum) {
     }
 };
 
-pub const HttpStatus = transport_error.HttpStatus;
+const HttpStatus = errors.HttpStatus;
 
 pub const CheckFailure = union(enum) {
     /// As in `Failure`. `M_NOT_FOUND` with status 404 is not a failure.
-    matrix_error: transport_error.MatrixHttpError,
+    matrix_error: errors.MatrixHttpError,
     http_status: HttpStatus,
     response_too_large,
-    transport: transport_error.TransportFailure,
+    transport: errors.TransportFailure,
 
     pub fn deinit(self: *CheckFailure) void {
         switch (self.*) {
@@ -264,17 +264,17 @@ fn sendContent(
         error.Canceled => return error.Canceled,
         error.ConcurrencyUnavailable => return error.ConcurrencyUnavailable,
         error.ResponseTooLarge => return .{ .failed = .response_too_large },
-        else => return .{ .failed = .{ .transport = transport_error.map(err) } },
+        else => return .{ .failed = .{ .transport = errors.map(err) } },
     };
     defer response.deinit(allocator);
-    if (response.status != 200) return .{ .failed = try transport_error.statusFailure(Failure, allocator, response) };
+    if (response.status != 200) return .{ .failed = try errors.statusFailure(Failure, allocator, response) };
 
     const doc = json.parse(struct { event_id: json.String }, allocator, response.body) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
-        else => return .{ .failed = .invalid_send_response },
+        else => return .{ .failed = .invalid_response },
     };
     defer doc.deinit();
-    const event_id = identifiers.EventId.parse(doc.value.event_id.bytes) catch return .{ .failed = .invalid_send_response };
+    const event_id = identifiers.EventId.parse(doc.value.event_id.bytes) catch return .{ .failed = .invalid_response };
     return .{ .sent = .{ .event_id = try allocator.dupe(u8, event_id.bytes) } };
 }
 
@@ -296,11 +296,11 @@ fn serverRefusal(http: *HttpClient, allocator: std.mem.Allocator, url: []const u
         error.Canceled => return error.Canceled,
         error.ConcurrencyUnavailable => return error.ConcurrencyUnavailable,
         error.ResponseTooLarge => return .{ .encryption_check = .response_too_large },
-        else => return .{ .encryption_check = .{ .transport = transport_error.map(err) } },
+        else => return .{ .encryption_check = .{ .transport = errors.map(err) } },
     };
     defer response.deinit(allocator);
     if (response.status == 200) return .encrypted_room;
-    var reason = try transport_error.statusFailure(CheckFailure, allocator, response);
+    var reason = try errors.statusFailure(CheckFailure, allocator, response);
     if (reason == .matrix_error and response.status == 404 and std.mem.eql(u8, reason.matrix_error.value.errcode, "M_NOT_FOUND")) {
         reason.deinit();
         return null;

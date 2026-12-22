@@ -2,6 +2,16 @@
 
 ## Unreleased
 
+Breaking changes from the 1.0 API review:
+
+- Add `matrix.errors` with the only definitions of `MatrixHttpError`, `HttpStatus` and `TransportFailure`. Replace the names of `auth`, `oauth`, `discovery`, `send` and `matrix_crypto.endpoints` with it.
+- Every `http_status` failure is now an `errors.HttpStatus`. Replace `status` with `status.status` in `auth`, `oauth`, `discovery`, `sync` and `messages`. Call `deinit` on a `discovery.PromptReason` or `discovery.ErrorReason` that you take out of its outcome.
+- A 200 response that the SDK rejects is always `invalid_response`. This replaces `invalid_login_flows`, `invalid_versions`, `invalid_metadata` and the `invalid_login_response`, `invalid_whoami_response`, `invalid_logout_response`, `invalid_refresh_response`, `invalid_register_response`, `invalid_token_response`, `invalid_sync_response`, `invalid_send_response` and `invalid_messages_response` variants.
+
+Fixes:
+
+- Failures of `sync`, `SyncClient.next`, `messages`, `auth`, `oauth` and `discovery` keep the HTTP `Retry-After` header, which was dropped.
+
 ## [v0.5.0-rc.1] - 2026-12-22
 
 First prerelease. Every API is experimental and can change before 1.0. No version has received a security audit.
