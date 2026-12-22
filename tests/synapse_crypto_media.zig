@@ -247,7 +247,7 @@ const Account = struct {
     }
 
     fn decryptMedia(self: *Account, room_id: []const u8, raw: []const u8) !MediaContent {
-        var decrypted = try self.crypto_client.decryptRoomEvent(self.gpa, room_id, .{ .bytes = raw });
+        var decrypted = try self.crypto_client.decryptRoomEvent(self.http.client.io, self.gpa, room_id, .{ .bytes = raw });
         defer decrypted.deinit(self.gpa);
         const event_type = decrypted.event.object.get("type") orelse return error.MissingType;
         if (event_type != .string or !std.mem.eql(u8, event_type.string, "m.room.message")) return error.UnexpectedEventType;

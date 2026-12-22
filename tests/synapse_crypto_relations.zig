@@ -95,7 +95,7 @@ fn exchange(io: std.Io, alice: *Account, bob: *Account) !void {
                 if (!std.mem.eql(u8, object.get("event_id").?.string, root_id)) return error.WrongRelation;
             },
         }
-        decrypted[index] = try bob.crypto_client.decryptRoomEvent(gpa, room_id, .{ .bytes = raw });
+        decrypted[index] = try bob.crypto_client.decryptRoomEvent(io, gpa, room_id, .{ .bytes = raw });
         decrypted_count += 1;
         events[index] = decrypted[index].event;
     }

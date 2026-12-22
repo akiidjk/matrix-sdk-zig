@@ -431,7 +431,7 @@ test "sendWithRetry handles all MessageTypes, retries 503/429 with same txn_id, 
             .{ "m.emote", "waves encrypted" },
         };
         for (expected, 0..) |pair, i| {
-            var dec = try bob_client.decryptRoomEvent(allocator, room_id, .{ .bytes = server.room_events.items[i] });
+            var dec = try bob_client.decryptRoomEvent(io, allocator, room_id, .{ .bytes = server.room_events.items[i] });
             defer dec.deinit(allocator);
             const content = dec.event.object.get("content").?.object;
             try std.testing.expectEqualStrings(pair[0], content.get("msgtype").?.string);
@@ -928,7 +928,7 @@ test "key rotation on member leave/rejoin, explicit invalidation, and tighter ro
         defer doc.deinit();
         const p = try bob_client.processSyncChanges(io, allocator, &doc.value);
         allocator.free(p);
-        var dec = try bob_client.decryptRoomEvent(allocator, room_id, .{ .bytes = server.room_events.items[0] });
+        var dec = try bob_client.decryptRoomEvent(io, allocator, room_id, .{ .bytes = server.room_events.items[0] });
         defer dec.deinit(allocator);
         try std.testing.expectEqualStrings("before leave", dec.event.object.get("content").?.object.get("body").?.string);
     }
@@ -949,7 +949,7 @@ test "key rotation on member leave/rejoin, explicit invalidation, and tighter ro
     try std.testing.expectEqual(bob_td_before_leave, server.to_device_to_bob_count);
 
     // Bob CANNOT decrypt message 2 (no key for session_2).
-    try std.testing.expectError(error.CryptoError, bob_client.decryptRoomEvent(allocator, room_id, .{ .bytes = server.room_events.items[1] }));
+    try std.testing.expectError(error.CryptoError, bob_client.decryptRoomEvent(io, allocator, room_id, .{ .bytes = server.room_events.items[1] }));
 
     // Bob rejoins -> Alice sends message 3 -> Bob receives key and decrypts message 3, still cannot decrypt message 2.
     server.joined_json = "{\"joined\":{\"@alice:example.org\":{},\"@bob:example.org\":{}}}";
@@ -972,11 +972,11 @@ test "key rotation on member leave/rejoin, explicit invalidation, and tighter ro
         const p = try bob_client.processSyncChanges(io, allocator, &doc.value);
         allocator.free(p);
 
-        var dec3 = try bob_client.decryptRoomEvent(allocator, room_id, .{ .bytes = server.room_events.items[2] });
+        var dec3 = try bob_client.decryptRoomEvent(io, allocator, room_id, .{ .bytes = server.room_events.items[2] });
         defer dec3.deinit(allocator);
         try std.testing.expectEqualStrings("welcome back bob", dec3.event.object.get("content").?.object.get("body").?.string);
 
-        try std.testing.expectError(error.CryptoError, bob_client.decryptRoomEvent(allocator, room_id, .{ .bytes = server.room_events.items[1] }));
+        try std.testing.expectError(error.CryptoError, bob_client.decryptRoomEvent(io, allocator, room_id, .{ .bytes = server.room_events.items[1] }));
     }
 
     // Explicit invalidateGroupSession rotates to a fresh session_id.
@@ -1014,7 +1014,7 @@ test "key rotation on member leave/rejoin, explicit invalidation, and tighter ro
         const p = try bob_client.processSyncChanges(io, allocator, &doc.value);
         allocator.free(p);
         for ([_][]const u8{ "after explicit invalidation", "after tightened settings" }, 3..) |expected_body, idx| {
-            var dec = try bob_client.decryptRoomEvent(allocator, room_id, .{ .bytes = server.room_events.items[idx] });
+            var dec = try bob_client.decryptRoomEvent(io, allocator, room_id, .{ .bytes = server.room_events.items[idx] });
             defer dec.deinit(allocator);
             try std.testing.expectEqualStrings(expected_body, dec.event.object.get("content").?.object.get("body").?.string);
         }

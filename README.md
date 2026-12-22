@@ -178,7 +178,7 @@ var sent = try crypto.sendEncryptedText(io, allocator, &http, &session, .{
 }, .{});
 defer sent.deinit(allocator);
 
-var decrypted = try crypto.decryptRoomEvent(allocator, room_id, raw_event);
+var decrypted = try crypto.decryptRoomEvent(io, allocator, room_id, raw_event);
 defer decrypted.deinit(allocator);
 // Warn the user unless `decrypted.sender_trust` is `.verified`: decryption does not require a verified device.
 ```

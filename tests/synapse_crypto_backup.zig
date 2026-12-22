@@ -227,7 +227,7 @@ const Device = struct {
                 if (!std.mem.eql(u8, doc.value.object.get("type").?.string, "m.room.encrypted")) continue;
                 seen += 1;
                 if (seen > history.len) return error.UnexpectedMessage;
-                var decrypted = self.client.decryptRoomEvent(self.gpa, room_id, event) catch |err| switch (err) {
+                var decrypted = self.client.decryptRoomEvent(self.io, self.gpa, room_id, event) catch |err| switch (err) {
                     error.CryptoError => continue,
                     else => return err,
                 };

@@ -338,10 +338,10 @@ const Party = struct {
                 if (std.mem.eql(u8, room, entry.room)) break true;
             } else false;
             if (!readable) {
-                try std.testing.expectError(error.CryptoError, self.client.decryptRoomEvent(allocator, entry.room, .{ .bytes = json }));
+                try std.testing.expectError(error.CryptoError, self.client.decryptRoomEvent(io, allocator, entry.room, .{ .bytes = json }));
                 continue;
             }
-            var decrypted = try self.client.decryptRoomEvent(allocator, entry.room, .{ .bytes = json });
+            var decrypted = try self.client.decryptRoomEvent(io, allocator, entry.room, .{ .bytes = json });
             defer decrypted.deinit(allocator);
             try std.testing.expectEqualStrings(text, decrypted.event.object.get("content").?.object.get("body").?.string);
         }

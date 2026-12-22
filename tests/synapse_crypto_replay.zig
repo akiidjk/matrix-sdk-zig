@@ -281,7 +281,7 @@ fn runScenario(io: std.Io, alice: *Account, bob: *Account) !void {
     if (std.mem.eql(u8, session_1, session_2)) return error.SessionNotRotatedOnLeave;
 
     // Bob cannot decrypt message 2 sent while he had left.
-    if (bob.crypto_client.decryptRoomEvent(gpa, room_id, .{ .bytes = msg2_raw })) |dec| {
+    if (bob.crypto_client.decryptRoomEvent(io, gpa, room_id, .{ .bytes = msg2_raw })) |dec| {
         var owned = dec;
         owned.deinit(gpa);
         return error.LeftMemberDecryptedRotatedMessage;
@@ -326,7 +326,7 @@ fn runScenario(io: std.Io, alice: *Account, bob: *Account) !void {
     try bob.expectDecrypted(room_id, bob_msg3_raw, "m.text", "welcome back after rotation", "@alice:matrix.test");
 
     // Still must NOT decrypt message 2 (sent while left) even after receiving the rejoined session key!
-    if (bob.crypto_client.decryptRoomEvent(gpa, room_id, .{ .bytes = msg2_raw })) |dec| {
+    if (bob.crypto_client.decryptRoomEvent(io, gpa, room_id, .{ .bytes = msg2_raw })) |dec| {
         var owned = dec;
         owned.deinit(gpa);
         return error.RejoinedMemberDecryptedPriorSessionMessage;
@@ -534,7 +534,7 @@ const Account = struct {
         expected_body: []const u8,
         expected_sender: []const u8,
     ) !void {
-        var decrypted = try self.crypto_client.decryptRoomEvent(self.gpa, room_id, .{ .bytes = raw_bytes });
+        var decrypted = try self.crypto_client.decryptRoomEvent(self.http.client.io, self.gpa, room_id, .{ .bytes = raw_bytes });
         defer decrypted.deinit(self.gpa);
         const event_type = decrypted.event.object.get("type") orelse return error.MissingType;
         if (event_type != .string or !std.mem.eql(u8, event_type.string, "m.room.message")) return error.UnexpectedEventType;

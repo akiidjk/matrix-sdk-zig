@@ -320,7 +320,7 @@ const Party = struct {
             if (std.mem.eql(u8, event.object.get("type").?.string, "m.room.encrypted")) {
                 // A sender has no key to decrypt its own event in this setup.
                 if (std.mem.eql(u8, event.object.get("sender").?.string, self.session.user_id)) continue;
-                var decrypted = try self.client.decryptRoomEvent(allocator, room_id, .{ .bytes = json });
+                var decrypted = try self.client.decryptRoomEvent(std.testing.io, allocator, room_id, .{ .bytes = json });
                 defer decrypted.deinit(allocator);
                 try self.client.receiveRoomVerificationEvent(std.testing.io, room_id, try stringify(a, decrypted.event));
             } else try self.client.receiveRoomVerificationEvent(std.testing.io, room_id, json);

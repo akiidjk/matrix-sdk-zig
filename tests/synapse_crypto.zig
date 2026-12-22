@@ -234,7 +234,7 @@ const Account = struct {
     }
 
     fn expectDecrypted(self: *Account, room_id: []const u8, raw_bytes: []const u8, expected_body: []const u8, expected_sender: []const u8) !void {
-        var decrypted = try self.crypto_client.decryptRoomEvent(self.gpa, room_id, .{ .bytes = raw_bytes });
+        var decrypted = try self.crypto_client.decryptRoomEvent(self.http.client.io, self.gpa, room_id, .{ .bytes = raw_bytes });
         defer decrypted.deinit(self.gpa);
         const event_type = decrypted.event.object.get("type") orelse return error.MissingType;
         if (event_type != .string or !std.mem.eql(u8, event_type.string, "m.room.message")) return error.UnexpectedEventType;

@@ -171,7 +171,6 @@ pub const ProcessSyncError = error{ Canceled, OutOfMemory } || Machine.Error;
 pub const FlushError = error{ Canceled, ConcurrencyUnavailable, OutOfMemory } || Machine.Error;
 pub const SendError = error{ Canceled, ConcurrencyUnavailable, OutOfMemory } || Machine.Error;
 pub const StateError = error{ Canceled, OutOfMemory } || Machine.Error;
-pub const DecryptError = error{OutOfMemory} || Machine.Error;
 
 pub const OutgoingRequest = struct {
     id: []const u8,
@@ -570,7 +569,7 @@ fn sendEncryptedLocked(
 /// Matrix v1.19 ignores an `m.relates_to` inside the encrypted payload: the homeserver only sees the
 /// cleartext one, so the client must agree with it, even when there is none. The backend prefers the
 /// payload's.
-fn useCleartextRelation(allocator: std.mem.Allocator, arena: std.mem.Allocator, event: std.json.Value, raw_event: []const u8) DecryptError!void {
+fn useCleartextRelation(allocator: std.mem.Allocator, arena: std.mem.Allocator, event: std.json.Value, raw_event: []const u8) StateError!void {
     const content = if (event.object.getPtr("content")) |content| switch (content.*) {
         .object => |*object| object,
         else => return,
@@ -600,14 +599,19 @@ fn useCleartextRelation(allocator: std.mem.Allocator, arena: std.mem.Allocator, 
 
 /// Decrypts an `m.room.encrypted` event of a timeline and reports how far its sender is trusted. The decrypted content's `m.relates_to` is
 /// the cleartext one or absent, as the payload's is ignored. `json` still holds the backend's output.
-/// Caller must not invoke concurrently with other operations on the same `Client`.
+/// Waits for the other operations on this `Client`, including their requests.
 pub fn decryptRoomEvent(
     self: *Client,
+    io: std.Io,
     allocator: std.mem.Allocator,
     room_id: []const u8,
     raw_event: matrix.sync.RawEvent,
-) DecryptError!DecryptedRoomEvent {
-    const json_bytes = try self.machine.decryptRoomEvent(allocator, room_id, raw_event.bytes);
+) StateError!DecryptedRoomEvent {
+    const json_bytes = blk: {
+        try self.lock(io);
+        defer self.release(io);
+        break :blk try self.machine.decryptRoomEvent(allocator, room_id, raw_event.bytes);
+    };
     errdefer allocator.free(json_bytes);
 
     const doc = matrix.parseJson(allocator, json_bytes) catch |err| switch (err) {

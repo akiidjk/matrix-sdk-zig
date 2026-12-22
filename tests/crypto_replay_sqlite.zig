@@ -238,7 +238,7 @@ test "two-store SQLite crash-replay proves commit ordering and survives both cra
             raw_event: []const u8,
             key_already_stored: bool = false,
             fn fail(self: *@This(), alloc: std.mem.Allocator, _: matrix.SyncStore.Changes) error{SimulatedCrash}!void {
-                if (self.bob_client.decryptRoomEvent(alloc, room_id, .{ .bytes = self.raw_event })) |dec| {
+                if (self.bob_client.decryptRoomEvent(std.testing.io, alloc, room_id, .{ .bytes = self.raw_event })) |dec| {
                     var owned = dec;
                     owned.deinit(alloc);
                     self.key_already_stored = true;
@@ -282,7 +282,7 @@ test "two-store SQLite crash-replay proves commit ordering and survives both cra
         // H1: BEFORE replaying the batch, the reopened crypto SQLite store MUST ALREADY decrypt
         // the room event (proving the key survived on disk even though Store.save never committed!).
         {
-            var pre_dec = try bob_client.decryptRoomEvent(allocator, room_id, .{ .bytes = enc_event_bytes });
+            var pre_dec = try bob_client.decryptRoomEvent(io, allocator, room_id, .{ .bytes = enc_event_bytes });
             defer pre_dec.deinit(allocator);
             try std.testing.expectEqualStrings("survived put crash", pre_dec.event.object.get("content").?.object.get("body").?.string);
         }
@@ -320,7 +320,7 @@ test "two-store SQLite crash-replay proves commit ordering and survives both cra
         try std.testing.expectEqual(@as(usize, 1), tl.items.len);
         try std.testing.expectEqualStrings("$enc-1:example.org", tl.items[0].event_id);
 
-        var dec = try bob_client.decryptRoomEvent(allocator, room_id, tl.items[0].event);
+        var dec = try bob_client.decryptRoomEvent(io, allocator, room_id, tl.items[0].event);
         defer dec.deinit(allocator);
         try std.testing.expectEqualStrings("survived put crash", dec.event.object.get("content").?.object.get("body").?.string);
 
@@ -348,7 +348,7 @@ test "two-store SQLite crash-replay proves commit ordering and survives both cra
         try std.testing.expect(commit_res2 == .committed);
         try std.testing.expect(commit_res2.committed.flush == .skipped);
 
-        var dec2 = try bob_client.decryptRoomEvent(allocator, room_id, .{ .bytes = server.room_events.items[1] });
+        var dec2 = try bob_client.decryptRoomEvent(io, allocator, room_id, .{ .bytes = server.room_events.items[1] });
         defer dec2.deinit(allocator);
         try std.testing.expectEqualStrings("follow-up intact", dec2.event.object.get("content").?.object.get("body").?.string);
     }
