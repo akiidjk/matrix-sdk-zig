@@ -166,6 +166,13 @@ pub const Machine = opaque {
         return c.check(c.matrix_crypto_machine_update_tracked_users(c.handle(self), input(users_json), null));
     }
 
+    /// Whether the store holds any Megolm session for the room, so the room was encrypted once.
+    pub fn hasRoomKeys(self: *Machine, room_id: []const u8) Error!bool {
+        var out: u8 = 0;
+        try c.check(c.matrix_crypto_machine_has_room_keys(c.handle(self), input(room_id), &out, null));
+        return out != 0;
+    }
+
     pub fn invalidateGroupSession(self: *Machine, room_id: []const u8) Error!void {
         return c.check(c.matrix_crypto_machine_invalidate_group_session(c.handle(self), input(room_id), null));
     }

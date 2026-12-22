@@ -461,7 +461,7 @@ fn sendValidEvent(
 }
 
 /// Sends an event the backend asked for: encrypted if the room is, as is only after the server
-/// confirms that it is not. Requires the lock; `options.timeout` is the deadline.
+/// confirms that it is not and the store holds no keys of the room. Requires the lock; `options.timeout` is the deadline.
 fn sendRoomEventLocked(
     self: *Client,
     io: std.Io,
@@ -477,7 +477,8 @@ fn sendRoomEventLocked(
     }
     switch (try endpoints.roomEncryption(http, allocator, session, event.room_id, getOptions(options))) {
         .encrypted => |settings| return self.sendEncryptedLocked(io, allocator, http, session, event, settings, options),
-        .failed => |reason| if (reason != .not_encrypted) return .{ .failed = .{ .http = reason } },
+        // Encryption is permanent, so with room keys the answer is wrong.
+        .failed => |reason| if (reason != .not_encrypted or try self.machine.hasRoomKeys(event.room_id)) return .{ .failed = .{ .http = reason } },
     }
     return switch (try endpoints.sendRoomEvent(http, allocator, session, event.room_id, event.event_type, event.transaction_id, event.content_json, .{
         .max_body_bytes = options.max_body_bytes,
