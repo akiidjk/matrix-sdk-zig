@@ -2,6 +2,7 @@
 //! `infra/synapse/check_crypto.sh`, reconciled by `matrix.RelationView` after decryption.
 const std = @import("std");
 const matrix = @import("matrix");
+const accounts = @import("accounts");
 const Store = @import("matrix_sqlite").Store;
 const crypto = @import("matrix_crypto");
 
@@ -30,10 +31,10 @@ pub fn main(init: std.process.Init) !void {
     defer http.deinit();
 
     var alice: Account = undefined;
-    try alice.init(init.io, init.gpa, &http, args[1], "alice", lines.next() orelse return error.MissingPassword, work_dir);
+    try alice.init(init.io, init.gpa, &http, args[1], accounts.alice, lines.next() orelse return error.MissingPassword, work_dir);
     defer alice.deinit();
     var bob: Account = undefined;
-    try bob.init(init.io, init.gpa, &http, args[1], "bob", lines.next() orelse return error.MissingPassword, work_dir);
+    try bob.init(init.io, init.gpa, &http, args[1], accounts.bob, lines.next() orelse return error.MissingPassword, work_dir);
     defer bob.deinit();
 
     try exchange(init.io, &alice, &bob);
@@ -47,8 +48,8 @@ fn exchange(io: std.Io, alice: *Account, bob: *Account) !void {
     try bob.flushCrypto(io);
 
     const room_id = room: {
-        const created = try alice.call(.POST, "createRoom",
-            \\{"invite":["@bob:matrix.test"],"initial_state":[{"type":"m.room.encryption","state_key":"","content":{"algorithm":"m.megolm.v1.aes-sha2"}}]}
+        const created = try alice.call(.POST, "createRoom", "{\"invite\":[\"" ++ accounts.bob_id ++ "\"]," ++
+            \\"initial_state":[{"type":"m.room.encryption","state_key":"","content":{"algorithm":"m.megolm.v1.aes-sha2"}}]}
         );
         defer created.deinit();
         break :room try gpa.dupe(u8, created.value.object.get("room_id").?.string);

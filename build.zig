@@ -130,24 +130,18 @@ pub fn build(b: *std.Build) void {
         const probe_tests = b.addTest(.{ .use_llvm = use_llvm, .root_module = probe_module });
         check.dependOn(&probe_tests.step);
         test_step.dependOn(&b.addRunArtifact(probe_tests).step);
+        const synapse_accounts = accountsModule(b, "matrix.test", "alice", "bob");
         const probe = b.addExecutable(.{ .name = "synapse-probe", .root_module = probe_module });
         check.dependOn(&probe.step);
         const integration = b.addSystemCommand(&.{"sh"});
         integration.addFileArg(b.path("infra/synapse/check.sh"));
         integration.addArtifactArg(probe);
-        for ([_][2][]const u8{
-            .{ "synapse-messaging", "tests/synapse_messaging.zig" },
-            .{ "synapse-rooms", "tests/synapse_rooms.zig" },
-            .{ "synapse-media", "tests/synapse_media.zig" },
-            .{ "synapse-relations", "tests/synapse_relations.zig" },
-            .{ "synapse-communities", "tests/synapse_communities.zig" },
-            .{ "synapse-advanced", "tests/synapse_advanced.zig" },
-        }) |scenario| {
+        for (synapse_probes) |scenario| {
             const exe = b.addExecutable(.{ .name = scenario[0], .root_module = b.createModule(.{
                 .root_source_file = b.path(scenario[1]),
                 .target = target,
                 .optimize = optimize,
-                .imports = both,
+                .imports = &.{ both[0], both[1], .{ .name = "accounts", .module = synapse_accounts } },
             }) });
             check.dependOn(&exe.step);
             integration.addArtifactArg(exe);
@@ -155,8 +149,14 @@ pub fn build(b: *std.Build) void {
         b.step("test-integration", "Check disposable Synapse and PostgreSQL").dependOn(&integration.step);
     };
 
-    if (b.option(bool, "crypto", "Provide the optional matrix_crypto module") orelse false) {
-        addCrypto(b, target, optimize, use_llvm, matrix, sqlite_module, check, test_step, bench, run_core_bench);
+    const live_step = b.step("test-live", "Run the Synapse probes against a real server with two disposable accounts");
+    const live_server = b.option([]const u8, "live-server", "Server name for test-live");
+    const crypto_enabled = b.option(bool, "crypto", "Provide the optional matrix_crypto module") orelse false;
+    if (live_server == null or !crypto_enabled or !sqlite_enabled) {
+        live_step.dependOn(&b.addFail("test-live needs SQLite, -Dcrypto=true, -Dlive-server=<name> and -Dlive-users=<name>,<name>").step);
+    }
+    if (crypto_enabled) {
+        addCrypto(b, target, optimize, use_llvm, matrix, sqlite_module, check, test_step, bench, run_core_bench, live_step, live_server);
     }
 
     const examples = b.step("examples", "Compile SDK examples");
@@ -224,6 +224,8 @@ fn addCrypto(
     test_step: *std.Build.Step,
     bench: *std.Build.Step,
     run_core_bench: ?*std.Build.Step,
+    live_step: *std.Build.Step,
+    live_server: ?[]const u8,
 ) void {
     const test_crypto = b.step("test-crypto", "Run the offline crypto ABI and client tests");
     const spec = crypto_ffi.resolveTarget(b.graph.host.result, target.result) orelse {
@@ -355,14 +357,8 @@ fn addCrypto(
 
         const integration = b.addSystemCommand(&.{"sh"});
         integration.addFileArg(b.path("infra/synapse/check_crypto.sh"));
-        for ([_][2][]const u8{
-            .{ "synapse-crypto", "tests/synapse_crypto.zig" },
-            .{ "synapse-crypto-verification", "tests/synapse_crypto_verification.zig" },
-            .{ "synapse-crypto-replay", "tests/synapse_crypto_replay.zig" },
-            .{ "synapse-crypto-backup", "tests/synapse_crypto_backup.zig" },
-            .{ "synapse-crypto-media", "tests/synapse_crypto_media.zig" },
-            .{ "synapse-crypto-relations", "tests/synapse_crypto_relations.zig" },
-        }) |probe| {
+        const synapse_accounts = accountsModule(b, "matrix.test", "alice", "bob");
+        for (synapse_crypto_probes) |probe| {
             const exe = b.addExecutable(.{ .name = probe[0], .root_module = b.createModule(.{
                 .root_source_file = b.path(probe[1]),
                 .target = target,
@@ -371,12 +367,39 @@ fn addCrypto(
                     .{ .name = "matrix", .module = matrix },
                     .{ .name = "matrix_sqlite", .module = sqlite },
                     .{ .name = "matrix_crypto", .module = matrix_crypto },
+                    .{ .name = "accounts", .module = synapse_accounts },
                 },
             }) });
             check.dependOn(&exe.step);
             integration.addFileArg(test_files.addCopyFile(exe.getEmittedBin(), b.fmt("{s}{s}", .{ probe[0], exe_ext })));
         }
         b.step("test-integration-crypto", "Check E2EE exchange against disposable Synapse and PostgreSQL").dependOn(&integration.step);
+
+        const server = live_server orelse return;
+        const users = b.option([]const u8, "live-users", "Names of the two accounts for test-live, separated by a comma") orelse {
+            live_step.dependOn(&b.addFail("test-live needs -Dlive-users=<name>,<name>").step);
+            return;
+        };
+        const comma = std.mem.findScalar(u8, users, ',') orelse users.len;
+        const live_accounts = accountsModule(b, server, users[0..comma], users[@min(comma + 1, users.len)..]);
+        const live = b.addSystemCommand(&.{"sh"});
+        live.addFileArg(b.path("infra/live.sh"));
+        live.stdio = .inherit;
+        for ([_][2][]const u8{.{ "live", "tests/live.zig" }} ++ synapse_probes ++ synapse_crypto_probes) |probe| {
+            const exe = b.addExecutable(.{ .name = probe[0], .root_module = b.createModule(.{
+                .root_source_file = b.path(probe[1]),
+                .target = target,
+                .optimize = optimize,
+                .imports = &.{
+                    .{ .name = "matrix", .module = matrix },
+                    .{ .name = "matrix_sqlite", .module = sqlite },
+                    .{ .name = "matrix_crypto", .module = matrix_crypto },
+                    .{ .name = "accounts", .module = live_accounts },
+                },
+            }) });
+            live.addFileArg(test_files.addCopyFile(exe.getEmittedBin(), b.fmt("live-{s}{s}", .{ probe[0], exe_ext })));
+        }
+        live_step.dependOn(&live.step);
     }
 }
 
@@ -420,3 +443,33 @@ const ExampleWiring = struct {
         return exe;
     }
 };
+
+const synapse_probes = [_][2][]const u8{
+    .{ "synapse-messaging", "tests/synapse_messaging.zig" },
+    .{ "synapse-rooms", "tests/synapse_rooms.zig" },
+    .{ "synapse-media", "tests/synapse_media.zig" },
+    .{ "synapse-relations", "tests/synapse_relations.zig" },
+    .{ "synapse-communities", "tests/synapse_communities.zig" },
+    .{ "synapse-advanced", "tests/synapse_advanced.zig" },
+};
+const synapse_crypto_probes = [_][2][]const u8{
+    .{ "synapse-crypto", "tests/synapse_crypto.zig" },
+    .{ "synapse-crypto-verification", "tests/synapse_crypto_verification.zig" },
+    .{ "synapse-crypto-replay", "tests/synapse_crypto_replay.zig" },
+    .{ "synapse-crypto-backup", "tests/synapse_crypto_backup.zig" },
+    .{ "synapse-crypto-media", "tests/synapse_crypto_media.zig" },
+    .{ "synapse-crypto-relations", "tests/synapse_crypto_relations.zig" },
+};
+
+/// Tells the probes which accounts to use.
+fn accountsModule(b: *std.Build, server: []const u8, alice: []const u8, bob: []const u8) *std.Build.Module {
+    const options = b.addOptions();
+    options.addOption([]const u8, "server", server);
+    // Behavior that the specification leaves open is checked only against the pinned Synapse.
+    options.addOption(bool, "is_synapse", std.mem.eql(u8, server, "matrix.test"));
+    options.addOption([]const u8, "alice", alice);
+    options.addOption([]const u8, "bob", bob);
+    options.addOption([]const u8, "alice_id", b.fmt("@{s}:{s}", .{ alice, server }));
+    options.addOption([]const u8, "bob_id", b.fmt("@{s}:{s}", .{ bob, server }));
+    return options.createModule();
+}

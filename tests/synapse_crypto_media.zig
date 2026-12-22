@@ -1,6 +1,7 @@
 //! Encrypted attachment exchange between alice and bob on the disposable Synapse started by `infra/synapse/check_crypto.sh`.
 const std = @import("std");
 const matrix = @import("matrix");
+const accounts = @import("accounts");
 const crypto = @import("matrix_crypto");
 const media = matrix.media;
 const MediaCache = matrix.MediaCache;
@@ -41,10 +42,10 @@ pub fn main(init: std.process.Init) !void {
     defer http.deinit();
 
     var alice: Account = undefined;
-    try alice.init(init.gpa, &http, args[1], "alice", lines.next() orelse return error.MissingPassword, work_dir, deadline);
+    try alice.init(init.gpa, &http, args[1], accounts.alice, lines.next() orelse return error.MissingPassword, work_dir, deadline);
     defer alice.deinit();
     var bob: Account = undefined;
-    try bob.init(init.gpa, &http, args[1], "bob", lines.next() orelse return error.MissingPassword, work_dir, deadline);
+    try bob.init(init.gpa, &http, args[1], accounts.bob, lines.next() orelse return error.MissingPassword, work_dir, deadline);
     defer bob.deinit();
 
     try exchange(init.io, &alice, &bob, &cache);
@@ -61,7 +62,7 @@ fn exchange(io: std.Io, alice: *Account, bob: *Account, cache: *MediaCache) !voi
 
     const room_id = room: {
         var created = try matrix.rooms.create(alice.http, gpa, &alice.session, .{
-            .invite = &.{"@bob:matrix.test"},
+            .invite = &.{accounts.bob_id},
             .initial_state = &.{
                 \\{"type":"m.room.encryption","state_key":"","content":{"algorithm":"m.megolm.v1.aes-sha2"}}
             },
@@ -252,7 +253,7 @@ const Account = struct {
         const event_type = decrypted.event.object.get("type") orelse return error.MissingType;
         if (event_type != .string or !std.mem.eql(u8, event_type.string, "m.room.message")) return error.UnexpectedEventType;
         const sender = decrypted.encryption_info.object.get("sender") orelse return error.MissingSender;
-        if (sender != .string or !std.mem.eql(u8, sender.string, "@alice:matrix.test")) return error.UnexpectedSender;
+        if (sender != .string or !std.mem.eql(u8, sender.string, accounts.alice_id)) return error.UnexpectedSender;
         return matrix.media_events.parseFromValue(self.gpa, decrypted.event.object.get("content") orelse return error.MissingContent);
     }
 

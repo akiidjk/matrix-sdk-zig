@@ -1,6 +1,7 @@
 //! Transfers media between alice and bob on the disposable Synapse started by `infra/synapse/check.sh`.
 const std = @import("std");
 const matrix = @import("matrix");
+const accounts = @import("accounts");
 const media = matrix.media;
 const MediaCache = matrix.MediaCache;
 
@@ -40,10 +41,10 @@ pub fn main(init: std.process.Init) !void {
     var http = matrix.HttpClient.init(init.gpa, init.io);
     defer http.deinit();
     var alice: Account = undefined;
-    try alice.init(init.gpa, &http, args[1], "alice", alice_password, deadline);
+    try alice.init(init.gpa, &http, args[1], accounts.alice, alice_password, deadline);
     defer alice.deinit();
     var bob: Account = undefined;
-    try bob.init(init.gpa, &http, args[1], "bob", bob_password, deadline);
+    try bob.init(init.gpa, &http, args[1], accounts.bob, bob_password, deadline);
     defer bob.deinit();
 
     var payload: [payload_bytes]u8 = undefined;
@@ -53,7 +54,7 @@ pub fn main(init: std.process.Init) !void {
     defer init.gpa.free(content_uri);
     {
         var revoked: Account = undefined;
-        try revoked.init(init.gpa, &http, args[1], "bob", bob_password, deadline);
+        try revoked.init(init.gpa, &http, args[1], accounts.bob, bob_password, deadline);
         defer revoked.deinit();
         try revoked.logout();
         try revoked.expectUnknownToken(content_uri);
@@ -175,7 +176,7 @@ fn thumbnail(io: std.Io, alice: *Account, bob: *Account, cache: *MediaCache) !vo
 fn sendFile(io: std.Io, alice: *Account, bob: *Account, content_uri: []const u8, payload: []const u8) !void {
     const gpa = alice.gpa;
     const room_id = room: {
-        var created = try matrix.rooms.create(alice.http, gpa, &alice.session, .{ .preset = .private_chat, .invite = &.{"@bob:matrix.test"} }, .{ .timeout = alice.timeout });
+        var created = try matrix.rooms.create(alice.http, gpa, &alice.session, .{ .preset = .private_chat, .invite = &.{accounts.bob_id} }, .{ .timeout = alice.timeout });
         errdefer created.deinit(gpa);
         if (created != .room_id) return error.RoomActionFailed;
         break :room created.room_id;

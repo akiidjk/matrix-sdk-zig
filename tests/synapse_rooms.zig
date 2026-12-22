@@ -2,6 +2,7 @@
 //! creation, membership, a gap recovered into SQLite, typing, receipts and read markers.
 const std = @import("std");
 const matrix = @import("matrix");
+const accounts = @import("accounts");
 const Store = @import("matrix_sqlite").Store;
 const Account = @import("synapse_messaging.zig").Account;
 const rooms = matrix.rooms;
@@ -22,10 +23,10 @@ pub fn main(init: std.process.Init) !void {
     var http = matrix.HttpClient.init(init.gpa, init.io);
     defer http.deinit();
     var alice: Account = undefined;
-    try alice.init(init.gpa, &http, args[1], "alice", lines.next() orelse return error.MissingPassword);
+    try alice.init(init.gpa, &http, args[1], accounts.alice, lines.next() orelse return error.MissingPassword);
     defer alice.deinit();
     var bob: Account = undefined;
-    try bob.init(init.gpa, &http, args[1], "bob", lines.next() orelse return error.MissingPassword);
+    try bob.init(init.gpa, &http, args[1], accounts.bob, lines.next() orelse return error.MissingPassword);
     defer bob.deinit();
 
     const random = matrix.send.newTransactionId(init.io);
@@ -48,10 +49,14 @@ pub fn main(init: std.process.Init) !void {
 
 fn live(io: std.Io, alice: *Account, bob: *Account, db: *Store) !void {
     const gpa = alice.gpa;
+    // An alias outlives the room on a real server.
+    var random: [8]u8 = undefined;
+    io.random(&random);
+    const alias = "synthetic-" ++ std.fmt.bytesToHex(random, .lower);
     const room_id = try expectRoom(try rooms.create(alice.http, gpa, &alice.session, .{
         .name = "Synthetic room",
         .topic = "synthetic",
-        .room_alias_name = "synthetic-room",
+        .room_alias_name = alias,
         .preset = .private_chat,
         .visibility = .private,
         .initial_state = &.{"{\"type\":\"org.example.synthetic\",\"state_key\":\"\",\"content\":{\"n\":1}}"},
@@ -59,7 +64,7 @@ fn live(io: std.Io, alice: *Account, bob: *Account, db: *Store) !void {
     defer gpa.free(room_id);
 
     // The room is private, so bob needs the invite.
-    const join: rooms.JoinRequest = .{ .room = "#synthetic-room:matrix.test", .via = &.{"matrix.test"}, .reason = "synthetic" };
+    const join: rooms.JoinRequest = .{ .room = "#" ++ alias ++ ":" ++ accounts.server, .via = &.{accounts.server}, .reason = "synthetic" };
     var refused = try rooms.join(bob.http, gpa, &bob.session, join, options);
     defer refused.deinit(gpa);
     if (refused != .failed or refused.failed != .matrix_error or refused.failed.matrix_error.value.status != 403) return error.JoinNotRefused;
@@ -100,8 +105,9 @@ fn live(io: std.Io, alice: *Account, bob: *Account, db: *Store) !void {
     try expectDone(gpa, try rooms.setTyping(bob.http, gpa, &bob.session, .{ .room_id = room_id, .typing = false }, options));
     try expectDone(gpa, try rooms.sendReceipt(bob.http, gpa, &bob.session, .{ .room_id = room_id, .event_id = last, .thread_id = "main" }, options));
     try expectSynced(alice, room_id, .{ .receipt = .{ .event_id = last, .kind = "m.read", .user_id = bob.session.user_id, .thread_id = "main" } });
-    try expectDone(gpa, try rooms.sendReceipt(alice.http, gpa, &alice.session, .{ .room_id = room_id, .event_id = sent[0], .kind = .read_private }, options));
-    try expectSynced(alice, room_id, .{ .receipt = .{ .event_id = sent[0], .kind = "m.read.private", .user_id = alice.session.user_id, .thread_id = null } });
+    // Not an event before alice's own last message: Tuwunel ignores a receipt that moves back.
+    try expectDone(gpa, try rooms.sendReceipt(alice.http, gpa, &alice.session, .{ .room_id = room_id, .event_id = last, .kind = .read_private }, options));
+    try expectSynced(alice, room_id, .{ .receipt = .{ .event_id = last, .kind = "m.read.private", .user_id = alice.session.user_id, .thread_id = null } });
     try expectDone(gpa, try rooms.setReadMarkers(alice.http, gpa, &alice.session, .{ .room_id = room_id, .fully_read = last, .read = last, .read_private = last }, options));
     try expectSynced(alice, room_id, .{ .fully_read = last });
 

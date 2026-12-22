@@ -4,6 +4,7 @@
 //! Every SDK call allocates from one arena, which is freed at the end of its scenario.
 const std = @import("std");
 const matrix = @import("matrix");
+const accounts = @import("accounts");
 const Account = @import("synapse_messaging.zig").Account;
 const calls = matrix.calls;
 const push = matrix.push_rules;
@@ -13,8 +14,8 @@ const search = matrix.search;
 const timeout: std.Io.Timeout = .{ .duration = .{ .raw = .fromSeconds(10), .clock = .awake } };
 const room_options: rooms.Options = .{ .timeout = timeout };
 const push_options: push.Options = .{ .timeout = timeout };
-const alice_id = "@alice:matrix.test";
-const bob_id = "@bob:matrix.test";
+const alice_id = accounts.alice_id;
+const bob_id = accounts.bob_id;
 
 /// Reads the passwords of alice and bob from stdin, one per line.
 pub fn main(init: std.process.Init) !void {
@@ -29,10 +30,10 @@ pub fn main(init: std.process.Init) !void {
     var http = matrix.HttpClient.init(init.gpa, init.io);
     defer http.deinit();
     var alice: Account = undefined;
-    try alice.init(init.gpa, &http, args[1], "alice", lines.next() orelse return error.MissingPassword);
+    try alice.init(init.gpa, &http, args[1], accounts.alice, lines.next() orelse return error.MissingPassword);
     defer alice.deinit();
     var bob: Account = undefined;
-    try bob.init(init.gpa, &http, args[1], "bob", lines.next() orelse return error.MissingPassword);
+    try bob.init(init.gpa, &http, args[1], accounts.bob, lines.next() orelse return error.MissingPassword);
     defer bob.deinit();
 
     inline for (.{ searching, ruleManagement, signaling, turnCredentials }) |scenario| {
@@ -217,10 +218,11 @@ fn searching(run: Run) !void {
         for (found.results) |result| {
             const event = (try result.event.?.decode(run.a)).value;
             if (!sent.swapRemove(event.event_id.?.bytes)) return error.UnexpectedResult;
-            try std.testing.expect(result.rank != null and result.context != null);
+            if (accounts.is_synapse) try std.testing.expect(result.rank != null);
+            try std.testing.expect(result.context != null);
             try std.testing.expectEqual(3, found.count.?);
             try std.testing.expect(found.state.map.get(room).?.len != 0);
-            try std.testing.expect(found.groups.map.get("room_id").?.map.contains(room));
+            if (accounts.is_synapse) try std.testing.expect(found.groups.map.get("room_id").?.map.contains(room));
             seen += 1;
         }
         request.next_batch = found.next_batch orelse break;
@@ -229,7 +231,7 @@ fn searching(run: Run) !void {
 
     const ranked = try run.page(run.alice, .{ .search_term = &term, .group_by = &.{.room_id} });
     try std.testing.expectEqual(3, ranked.results.len);
-    try std.testing.expect(ranked.groups.map.get("room_id").?.map.get(room).?.order != null);
+    if (accounts.is_synapse) try std.testing.expect(ranked.groups.map.get("room_id").?.map.get(room).?.order != null);
     const hidden = try run.page(run.bob, .{ .search_term = &term });
     try std.testing.expectEqual(0, hidden.results.len);
 }
@@ -385,6 +387,11 @@ fn signaling(run: Run) !void {
 fn turnCredentials(run: Run) !void {
     var out = try calls.getTurnServer(run.alice.http, run.a, &run.alice.session, .{ .timeout = timeout });
     defer out.deinit(run.a);
+    if (!accounts.is_synapse) {
+        // A real server may have no TURN server, and its settings are unknown here.
+        if (out != .server) std.debug.print("not checked: the server offers no TURN server\n", .{});
+        return;
+    }
     if (out != .server) return error.NoTurnServer;
     const server = out.server;
     try std.testing.expect(std.mem.endsWith(u8, server.username, ":" ++ alice_id));

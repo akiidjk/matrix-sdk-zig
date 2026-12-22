@@ -1,6 +1,7 @@
 //! Exchanges messages between alice and bob on the disposable Synapse started by `infra/synapse/check.sh`.
 const std = @import("std");
 const matrix = @import("matrix");
+const accounts = @import("accounts");
 const Store = @import("matrix_sqlite").Store;
 
 const timeout: std.Io.Timeout = .{ .duration = .{ .raw = .fromSeconds(10), .clock = .awake } };
@@ -18,10 +19,10 @@ pub fn main(init: std.process.Init) !void {
     var http = matrix.HttpClient.init(init.gpa, init.io);
     defer http.deinit();
     var alice: Account = undefined;
-    try alice.init(init.gpa, &http, args[1], "alice", lines.next() orelse return error.MissingPassword);
+    try alice.init(init.gpa, &http, args[1], accounts.alice, lines.next() orelse return error.MissingPassword);
     defer alice.deinit();
     var bob: Account = undefined;
-    try bob.init(init.gpa, &http, args[1], "bob", lines.next() orelse return error.MissingPassword);
+    try bob.init(init.gpa, &http, args[1], accounts.bob, lines.next() orelse return error.MissingPassword);
     defer bob.deinit();
     try exchange(init.io, &alice, &bob, init.environ_map.get("TMPDIR") orelse "/tmp");
     try alice.logout();
@@ -31,7 +32,7 @@ pub fn main(init: std.process.Init) !void {
 fn exchange(io: std.Io, alice: *Account, bob: *Account, parent_dir: []const u8) !void {
     const gpa = alice.gpa;
     const room_id = room: {
-        var created = try matrix.rooms.create(alice.http, gpa, &alice.session, .{ .invite = &.{"@bob:matrix.test"} }, .{ .timeout = timeout });
+        var created = try matrix.rooms.create(alice.http, gpa, &alice.session, .{ .invite = &.{accounts.bob_id} }, .{ .timeout = timeout });
         errdefer created.deinit(gpa);
         if (created != .room_id) return error.RoomActionFailed;
         break :room created.room_id;

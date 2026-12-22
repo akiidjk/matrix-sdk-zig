@@ -1,6 +1,7 @@
 //! Backup, secret storage and history recovery of alice on a new device, on the disposable Synapse started by `infra/synapse/check_crypto.sh`.
 const std = @import("std");
 const matrix = @import("matrix");
+const accounts = @import("accounts");
 const crypto = @import("matrix_crypto");
 
 const timeout: std.Io.Timeout = .{ .duration = .{ .raw = .fromSeconds(15), .clock = .awake } };
@@ -87,7 +88,8 @@ pub fn main(init: std.process.Init) !void {
     for ([_][]const u8{ "999999", version }, [_]std.meta.Tag(crypto.backup.DeleteOutcome){ .no_backup, .deleted }) |id, expected| {
         var deleted = try second.client.deleteBackup(io, gpa, &http, &second.session, id, .{ .timeout = timeout });
         defer deleted.deinit(gpa);
-        if (deleted != expected) return error.UnexpectedDeletion;
+        // Tuwunel 2.1.1 answers 200 for an unknown version, although the specification asks for 404.
+        if (deleted != expected and (accounts.is_synapse or deleted != .deleted)) return error.UnexpectedDeletion;
     }
     var gone = try second.client.serverBackup(io, gpa, &http, &second.session, .{ .timeout = timeout });
     defer gone.deinit(gpa);
@@ -132,7 +134,7 @@ const Device = struct {
 
     fn init(self: *Device, io: std.Io, gpa: std.mem.Allocator, http: *matrix.HttpClient, base_url: []const u8, password: []const u8, work_dir: []const u8) !void {
         var outcome = try matrix.auth.login(http, gpa, base_url, .{
-            .credentials = .{ .password = .{ .identifier = .{ .user = "alice" }, .password = password } },
+            .credentials = .{ .password = .{ .identifier = .{ .user = accounts.alice }, .password = password } },
             .refresh_token = false,
         }, .{ .scheme_policy = .allow_loopback_http, .timeout = timeout });
         defer outcome.deinit(gpa);
@@ -177,12 +179,24 @@ const Device = struct {
         if (repeated != .uploaded) return error.BootstrapFailed;
     }
 
+    /// An interrupted run on a real server leaves its backup, which blocks a new one.
+    fn deleteOldBackup(self: *Device) !void {
+        var found = try self.client.serverBackup(self.io, self.gpa, self.http, &self.session, .{ .timeout = timeout });
+        defer found.deinit(self.gpa);
+        if (found == .no_backup) return;
+        if (found != .found) return error.BackupNotRead;
+        var deleted = try self.client.deleteBackup(self.io, self.gpa, self.http, &self.session, found.found.version.fields().version, .{ .timeout = timeout });
+        defer deleted.deinit(self.gpa);
+        if (deleted != .deleted) return error.BackupNotDeleted;
+    }
+
     /// Returns the owned backup version after uploading every room key and every secret.
     fn setUpRecovery(self: *Device, key: *const crypto.backup.RecoveryKey) ![]u8 {
+        if (!accounts.is_synapse) try self.deleteOldBackup();
         var created = try self.client.createBackup(self.io, self.gpa, self.http, &self.session, .{ .timeout = timeout });
         defer created.deinit(self.gpa);
         if (created != .created) return error.BackupNotCreated;
-        var stored = try self.client.setUpSecretStorage(self.io, self.gpa, self.http, &self.session, key, .{ .timeout = timeout });
+        var stored = try self.client.setUpSecretStorage(self.io, self.gpa, self.http, &self.session, key, .{ .replace = !accounts.is_synapse, .timeout = timeout });
         defer stored.deinit(self.gpa);
         if (stored != .stored or stored.stored.count() != 4) return error.SecretsNotStored;
         var uploaded = try self.client.backUpRoomKeys(self.io, self.gpa, self.http, &self.session, .{ .timeout = timeout });

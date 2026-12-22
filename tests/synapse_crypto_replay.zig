@@ -3,6 +3,7 @@
 //! & replay), and Megolm key rotation on member leave/rejoin and explicit session invalidation.
 const std = @import("std");
 const matrix = @import("matrix");
+const accounts = @import("accounts");
 const Store = @import("matrix_sqlite").Store;
 const crypto = @import("matrix_crypto");
 
@@ -31,10 +32,10 @@ pub fn main(init: std.process.Init) !void {
     defer http.deinit();
 
     var alice: Account = undefined;
-    try alice.init(init.io, init.gpa, &http, args[1], "alice", lines.next() orelse return error.MissingPassword, work_dir);
+    try alice.init(init.io, init.gpa, &http, args[1], accounts.alice, lines.next() orelse return error.MissingPassword, work_dir);
     defer alice.deinit();
     var bob: Account = undefined;
-    try bob.init(init.io, init.gpa, &http, args[1], "bob", lines.next() orelse return error.MissingPassword, work_dir);
+    try bob.init(init.io, init.gpa, &http, args[1], accounts.bob, lines.next() orelse return error.MissingPassword, work_dir);
     defer bob.deinit();
 
     try runScenario(init.io, &alice, &bob);
@@ -52,7 +53,7 @@ fn runScenario(io: std.Io, alice: *Account, bob: *Account) !void {
     const room_id = blk: {
         var created = try matrix.rooms.create(alice.http, gpa, &alice.session, .{
             .preset = .private_chat,
-            .invite = &.{"@bob:matrix.test"},
+            .invite = &.{accounts.bob_id},
             .initial_state = &.{matrix.rooms.encryption_state},
         }, .{ .timeout = timeout });
         errdefer created.deinit(gpa);
@@ -184,7 +185,7 @@ fn runScenario(io: std.Io, alice: *Account, bob: *Account) !void {
                 raw_event: []const u8,
                 key_already_stored: bool = false,
                 fn fail(self: *@This(), _: std.mem.Allocator, _: matrix.SyncStore.Changes) error{SimulatedCrash}!void {
-                    if (self.bob.expectDecrypted(self.room_id, self.raw_event, "m.text", "encrypted outbox replay", "@alice:matrix.test")) {
+                    if (self.bob.expectDecrypted(self.room_id, self.raw_event, "m.text", "encrypted outbox replay", accounts.alice_id)) {
                         self.key_already_stored = true;
                     } else |_| {
                         self.key_already_stored = false;
@@ -207,7 +208,7 @@ fn runScenario(io: std.Io, alice: *Account, bob: *Account) !void {
             // crypto store already persisted the to-device room key).
             try bob.reopenBoth(io);
             // Prove the persisted room key already decrypts msg1_raw BEFORE replaying the sync batch.
-            try bob.expectDecrypted(room_id, msg1_raw, "m.text", "encrypted outbox replay", "@alice:matrix.test");
+            try bob.expectDecrypted(room_id, msg1_raw, "m.text", "encrypted outbox replay", accounts.alice_id);
             continue;
         }
 
@@ -248,9 +249,9 @@ fn runScenario(io: std.Io, alice: *Account, bob: *Account) !void {
         }
         if (seen_first != 1) return error.DuplicateBobTimelineEvent;
     }
-    try bob.expectDecrypted(room_id, bob_msg1_raw.?, "m.text", "encrypted outbox replay", "@alice:matrix.test");
-    try bob.expectDecrypted(room_id, bob_notice_raw.?, "m.notice", "encrypted notice", "@alice:matrix.test");
-    try bob.expectDecrypted(room_id, bob_emote_raw.?, "m.emote", "waves encrypted", "@alice:matrix.test");
+    try bob.expectDecrypted(room_id, bob_msg1_raw.?, "m.text", "encrypted outbox replay", accounts.alice_id);
+    try bob.expectDecrypted(room_id, bob_notice_raw.?, "m.notice", "encrypted notice", accounts.alice_id);
+    try bob.expectDecrypted(room_id, bob_emote_raw.?, "m.emote", "waves encrypted", accounts.alice_id);
 
     // --- 3. Key Rotation: Bob leaves, Alice sends message 2 (new session_id), Bob rejoins ---
     {
@@ -293,7 +294,7 @@ fn runScenario(io: std.Io, alice: *Account, bob: *Account) !void {
     {
         var inv = try matrix.rooms.invite(alice.http, gpa, &alice.session, .{
             .room_id = room_id,
-            .user_id = "@bob:matrix.test",
+            .user_id = accounts.bob_id,
         }, .{ .timeout = timeout });
         defer inv.deinit(gpa);
         if (inv != .done) return error.ReinviteFailed;
@@ -323,7 +324,7 @@ fn runScenario(io: std.Io, alice: *Account, bob: *Account) !void {
 
     const bob_msg3_raw = try bob.syncUntilEvent(io, room_id, third_event_id);
     defer gpa.free(bob_msg3_raw);
-    try bob.expectDecrypted(room_id, bob_msg3_raw, "m.text", "welcome back after rotation", "@alice:matrix.test");
+    try bob.expectDecrypted(room_id, bob_msg3_raw, "m.text", "welcome back after rotation", accounts.alice_id);
 
     // Still must NOT decrypt message 2 (sent while left) even after receiving the rejoined session key!
     if (bob.crypto_client.decryptRoomEvent(io, gpa, room_id, .{ .bytes = msg2_raw })) |dec| {
@@ -358,7 +359,7 @@ fn runScenario(io: std.Io, alice: *Account, bob: *Account) !void {
     const session_4 = try extractSessionId(gpa, bob_msg4_raw);
     defer gpa.free(session_4);
     if (std.mem.eql(u8, session_3, session_4)) return error.SessionNotRotatedOnInvalidate;
-    try bob.expectDecrypted(room_id, bob_msg4_raw, "m.text", "after explicit invalidation", "@alice:matrix.test");
+    try bob.expectDecrypted(room_id, bob_msg4_raw, "m.text", "after explicit invalidation", accounts.alice_id);
 }
 
 fn extractSessionId(allocator: std.mem.Allocator, raw_event: []const u8) ![]u8 {
