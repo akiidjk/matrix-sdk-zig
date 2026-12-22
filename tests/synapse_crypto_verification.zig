@@ -44,10 +44,10 @@ pub fn main(init: std.process.Init) !void {
 
     // Two users verify each other over to-device messages.
     {
-        var request = try alice.client.requestVerification(init.io, init.gpa, bob.session.user_id, bob.session.device_id);
-        defer request.deinit(init.gpa);
-        try alice.send(request.requests_json);
-        try verify(&alice, &bob, request.flow_id);
+        const flow = try alice.client.requestVerification(init.io, init.gpa, bob.session.user_id, bob.session.device_id);
+        defer init.gpa.free(flow);
+        try alice.send();
+        try verify(&alice, &bob, flow);
     }
     try alice.waitUserVerified(bob.session.user_id);
     try bob.waitUserVerified(alice.session.user_id);
@@ -70,10 +70,10 @@ pub fn main(init: std.process.Init) !void {
     // Alice's first device ignores requests from a device whose keys it has not queried.
     try alice.waitDevice(&second, .known);
     {
-        var request = try second.client.requestVerification(init.io, init.gpa, alice.session.user_id, null);
-        defer request.deinit(init.gpa);
-        try second.send(request.requests_json);
-        try verify(&second, &alice, request.flow_id);
+        const flow = try second.client.requestVerification(init.io, init.gpa, alice.session.user_id, null);
+        defer init.gpa.free(flow);
+        try second.send();
+        try verify(&second, &alice, flow);
     }
     try alice.waitDevice(&second, .trusted);
     try bob.waitDevice(&second, .trusted);
@@ -81,10 +81,10 @@ pub fn main(init: std.process.Init) !void {
 
     // The same two users verify in the encrypted room.
     const txn_id = matrix.send.newTransactionId(init.io);
-    var sent = try bob.client.sendRoomVerificationRequest(init.io, init.gpa, &http, &bob.session, alice.session.user_id, room_id, &txn_id, .{ .timeout = timeout });
+    var sent = try bob.client.sendRoomVerificationRequest(init.io, init.gpa, &http, &bob.session, .{ .user_id = alice.session.user_id, .room_id = room_id, .transaction_id = &txn_id }, .{ .timeout = timeout });
     defer sent.deinit(init.gpa);
     if (sent != .sent) return error.RoomRequestFailed;
-    try verify(&bob, &alice, sent.sent);
+    try verify(&bob, &alice, sent.sent.event_id);
 
     try second.logout();
     try alice.logout();
@@ -203,11 +203,12 @@ const Device = struct {
             .syncer = .init(gpa, http, &self.session),
             .crypto_path = crypto_path,
             .machine = machine,
-            .client = .init(machine),
+            .client = .init(gpa, machine),
         };
     }
 
     fn deinit(self: *Device) void {
+        self.client.deinit();
         self.syncer.deinit();
         if (self.machine) |machine| machine.deinit() catch @panic("crypto shutdown failed");
         self.gpa.free(self.crypto_path);
@@ -219,7 +220,8 @@ const Device = struct {
         self.machine = null;
         try machine.deinit();
         self.machine = try crypto.Machine.openSqlite(self.crypto_path, crypto_passphrase, self.session.user_id, self.session.device_id.?);
-        self.client = .init(self.machine.?);
+        self.client.deinit();
+        self.client = .init(self.gpa, self.machine.?);
     }
 
     fn bootstrap(self: *Device, options: crypto.verification.BootstrapOptions) !crypto.verification.BootstrapOutcome {
@@ -234,16 +236,16 @@ const Device = struct {
         if (outcome != .uploaded) return error.BootstrapFailed;
     }
 
-    fn send(self: *Device, requests_json: []const u8) !void {
-        var outcome = try self.client.sendRequests(self.io, self.gpa, self.http, &self.session, requests_json, .{ .timeout = timeout });
+    /// Sends only the queued requests.
+    fn send(self: *Device) !void {
+        var outcome = try self.client.sendQueuedRequests(self.io, self.gpa, self.http, &self.session, .{ .timeout = timeout });
         defer outcome.deinit(self.gpa);
         if (outcome != .flushed) return error.RequestsNotSent;
     }
 
     fn act(self: *Device, user_id: []const u8, flow: []const u8, action: crypto.verification.Action) !void {
-        const requests = try self.client.verificationAction(self.io, self.gpa, user_id, flow, action);
-        defer self.gpa.free(requests);
-        try self.send(requests);
+        try self.client.verificationAction(self.io, user_id, flow, action);
+        try self.send();
     }
 
     /// One sync: to-device messages, then decrypted room events of others, then pending requests.

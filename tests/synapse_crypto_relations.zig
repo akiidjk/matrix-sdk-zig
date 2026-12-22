@@ -137,10 +137,10 @@ fn expectBody(content: ?std.json.Value, expected: []const u8) !void {
 
 fn sendEvent(io: std.Io, arena: std.mem.Allocator, account: *Account, room_id: []const u8, event_type: []const u8, content: []const u8) ![]const u8 {
     const txn = matrix.send.newTransactionId(io);
-    var sent = try account.crypto_client.sendEncryptedEvent(io, account.gpa, account.http, &account.session, room_id, event_type, &txn, content, .{ .timeout = timeout });
+    var sent = try account.crypto_client.sendEncryptedEvent(io, account.gpa, account.http, &account.session, .{ .room_id = room_id, .event_type = event_type, .transaction_id = &txn, .content_json = content }, .{ .timeout = timeout });
     defer sent.deinit(account.gpa);
     if (sent != .sent) return error.EncryptedSendFailed;
-    return arena.dupe(u8, sent.sent);
+    return arena.dupe(u8, sent.sent.event_id);
 }
 
 const Account = struct {
@@ -187,11 +187,12 @@ const Account = struct {
             .sync_db = sync_db,
             .crypto_path = crypto_path,
             .machine = machine,
-            .crypto_client = .init(machine),
+            .crypto_client = .init(gpa, machine),
         };
     }
 
     fn deinit(self: *Account) void {
+        self.crypto_client.deinit();
         self.syncer.deinit();
         self.sync_db.close();
         if (self.machine) |machine| {
@@ -210,7 +211,8 @@ const Account = struct {
         }
         const reopened = try crypto.Machine.openSqlite(self.crypto_path, crypto_passphrase, self.session.user_id, device_id);
         self.machine = reopened;
-        self.crypto_client = .init(reopened);
+        self.crypto_client.deinit();
+        self.crypto_client = .init(self.gpa, reopened);
     }
 
     fn flushCrypto(self: *Account, io: std.Io) !void {

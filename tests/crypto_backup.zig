@@ -247,10 +247,11 @@ const Party = struct {
             .access_token = try std.fmt.bufPrint(&token, "tok-{s}", .{device}),
             .device_id = device,
         });
-        return .{ .hub = hub, .http = http, .machine = machine, .client = .init(machine), .session = session };
+        return .{ .hub = hub, .http = http, .machine = machine, .client = .init(allocator, machine), .session = session };
     }
 
     fn deinit(self: *Party) void {
+        self.client.deinit();
         self.machine.deinit() catch @panic("crypto shutdown failed");
         self.session.deinit(allocator);
     }
@@ -262,7 +263,7 @@ const Party = struct {
     }
 
     fn send(self: *Party, room: []const u8, txn_id: []const u8) !void {
-        var outcome = try self.client.sendEncryptedText(io, allocator, self.http, &self.session, room, txn_id, text, .{});
+        var outcome = try self.client.sendEncryptedText(io, allocator, self.http, &self.session, .{ .room_id = room, .transaction_id = txn_id, .body = text }, .{});
         defer outcome.deinit(allocator);
         try std.testing.expect(outcome == .sent);
     }
@@ -476,8 +477,10 @@ test "a fresh device recovers the account and reads the history, also after its 
     try first.machine.updateTrackedUsers("[\"" ++ alice ++ "\"]");
     const requests = try first.machine.queryKeys(allocator, "[\"" ++ alice ++ "\"]");
     defer allocator.free(requests);
-    var queried = try first.client.sendRequests(io, allocator, &http, &first.session, requests, .{});
+    try first.client.queueRequests(io, requests);
+    var queried = try first.client.sendQueuedRequests(io, allocator, &http, &first.session, .{});
     defer queried.deinit(allocator);
+    try std.testing.expectEqual(1, queried.flushed);
     const devices = try first.client.userDevices(io, allocator, alice);
     defer devices.deinit();
     for (devices.value) |device| {
@@ -504,7 +507,7 @@ test "a failing backup is not acknowledged and holds back no other request" {
     try first.expectCreated(false, "1");
     try first.send(room_a, "t1");
 
-    for ([_]struct { []const u8, []const u8, std.meta.Tag(crypto.endpoints.Failure) }{
+    for ([_]struct { []const u8, []const u8, std.meta.Tag(crypto.HttpFailure) }{
         .{ "403 Forbidden", "{\"errcode\":\"M_WRONG_ROOM_KEYS_VERSION\",\"error\":\"synthetic\"}", .matrix_error },
         .{ "429 Too Many Requests", "{\"errcode\":\"M_LIMIT_EXCEEDED\",\"error\":\"synthetic\",\"retry_after_ms\":1}", .matrix_error },
         .{ "307 Temporary Redirect", "", .http_status },

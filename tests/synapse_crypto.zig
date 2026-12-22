@@ -7,6 +7,11 @@ const crypto = @import("matrix_crypto");
 const timeout: std.Io.Timeout = .{ .duration = .{ .raw = .fromSeconds(15), .clock = .awake } };
 const crypto_passphrase = "synthetic-synapse-crypto-passphrase";
 
+comptime {
+    // This probe is built like an application.
+    if (@typeInfo(crypto.endpoints).@"struct".decl_names.len != 0) @compileError("matrix_crypto.endpoints is public");
+}
+
 /// Reads the passwords of alice and bob from stdin, one per line.
 pub fn main(init: std.process.Init) !void {
     const args = try init.minimal.args.toSlice(init.arena.allocator());
@@ -75,12 +80,12 @@ fn exchange(io: std.Io, alice: *Account, bob: *Account) !void {
 
     // Alice sends first encrypted text message via real Synapse endpoints.
     const txn1 = matrix.send.newTransactionId(io);
-    var first_sent = try alice.crypto_client.sendEncryptedText(io, gpa, alice.http, &alice.session, room_id, &txn1, "hello synapse e2ee", .{
+    var first_sent = try alice.crypto_client.sendEncryptedText(io, gpa, alice.http, &alice.session, .{ .room_id = room_id, .transaction_id = &txn1, .body = "hello synapse e2ee" }, .{
         .timeout = timeout,
     });
     defer first_sent.deinit(gpa);
     if (first_sent != .sent) return error.FirstEncryptedSendFailed;
-    const first_event_id = first_sent.sent;
+    const first_event_id = first_sent.sent.event_id;
 
     // Bob syncs (processing crypto sync changes BEFORE saving checkpoint) and decrypts first message.
     const first_raw = try bob.syncUntilEvent(io, room_id, first_event_id);
@@ -89,12 +94,12 @@ fn exchange(io: std.Io, alice: *Account, bob: *Account) !void {
 
     // Alice sends a follow-up encrypted message in the same session.
     const txn2 = matrix.send.newTransactionId(io);
-    var second_sent = try alice.crypto_client.sendEncryptedText(io, gpa, alice.http, &alice.session, room_id, &txn2, "follow-up synapse e2ee", .{
+    var second_sent = try alice.crypto_client.sendEncryptedText(io, gpa, alice.http, &alice.session, .{ .room_id = room_id, .transaction_id = &txn2, .body = "follow-up synapse e2ee" }, .{
         .timeout = timeout,
     });
     defer second_sent.deinit(gpa);
     if (second_sent != .sent) return error.SecondEncryptedSendFailed;
-    const second_event_id = second_sent.sent;
+    const second_event_id = second_sent.sent.event_id;
 
     const second_raw = try bob.syncUntilEvent(io, room_id, second_event_id);
     defer gpa.free(second_raw);
@@ -149,11 +154,12 @@ const Account = struct {
             .sync_db = sync_db,
             .crypto_path = crypto_path,
             .machine = machine,
-            .crypto_client = .init(machine),
+            .crypto_client = .init(gpa, machine),
         };
     }
 
     fn deinit(self: *Account) void {
+        self.crypto_client.deinit();
         self.syncer.deinit();
         self.sync_db.close();
         if (self.machine) |machine| {
@@ -172,7 +178,8 @@ const Account = struct {
         }
         const reopened = try crypto.Machine.openSqlite(self.crypto_path, crypto_passphrase, self.session.user_id, device_id);
         self.machine = reopened;
-        self.crypto_client = .init(reopened);
+        self.crypto_client.deinit();
+        self.crypto_client = .init(self.gpa, reopened);
     }
 
     fn flushCrypto(self: *Account, io: std.Io) !void {

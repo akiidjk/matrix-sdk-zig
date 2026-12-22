@@ -7,6 +7,14 @@ Breaking changes from the 1.0 API review:
 - Add `matrix.errors` with the only definitions of `MatrixHttpError`, `HttpStatus` and `TransportFailure`. Replace the names of `auth`, `oauth`, `discovery`, `send` and `matrix_crypto.endpoints` with it.
 - Every `http_status` failure is now an `errors.HttpStatus`. Replace `status` with `status.status` in `auth`, `oauth`, `discovery`, `sync` and `messages`. Call `deinit` on a `discovery.PromptReason` or `discovery.ErrorReason` that you take out of its outcome.
 - A 200 response that the SDK rejects is always `invalid_response`. This replaces `invalid_login_flows`, `invalid_versions`, `invalid_metadata` and the `invalid_login_response`, `invalid_whoami_response`, `invalid_logout_response`, `invalid_refresh_response`, `invalid_register_response`, `invalid_token_response`, `invalid_sync_response`, `invalid_send_response` and `invalid_messages_response` variants.
+- `matrix_crypto.endpoints` is internal, because its functions send what they get without checking the room's encryption. Use `Client`. For account data, use the new `matrix.account_data`. `HttpFailure`, `GetOptions` and `BackupVersion` are now declared in `matrix_crypto`.
+- `matrix_crypto.Client` queues the requests that the machine returns only once. Pass an allocator to `Client.init` and call `Client.deinit`. `setDeviceTrust`, `setUserTrust` and `verificationAction` no longer take an allocator or return requests, and `requestVerification` returns the flow ID. `flushOutgoingRequests` sends the queue first. Replace `sendRequests` with `sendQueuedRequests`, after `queueRequests` for the output of a `Machine` function.
+- `sendEncryptedText`, `sendEncryptedMedia`, `sendEncryptedEvent` and `sendRoomVerificationRequest` take a struct instead of consecutive strings. The `sent` outcome is a `matrix.send.Sent`: replace `sent` with `sent.event_id`. Replace `matrix_crypto.Outbox.sendMessage` with `sendEncryptedText`.
+
+Additions:
+
+- Add `matrix.account_data` to read and write the account data of the user.
+- Add `DecryptedRoomEvent.sender_trust`, a typed `verification.SenderTrust`. Use it instead of the raw `encryption_info`.
 
 Fixes:
 

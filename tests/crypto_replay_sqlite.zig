@@ -127,7 +127,8 @@ test "two-store SQLite crash-replay proves commit ordering and survives both cra
     {
         const bob_machine = try crypto.Machine.openSqlite(bob_crypto_path, passphrase, bob, bob_device);
         defer bob_machine.deinit() catch @panic("crypto shutdown failed");
-        var bob_client = Client.init(bob_machine);
+        var bob_client = Client.init(allocator, bob_machine);
+        defer bob_client.deinit();
         var flushed = try bob_client.flushOutgoingRequests(io, allocator, &http, &bob_session, .{});
         defer flushed.deinit(allocator);
         try std.testing.expect(flushed == .flushed and flushed.flushed >= 1);
@@ -146,7 +147,8 @@ test "two-store SQLite crash-replay proves commit ordering and survives both cra
 
         const alice_machine = try crypto.Machine.openSqlite(alice_crypto_path, passphrase, alice, alice_device);
         defer alice_machine.deinit() catch @panic("crypto shutdown failed");
-        var alice_client = Client.init(alice_machine);
+        var alice_client = Client.init(allocator, alice_machine);
+        defer alice_client.deinit();
 
         server.drop_next_put_response = true;
         var outbox = try alice_db.loadOutbox(allocator);
@@ -162,7 +164,8 @@ test "two-store SQLite crash-replay proves commit ordering and survives both cra
         defer alice_db.close();
         const alice_machine = try crypto.Machine.openSqlite(alice_crypto_path, passphrase, alice, alice_device);
         defer alice_machine.deinit() catch @panic("crypto shutdown failed");
-        var alice_client = Client.init(alice_machine);
+        var alice_client = Client.init(allocator, alice_machine);
+        defer alice_client.deinit();
 
         var outbox = try alice_db.loadOutbox(allocator);
         defer outbox.deinit();
@@ -172,7 +175,7 @@ test "two-store SQLite crash-replay proves commit ordering and survives both cra
         var replayed = try CryptoOutbox.sendEntryWithRetry(&alice_client, io, allocator, &http, &alice_session, pending_entry, .{});
         defer replayed.deinit(allocator);
         try std.testing.expect(replayed == .sent);
-        try std.testing.expectEqualStrings("$enc-1:example.org", replayed.sent);
+        try std.testing.expectEqualStrings("$enc-1:example.org", replayed.sent.event_id);
         try std.testing.expectEqual(@as(usize, 1), server.room_events.items.len);
 
         const alice_batch_json = try server.buildSyncBatch(allocator, "a1", alice, alice_device, 0, 1, true);
@@ -218,7 +221,8 @@ test "two-store SQLite crash-replay proves commit ordering and survives both cra
         defer bob_db.close();
         const bob_machine = try crypto.Machine.openSqlite(bob_crypto_path, passphrase, bob, bob_device);
         defer bob_machine.deinit() catch @panic("crypto shutdown failed");
-        var bob_client = Client.init(bob_machine);
+        var bob_client = Client.init(allocator, bob_machine);
+        defer bob_client.deinit();
 
         var bob_sync_store = try bob_db.load(allocator);
         defer bob_sync_store.deinit();
@@ -268,7 +272,8 @@ test "two-store SQLite crash-replay proves commit ordering and survives both cra
         defer bob_db.close();
         const bob_machine = try crypto.Machine.openSqlite(bob_crypto_path, passphrase, bob, bob_device);
         defer bob_machine.deinit() catch @panic("crypto shutdown failed");
-        var bob_client = Client.init(bob_machine);
+        var bob_client = Client.init(allocator, bob_machine);
+        defer bob_client.deinit();
 
         var bob_sync_store = try bob_db.load(allocator);
         defer bob_sync_store.deinit();
@@ -322,8 +327,9 @@ test "two-store SQLite crash-replay proves commit ordering and survives both cra
         // Follow-up message from reopened Alice decrypts cleanly too (Olm/Megolm session intact).
         const alice_machine = try crypto.Machine.openSqlite(alice_crypto_path, passphrase, alice, alice_device);
         defer alice_machine.deinit() catch @panic("crypto shutdown failed");
-        var alice_client = Client.init(alice_machine);
-        var msg2 = try CryptoOutbox.sendMessage(&alice_client, io, allocator, &http, &alice_session, .{
+        var alice_client = Client.init(allocator, alice_machine);
+        defer alice_client.deinit();
+        var msg2 = try alice_client.sendEncryptedText(io, allocator, &http, &alice_session, .{
             .room_id = room_id,
             .transaction_id = "txn-after-replay",
             .body = "follow-up intact",
