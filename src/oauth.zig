@@ -1,11 +1,13 @@
 //! Matrix v1.19 native OAuth 2.0 authentication: server metadata (MSC2965, RFC 8414), the
-//! authorization code grant with PKCE (RFC 6749, RFC 7636, RFC 9207) and revocation (RFC 7009).
+//! authorization code grant with PKCE (RFC 6749, RFC 7636, RFC 9207), revocation (RFC 7009) and
+//! dynamic client registration (RFC 7591).
 const std = @import("std");
 const discovery = @import("discovery.zig");
 const HttpClient = @import("HttpClient.zig");
 const json = @import("json.zig");
 const errors = @import("errors.zig");
 const uri = @import("uri.zig");
+const ServerName = @import("ServerName.zig");
 const ZeroingAllocator = @import("secret.zig").ZeroingAllocator;
 const freeSecret = @import("secret.zig").freeSecret;
 const isValidToken = @import("secret.zig").isValidToken;
@@ -13,6 +15,7 @@ const isValidToken = @import("secret.zig").isValidToken;
 pub const default_max_metadata_bytes: usize = 64 * 1024;
 pub const default_max_token_bytes: usize = 64 * 1024;
 pub const default_max_revocation_bytes: usize = 64 * 1024;
+pub const default_max_registration_bytes: usize = 64 * 1024;
 pub const form_content_type: []const u8 = "application/x-www-form-urlencoded";
 const auth_metadata_path = "/_matrix/client/v1/auth_metadata";
 const api_scope = "urn:matrix:client:api:*";
@@ -999,6 +1002,238 @@ fn revokeTokenWith(
     return .revoked;
 }
 
+pub const ApplicationType = enum { web, native };
+
+/// The metadata of a public client, borrowed for the duration of the call. Localized values such as
+/// `client_name#fr` are not supported.
+pub const ClientMetadata = struct {
+    /// An `https` page about the client, without userinfo. Every other `https` URI must be on its host
+    /// or a subdomain of it.
+    client_uri: []const u8,
+    /// At least one, without a fragment. `web` allows `https` only. `native` also allows `http` on
+    /// `localhost`, `127.0.0.1` or `[::1]` without a port, and a private-use scheme that starts with
+    /// the host of `client_uri` in reverse order, without an authority, such as `com.example.app:/`.
+    redirect_uris: []const []const u8,
+    application_type: ApplicationType,
+    client_name: ?[]const u8 = null,
+    logo_uri: ?[]const u8 = null,
+    tos_uri: ?[]const u8 = null,
+    policy_uri: ?[]const u8 = null,
+};
+
+/// Caller-owned. The server can register less than the request asked for, and the lists are null when
+/// it does not say what it registered.
+pub const ClientRegistration = struct {
+    client_id: []u8,
+    redirect_uris: ?[][]u8 = null,
+    grant_types: ?[][]u8 = null,
+
+    pub fn deinit(self: *ClientRegistration, allocator: std.mem.Allocator) void {
+        allocator.free(self.client_id);
+        if (self.redirect_uris) |list| freeStrings(allocator, list);
+        if (self.grant_types) |list| freeStrings(allocator, list);
+        self.* = undefined;
+    }
+};
+
+pub const RegistrationFailure = union(enum) {
+    invalid_endpoint,
+    insecure_endpoint,
+    /// The metadata failed local validation; nothing was sent.
+    invalid_request,
+    oauth_error: OAuthHttpError,
+    /// A response other than 201 without a valid OAuth error payload (including unfollowed 3xx).
+    http_status: errors.HttpStatus,
+    response_too_large,
+    /// HTTP 201 response without a valid `client_id`, or with none of the requested redirect URIs.
+    invalid_response,
+    transport: TransportFailure,
+
+    pub fn deinit(self: *RegistrationFailure, allocator: std.mem.Allocator) void {
+        switch (self.*) {
+            .oauth_error => |*err| err.deinit(allocator),
+            .http_status => |*status| status.deinit(),
+            else => {},
+        }
+        self.* = undefined;
+    }
+};
+
+pub const RegistrationOutcome = union(enum) {
+    registration: ClientRegistration,
+    failed: RegistrationFailure,
+
+    pub fn deinit(self: *RegistrationOutcome, allocator: std.mem.Allocator) void {
+        switch (self.*) {
+            inline else => |*value| value.deinit(allocator),
+        }
+        self.* = undefined;
+    }
+};
+
+pub const RegistrationOptions = struct {
+    /// Applies to the registration endpoint.
+    scheme_policy: SchemePolicy = .https_only,
+    max_body_bytes: usize = default_max_registration_bytes,
+    timeout: std.Io.Timeout = HttpClient.default_timeout,
+};
+
+pub const RegistrationError = error{ Canceled, ConcurrencyUnavailable, OutOfMemory };
+
+/// Registers a public client at `AuthMetadata.registration_endpoint` (RFC 7591, without
+/// authentication). Validates before network I/O, never retries or follows redirects, zeroes the
+/// response and ignores a client secret in it. Caller owns the outcome.
+///
+/// Register at the start of each authorization flow and store the `client_id` with the session,
+/// because refreshing and revoking its tokens need it.
+pub fn registerClient(
+    client: *HttpClient,
+    allocator: std.mem.Allocator,
+    registration_endpoint: []const u8,
+    metadata: ClientMetadata,
+    options: RegistrationOptions,
+) RegistrationError!RegistrationOutcome {
+    return registerClientWith(client, allocator, registration_endpoint, metadata, options);
+}
+
+fn registerClientWith(
+    transport: anytype,
+    allocator: std.mem.Allocator,
+    registration_endpoint: []const u8,
+    metadata: ClientMetadata,
+    options: RegistrationOptions,
+) RegistrationError!RegistrationOutcome {
+    checkEndpoint(allocator, registration_endpoint, options.scheme_policy, .allow_query) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.InvalidEndpoint => return .{ .failed = .invalid_endpoint },
+        error.InsecureEndpoint => return .{ .failed = .insecure_endpoint },
+    };
+    if (!isValidMetadata(metadata)) return .{ .failed = .invalid_request };
+
+    const body = try std.json.Stringify.valueAlloc(allocator, .{
+        .client_uri = metadata.client_uri,
+        .client_name = metadata.client_name,
+        .logo_uri = metadata.logo_uri,
+        .tos_uri = metadata.tos_uri,
+        .policy_uri = metadata.policy_uri,
+        .redirect_uris = metadata.redirect_uris,
+        .application_type = metadata.application_type,
+        .token_endpoint_auth_method = "none",
+        .response_types = [_][]const u8{"code"},
+        .grant_types = [_][]const u8{ "authorization_code", "refresh_token" },
+    }, .{ .emit_null_optional_fields = false });
+    defer allocator.free(body);
+    var zeroing: ZeroingAllocator = .{ .child = allocator };
+    var response = transport.post(zeroing.allocator(), registration_endpoint, body, .{
+        .content_type = HttpClient.json_content_type,
+        .max_body_bytes = options.max_body_bytes,
+        .timeout = options.timeout,
+    }) catch |err| return .{ .failed = try requestFailure(RegistrationFailure, err) };
+    defer response.deinit(zeroing.allocator());
+
+    if (response.status != 201) return .{ .failed = try errorResponseFailure(RegistrationFailure, allocator, response) };
+    const registration = parseRegistration(allocator, response.body, metadata.redirect_uris) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.InvalidRegistration => return .{ .failed = .invalid_response },
+    };
+    return .{ .registration = registration };
+}
+
+const RawRegistration = struct {
+    client_id: json.String,
+    redirect_uris: ?[]const json.String = null,
+    grant_types: ?[]const json.String = null,
+};
+
+/// Unknown members, a client secret among them, are never copied out of `body`.
+fn parseRegistration(
+    allocator: std.mem.Allocator,
+    body: []const u8,
+    requested: []const []const u8,
+) error{ InvalidRegistration, OutOfMemory }!ClientRegistration {
+    var zeroing: ZeroingAllocator = .{ .child = allocator };
+    const doc = json.parse(RawRegistration, zeroing.allocator(), body) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return error.InvalidRegistration,
+    };
+    defer doc.deinit();
+    const raw = doc.value;
+
+    if (!isVschar(raw.client_id.bytes)) return error.InvalidRegistration;
+    if (raw.redirect_uris) |registered| {
+        const kept = for (registered) |item| {
+            if (contains(requested, item.bytes)) break true;
+        } else false;
+        if (!kept) return error.InvalidRegistration;
+    }
+
+    var out: ClientRegistration = .{ .client_id = try allocator.dupe(u8, raw.client_id.bytes) };
+    errdefer out.deinit(allocator);
+    if (raw.redirect_uris) |list| out.redirect_uris = try dupeStrings(allocator, list);
+    if (raw.grant_types) |list| out.grant_types = try dupeStrings(allocator, list);
+    return out;
+}
+
+fn isValidMetadata(metadata: ClientMetadata) bool {
+    const host = httpsHost(metadata.client_uri) orelse return false;
+    if (metadata.client_name) |name| if (!isText(name)) return false;
+    for ([_]?[]const u8{ metadata.logo_uri, metadata.tos_uri, metadata.policy_uri }) |optional| {
+        if (optional) |url| if (!isBelow(url, host)) return false;
+    }
+    for (metadata.redirect_uris) |url| {
+        if (std.mem.findScalar(u8, url, '#') != null) return false;
+        if (isBelow(url, host)) continue;
+        if (metadata.application_type == .web or !isAppRedirect(url, host)) return false;
+    }
+    return metadata.redirect_uris.len != 0;
+}
+
+/// The authority of an absolute URL with this scheme prefix.
+fn authorityAfter(url: []const u8, prefix: []const u8) ?[]const u8 {
+    if (!uri.isAbsolute(url) or !std.ascii.startsWithIgnoreCase(url, prefix)) return null;
+    const rest = url[prefix.len..];
+    return rest[0 .. std.mem.findAny(u8, rest, "/?#") orelse rest.len];
+}
+
+/// The host of an `https` URL without userinfo. `ServerName` accepts no character that a user agent
+/// could read as the end of the host, such as a backslash.
+fn httpsHost(url: []const u8) ?[]const u8 {
+    const authority = authorityAfter(url, "https://") orelse return null;
+    return (ServerName.parse(authority) catch return null).host;
+}
+
+/// Whether `url` is an `https` URL on `base` or on a subdomain of it.
+fn isBelow(url: []const u8, base: []const u8) bool {
+    const host = httpsHost(url) orelse return false;
+    if (!std.ascii.endsWithIgnoreCase(host, base)) return false;
+    return host.len == base.len or host[host.len - base.len - 1] == '.';
+}
+
+/// The redirect URIs that only a native client may use: loopback `http` and private-use schemes.
+fn isAppRedirect(url: []const u8, host: []const u8) bool {
+    if (authorityAfter(url, "http://")) |authority| {
+        for ([_][]const u8{ "localhost", "127.0.0.1", "[::1]" }) |loopback| {
+            if (std.ascii.eqlIgnoreCase(authority, loopback)) return true;
+        }
+        return false;
+    }
+    // Also refuses `http` and `https` without an authority, and schemes that run script.
+    if (!uri.isSafeRedirect(url)) return false;
+    const colon = std.mem.findScalar(u8, url, ':') orelse return false;
+    if (std.mem.startsWith(u8, url[colon + 1 ..], "//")) return false;
+
+    // The scheme must start with the labels of the host in reverse order.
+    var scheme = url[0..colon];
+    var labels = std.mem.splitBackwardsScalar(u8, host, '.');
+    var separator: []const u8 = "";
+    while (labels.next()) |label| : (separator = ".") {
+        scheme = std.mem.cutPrefix(u8, scheme, separator) orelse return false;
+        if (!std.ascii.startsWithIgnoreCase(scheme, label)) return false;
+        scheme = scheme[label.len..];
+    }
+    return scheme.len == 0 or scheme[0] == '.';
+}
+
 const test_metadata =
     \\{"issuer":"https://auth.example.org/","authorization_endpoint":"https://auth.example.org/authorize",
     \\"token_endpoint":"https://auth.example.org/token","response_types_supported":["code"],
@@ -1622,4 +1857,54 @@ test "OAuth parsing, builders and requests clean up after every allocation failu
             try std.testing.expect(outcome.failed == .oauth_error);
         }
     }.run);
+}
+
+const test_client: ClientMetadata = .{
+    .client_uri = "https://example.com/",
+    .redirect_uris = &.{"com.example:/cb"},
+    .application_type = .native,
+};
+
+test "client registration leaves no secret in allocator memory" {
+    const response: StubTransport = .{
+        .status = 201,
+        .body = "{\"client_id\":\"c\",\"client_secret\":\"synthetic_tok_secret\",\"registration_access_token\":\"synthetic_tok_access\"," ++
+            "\"redirect_uris\":[\"com.example:/cb\"],\"grant_types\":[\"authorization_code\"]}",
+    };
+    var backing: [64 * 1024]u8 = undefined;
+    @memset(&backing, 0);
+    var fba = std.heap.FixedBufferAllocator.init(&backing);
+    var stub = response;
+    var outcome = try registerClientWith(&stub, fba.allocator(), test_endpoint, test_client, .{});
+    try std.testing.expect(outcome == .registration);
+    outcome.deinit(fba.allocator());
+    try std.testing.expect(std.mem.find(u8, &backing, "synthetic_tok") == null);
+}
+
+test "client registration cleans up after every allocation failure" {
+    try expectCleanOnOom(struct {
+        fn run(allocator: std.mem.Allocator) !void {
+            var stub: StubTransport = .{ .status = 201, .body = "{\"client_id\":\"c\",\"redirect_uris\":[\"com.example:/cb\"],\"grant_types\":[\"a\",\"b\"]}" };
+            var outcome = try registerClientWith(&stub, allocator, test_endpoint, test_client, .{});
+            defer outcome.deinit(allocator);
+            try std.testing.expect(outcome == .registration);
+        }
+    }.run);
+    try expectCleanOnOom(struct {
+        fn run(allocator: std.mem.Allocator) !void {
+            var stub: StubTransport = .{ .status = 400, .body = "{\"error\":\"e\",\"error_description\":\"d\"}", .retry_after = "1" };
+            var outcome = try registerClientWith(&stub, allocator, test_endpoint, test_client, .{});
+            defer outcome.deinit(allocator);
+            try std.testing.expect(outcome.failed == .oauth_error);
+        }
+    }.run);
+}
+
+test "fuzz client registration response" {
+    try @import("fuzz.zig").fuzz(struct {
+        fn check(input: []const u8) !void {
+            var registration = parseRegistration(std.testing.allocator, input, &.{"com.example:/cb"}) catch return;
+            registration.deinit(std.testing.allocator);
+        }
+    }.check, &.{"{\"client_id\":\"c\",\"redirect_uris\":[\"com.example:/cb\"],\"grant_types\":[\"refresh_token\"]}"});
 }
