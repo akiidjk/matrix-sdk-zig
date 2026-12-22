@@ -263,6 +263,19 @@ test "sendText refuses rooms known as encrypted or not joined before connecting"
     try std.testing.expectEqual(0, fixture.server.accepted.load(.acquire));
 }
 
+test "sendText refuses an encrypted room after an invite replaced its state" {
+    var fixture: Fixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const store = &fixture.client.store;
+    // The server then claims that the room is not encrypted.
+    try step(store, null, batch("s1", "join", message.room_id, "{\"state\":{\"events\":[" ++ encryption ++ "]}}"));
+    try step(store, "s1", batch("s2", "invite", message.room_id, "{\"invite_state\":{\"events\":[]}}"));
+    try step(store, "s2", batch("s3", "join", message.room_id, "{\"state\":{\"events\":[]}}"));
+    try fixture.expectFailure(message, .encrypted_room);
+    try fixture.expectCounts(0, 0);
+}
+
 test "sendText asks the server when the store misses the encryption event" {
     const create = "{\"type\":\"m.room.create\",\"state_key\":\"\",\"event_id\":\"$c\",\"content\":{}}";
     const id = message.room_id;
