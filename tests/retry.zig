@@ -3,59 +3,14 @@ const matrix = @import("matrix");
 
 const TestServer = @import("support/TestServer.zig");
 
-test "RetryPolicy enforces safe repeatable operations, error classification and bounded jittered backoff" {
+test "RetryPolicy computes bounded jittered backoff" {
     const RetryPolicy = matrix.RetryPolicy;
 
     try std.testing.expectEqual(@as(u8, 0), RetryPolicy.none.max_retries);
     try std.testing.expectEqual(RetryPolicy.none, RetryPolicy{});
     try std.testing.expect(RetryPolicy.default.max_retries > 0);
 
-    // Safe repeatable operations are eligible; unsafe methods and non-repeatable bodies are rejected.
-    const safe_get: RetryPolicy.Operation = .{ .method = .GET, .repeatable_body = true };
-    try std.testing.expect(safe_get.isRetryable());
-    try std.testing.expect((RetryPolicy.Operation{ .method = .HEAD, .repeatable_body = true }).isRetryable());
-    try std.testing.expect(!(RetryPolicy.Operation{ .method = .GET, .repeatable_body = false }).isRetryable());
-    for ([_]std.http.Method{ .POST, .PUT, .DELETE, .PATCH, .CONNECT }) |method| {
-        try std.testing.expect(!(RetryPolicy.Operation{ .method = method, .repeatable_body = true }).isRetryable());
-    }
-
-    // Retryable statuses vs non-retryable statuses.
-    for ([_]u16{ 408, 429, 502, 503, 504 }) |status| {
-        try std.testing.expect(RetryPolicy.isRetryableStatus(status));
-    }
-    for ([_]u16{ 200, 204, 301, 302, 400, 401, 403, 404, 405, 409, 413, 422, 500, 501 }) |status| {
-        try std.testing.expect(!RetryPolicy.isRetryableStatus(status));
-    }
-
-    // Retryable transport errors vs non-retryable errors.
     const policy: RetryPolicy = .{ .max_retries = 3, .initial_delay_ms = 100, .max_delay_ms = 350 };
-    const unsafe_post: RetryPolicy.Operation = .{ .method = .POST, .repeatable_body = true };
-    try std.testing.expect(policy.shouldRetryError(safe_get, error.ConnectionFailed));
-    try std.testing.expect(policy.shouldRetryError(safe_get, error.TruncatedResponse));
-    try std.testing.expect(!policy.shouldRetryError(unsafe_post, error.ConnectionFailed));
-    try std.testing.expect(!RetryPolicy.none.shouldRetryError(safe_get, error.ConnectionFailed));
-
-    for ([_]matrix.HttpClient.Error{
-        error.Canceled,
-        error.TlsFailed,
-        error.InvalidUrl,
-        error.UnsupportedScheme,
-        error.InvalidHeader,
-        error.UnsupportedOptions,
-        error.InsecureCredentials,
-        error.InvalidResponse,
-        error.ResponseTooLarge,
-        error.UnsupportedContentEncoding,
-        error.TooManyRedirects,
-        error.InvalidRedirect,
-        error.InsecureRedirect,
-        error.Timeout,
-        error.ConcurrencyUnavailable,
-        error.OutOfMemory,
-    }) |err| {
-        try std.testing.expect(!policy.shouldRetryError(safe_get, err));
-    }
-
     // Deterministic bounded exponential backoff with equal jitter: [ceiling/2, ceiling].
     try std.testing.expectEqual(@as(u64, 50), policy.backoffDelayMs(0, 0));
     try std.testing.expectEqual(@as(u64, 100), policy.backoffDelayMs(0, std.math.maxInt(u64)));
@@ -107,128 +62,6 @@ test "Retry-After accepts delay seconds and IMF-fixdate" {
     }) |invalid_date| {
         try std.testing.expectEqual(@as(?u64, null), RetryPolicy.parseRetryAfterMs(invalid_date, 0));
     }
-}
-
-test "Matrix retry_after_ms must be an unsigned integer on M_LIMIT_EXCEEDED" {
-    const RetryPolicy = matrix.RetryPolicy;
-    const allocator = std.testing.allocator;
-    try std.testing.expectEqual(
-        @as(?u64, 1_200),
-        try RetryPolicy.parseMatrixRetryAfterMs(allocator, "{\"errcode\":\"M_LIMIT_EXCEEDED\",\"error\":\"Slow down\",\"retry_after_ms\":1200,\"extra\":[1,2]}"),
-    );
-    try std.testing.expectEqual(
-        @as(?u64, 0),
-        try RetryPolicy.parseMatrixRetryAfterMs(allocator, "{\"errcode\":\"M_LIMIT_EXCEEDED\",\"error\":\"Slow down\",\"retry_after_ms\":0}"),
-    );
-    try std.testing.expectEqual(
-        @as(?u64, std.math.maxInt(u64)),
-        try RetryPolicy.parseMatrixRetryAfterMs(allocator, "{\"errcode\":\"M_LIMIT_EXCEEDED\",\"error\":\"Slow down\",\"retry_after_ms\":999999999999999999999999}"),
-    );
-    const deep = @as([140]u8, @splat('[')) ++ @as([140]u8, @splat(']'));
-    for ([_][]const u8{
-        "",
-        "<html>429</html>",
-        "{",
-        "{\"errcode\":\"M_UNKNOWN\",\"error\":\"Other\",\"retry_after_ms\":1200}",
-        "{\"errcode\":\"M_LIMIT_EXCEEDED\",\"error\":\"No delay\"}",
-        "{\"errcode\":\"M_LIMIT_EXCEEDED\",\"error\":\"Neg\",\"retry_after_ms\":-1}",
-        "{\"errcode\":\"M_LIMIT_EXCEEDED\",\"error\":\"Float\",\"retry_after_ms\":1.5}",
-        "{\"errcode\":\"M_LIMIT_EXCEEDED\",\"error\":\"Exp\",\"retry_after_ms\":1e3}",
-        "{\"errcode\":\"M_LIMIT_EXCEEDED\",\"error\":\"Str\",\"retry_after_ms\":\"1200\"}",
-        "{\"errcode\":\"M_LIMIT_EXCEEDED\",\"error\":\"Null\",\"retry_after_ms\":null}",
-        "{\"errcode\":[77],\"error\":\"Bytes\",\"retry_after_ms\":1200}",
-        "{\"errcode\":\"M_LIMIT_EXCEEDED\",\"retry_after_ms\":100,\"retry_after_ms\":200}",
-        "{\"errcode\":\"M_LIMIT_EXCEEDED\",\"retry_after_ms\":100,\"extra\":" ++ deep ++ "}",
-    }) |body| {
-        try std.testing.expectEqual(@as(?u64, null), try RetryPolicy.parseMatrixRetryAfterMs(allocator, body));
-    }
-}
-
-test "Retry-After takes precedence over Matrix delays and respects the server delay cap" {
-    const RetryPolicy = matrix.RetryPolicy;
-    const allocator = std.testing.allocator;
-    const policy: RetryPolicy = .{ .max_retries = 2, .initial_delay_ms = 100, .max_delay_ms = 200, .max_server_delay_ms = 5_000 };
-    const safe_get: RetryPolicy.Operation = .{ .method = .GET, .repeatable_body = true };
-    const unsafe_post: RetryPolicy.Operation = .{ .method = .POST, .repeatable_body = true };
-
-    // Retry-After takes precedence over retry_after_ms (including Retry-After: 0 and values > max_delay_ms)
-    const body_500 = "{\"errcode\":\"M_LIMIT_EXCEEDED\",\"error\":\"Slow down\",\"retry_after_ms\":500}";
-    try std.testing.expectEqual(
-        RetryPolicy.ResponseDecision{ .retry = 2_000 },
-        try policy.decideResponse(allocator, safe_get, 0, .{
-            .status = 429,
-            .body = @constCast(body_500),
-            .retry_after = @constCast("2"),
-        }, 0, 0),
-    );
-    try std.testing.expectEqual(
-        RetryPolicy.ResponseDecision{ .retry = 0 },
-        try policy.decideResponse(allocator, safe_get, 0, .{
-            .status = 429,
-            .body = @constCast(body_500),
-            .retry_after = @constCast("0"),
-        }, 0, 0),
-    );
-    // Invalid Retry-After falls back to retry_after_ms on 429
-    try std.testing.expectEqual(
-        RetryPolicy.ResponseDecision{ .retry = 500 },
-        try policy.decideResponse(allocator, safe_get, 0, .{
-            .status = 429,
-            .body = @constCast(body_500),
-            .retry_after = @constCast("not-valid"),
-        }, 0, 0),
-    );
-    // Absent Retry-After uses retry_after_ms on 429
-    try std.testing.expectEqual(
-        RetryPolicy.ResponseDecision{ .retry = 500 },
-        try policy.decideResponse(allocator, safe_get, 0, .{
-            .status = 429,
-            .body = @constCast(body_500),
-        }, 0, 0),
-    );
-    // 503 honors Retry-After; falls back to backoff when absent
-    try std.testing.expectEqual(
-        RetryPolicy.ResponseDecision{ .retry = 3_000 },
-        try policy.decideResponse(allocator, safe_get, 0, .{
-            .status = 503,
-            .body = @constCast("busy"),
-            .retry_after = @constCast("3"),
-        }, 0, 0),
-    );
-    try std.testing.expectEqual(
-        RetryPolicy.ResponseDecision{ .retry = 50 },
-        try policy.decideResponse(allocator, safe_get, 0, .{
-            .status = 503,
-            .body = @constCast("busy"),
-        }, 0, 0),
-    );
-    // Server delay above max_server_delay_ms stops retrying instead of retrying early
-    try std.testing.expectEqual(
-        RetryPolicy.ResponseDecision.return_response,
-        try policy.decideResponse(allocator, safe_get, 0, .{
-            .status = 429,
-            .body = @constCast(body_500),
-            .retry_after = @constCast("6"),
-        }, 0, 0),
-    );
-    // Unsafe operation never retries even on 429
-    try std.testing.expectEqual(
-        RetryPolicy.ResponseDecision.return_response,
-        try policy.decideResponse(allocator, unsafe_post, 0, .{
-            .status = 429,
-            .body = @constCast(body_500),
-            .retry_after = @constCast("1"),
-        }, 0, 0),
-    );
-    // Exhausted retries return final response
-    try std.testing.expectEqual(
-        RetryPolicy.ResponseDecision.return_response,
-        try policy.decideResponse(allocator, safe_get, 2, .{
-            .status = 429,
-            .body = @constCast(body_500),
-            .retry_after = @constCast("1"),
-        }, 0, 0),
-    );
 }
 
 test "HttpClient.get defaults to one attempt and retries rate limits and transient failures when opted in" {
@@ -942,18 +775,6 @@ test "TLS handshake failure is never retried" {
         }),
     );
     try std.testing.expectEqual(@as(usize, 1), tls_probe.accepted.load(.acquire));
-}
-
-test "every retryable status respects Retry-After" {
-    const policy = matrix.RetryPolicy.default;
-    for ([_]u16{ 408, 429, 502, 503, 504 }) |status| {
-        const decision = try policy.decideResponse(std.testing.allocator, .{ .method = .GET }, 0, .{
-            .status = status,
-            .body = &.{},
-            .retry_after = @constCast("10"),
-        }, 0, 0);
-        try std.testing.expectEqual(matrix.RetryPolicy.ResponseDecision{ .retry = 10_000 }, decision);
-    }
 }
 
 test "Retry-After accepts the two legacy HTTP date formats" {

@@ -1055,7 +1055,7 @@ test "full synthetic loopback round-trip rotates keys per room settings, tracks 
     }
 
     const first_raw: matrix.sync.RawEvent = .{ .bytes = server.room_events.items[0] };
-    var first_dec = try bob_client.decryptRoomEvent(allocator, room_id, first_raw);
+    var first_dec = try bob_client.decryptRoomEvent(io, allocator, room_id, first_raw);
     defer first_dec.deinit(allocator);
     try std.testing.expectEqualStrings("hello encrypted world", first_dec.event.object.get("content").?.object.get("body").?.string);
     try std.testing.expectEqualStrings(alice, first_dec.encryption_info.object.get("sender").?.string);
@@ -1069,18 +1069,28 @@ test "full synthetic loopback round-trip rotates keys per room settings, tracks 
     bob_client.deinit();
     bob_client = Client.init(allocator, bob_machine.?);
 
-    var replay_first = try bob_client.decryptRoomEvent(allocator, room_id, first_raw);
+    var replay_first = try bob_client.decryptRoomEvent(io, allocator, room_id, first_raw);
     defer replay_first.deinit(allocator);
     try std.testing.expectEqualStrings("hello encrypted world", replay_first.event.object.get("content").?.object.get("body").?.string);
     const second_raw: matrix.sync.RawEvent = .{ .bytes = server.room_events.items[1] };
-    var replay_second = try bob_client.decryptRoomEvent(allocator, room_id, second_raw);
+    var replay_second = try bob_client.decryptRoomEvent(io, allocator, room_id, second_raw);
     defer replay_second.deinit(allocator);
     try std.testing.expectEqualStrings("follow-up message", replay_second.event.object.get("content").?.object.get("body").?.string);
+
+    // Decryption waits for the operation that holds the client, so only cancellation ends it here.
+    bob_client.busy = true;
+    var blocked = try io.concurrent(Client.decryptRoomEvent, .{ &bob_client, io, allocator, room_id, first_raw });
+    if (blocked.cancel(io)) |result| {
+        var owned = result;
+        owned.deinit(allocator);
+        return error.DecryptedWithoutLock;
+    } else |err| try std.testing.expectEqual(error.Canceled, err);
+    bob_client.busy = false;
 
     // Exercise decryptRoomEvent allocation failures on a REAL encrypted RawEvent (success path).
     try std.testing.checkAllAllocationFailures(allocator, struct {
         fn run(alloc: std.mem.Allocator, client: *Client, raw: matrix.sync.RawEvent) !void {
-            var dec = try client.decryptRoomEvent(alloc, room_id, raw);
+            var dec = try client.decryptRoomEvent(std.testing.io, alloc, room_id, raw);
             dec.deinit(alloc);
         }
     }.run, .{ &bob_client, first_raw });
@@ -1163,7 +1173,7 @@ test "sendEncryptedMedia refuses plain media and encrypts attachment keys" {
     const batch = try matrix.sync.parseBatch(allocator, to_device);
     defer batch.deinit();
     allocator.free(try bob_client.processSyncChanges(io, allocator, &batch.value));
-    var decrypted = try bob_client.decryptRoomEvent(allocator, room_id, .{ .bytes = raw });
+    var decrypted = try bob_client.decryptRoomEvent(io, allocator, room_id, .{ .bytes = raw });
     defer decrypted.deinit(allocator);
     try std.testing.expectEqualStrings("m.room.message", decrypted.event.object.get("type").?.string);
     var received = try matrix.media_events.parseFromValue(allocator, decrypted.event.object.get("content").?);
@@ -1284,7 +1294,7 @@ test "encrypted relations keep m.relates_to in cleartext and reconcile after dec
     defer for (decrypted[0..decrypted_count]) |*event| event.deinit(allocator);
     var events: [6]std.json.Value = undefined;
     for (env.server.room_events.items, 0..) |raw, index| {
-        decrypted[index] = try env.bob_client.decryptRoomEvent(allocator, room_id, .{ .bytes = raw });
+        decrypted[index] = try env.bob_client.decryptRoomEvent(io, allocator, room_id, .{ .bytes = raw });
         decrypted_count += 1;
         events[index] = decrypted[index].event;
     }
@@ -1329,7 +1339,7 @@ test "call events cross an encrypted room and decode after decryption" {
     try std.testing.expect(std.mem.find(u8, raw, "m.call") == null);
 
     try env.shareKeysWithBob(io, allocator);
-    var decrypted = try env.bob_client.decryptRoomEvent(allocator, room_id, .{ .bytes = raw });
+    var decrypted = try env.bob_client.decryptRoomEvent(io, allocator, room_id, .{ .bytes = raw });
     defer decrypted.deinit(allocator);
     const call = (try calls.Call.parse(try matrix.Event.fromValue(decrypted.event))).?;
     try std.testing.expectEqualStrings("c1", call.call_id);
@@ -1365,7 +1375,7 @@ test "decryption takes m.relates_to from the cleartext content only" {
         if (case.new_content) try content.put(arena, "m.new_content", (try matrix.parseJson(arena, "{\"body\":\"forged\"}")).value);
         const bytes = try std.json.Stringify.valueAlloc(arena, raw_event.value, .{});
 
-        var decrypted = try env.bob_client.decryptRoomEvent(allocator, room_id, .{ .bytes = bytes });
+        var decrypted = try env.bob_client.decryptRoomEvent(io, allocator, room_id, .{ .bytes = bytes });
         defer decrypted.deinit(allocator);
         const plain = decrypted.event.object.get("content").?.object;
         if (case.target) |target| {
@@ -1459,7 +1469,7 @@ test "endpoints and Client survive allocation failures without leaking" {
         ) !void {
             var flushed = try client.flushOutgoingRequests(s_io, alloc, s_http, s_session, .{});
             flushed.deinit(alloc);
-            if (client.decryptRoomEvent(alloc, room_id, .{ .bytes = "{}" })) |dec| {
+            if (client.decryptRoomEvent(s_io, alloc, room_id, .{ .bytes = "{}" })) |dec| {
                 var owned = dec;
                 owned.deinit(alloc);
             } else |err| {

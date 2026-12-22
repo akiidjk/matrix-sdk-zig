@@ -60,7 +60,7 @@ const Run = struct {
     fn createBy(self: Run, who: *Account, request: rooms.CreateRequest) ![]const u8 {
         var full = request;
         full.room_version = self.version;
-        const out = try rooms.create(who.http, self.a, who.session, full, options);
+        const out = try rooms.create(who.http, self.a, &who.session, full, options);
         if (out != .room_id) return error.RoomActionFailed;
         return out.room_id;
     }
@@ -70,7 +70,7 @@ const Run = struct {
     }
 
     fn join(self: Run, who: *Account, room: []const u8) !void {
-        const out = try rooms.join(who.http, self.a, who.session, .{ .room = room, .via = via }, options);
+        const out = try rooms.join(who.http, self.a, &who.session, .{ .room = room, .via = via }, options);
         if (out != .room_id) return error.JoinFailed;
     }
 
@@ -80,7 +80,7 @@ const Run = struct {
 
     /// Synapse answers a join of a banned user with `M_BAD_STATE` rather than `M_FORBIDDEN`.
     fn expectJoinRefusedWith(self: Run, who: *Account, room: []const u8, errcode: []const u8) !void {
-        try expectRefused(try rooms.join(who.http, self.a, who.session, .{ .room = room, .via = via }, options), 403, errcode);
+        try expectRefused(try rooms.join(who.http, self.a, &who.session, .{ .room = room, .via = via }, options), 403, errcode);
     }
 
     /// What `permissions.check` says from the state `who` has synchronized.
@@ -105,37 +105,37 @@ const Run = struct {
     }
 
     fn knock(self: Run, room: []const u8) !void {
-        const out = try rooms.knock(self.bob.http, self.a, self.bob.session, .{ .room = room, .via = via }, options);
+        const out = try rooms.knock(self.bob.http, self.a, &self.bob.session, .{ .room = room, .via = via }, options);
         if (out != .room_id) return error.KnockFailed;
     }
 
     fn invite(self: Run, room: []const u8) !void {
-        const out = try rooms.invite(self.alice.http, self.a, self.alice.session, .{ .room_id = room, .user_id = bob_id }, options);
+        const out = try rooms.invite(self.alice.http, self.a, &self.alice.session, .{ .room_id = room, .user_id = bob_id }, options);
         if (out != .done) return error.InviteFailed;
     }
 
     fn moderate(self: Run, comptime action: enum { kick, ban, unban }, room: []const u8, reason: ?[]const u8) !void {
-        const out = try @field(rooms, @tagName(action))(self.alice.http, self.a, self.alice.session, .{ .room_id = room, .user_id = bob_id, .reason = reason }, options);
+        const out = try @field(rooms, @tagName(action))(self.alice.http, self.a, &self.alice.session, .{ .room_id = room, .user_id = bob_id, .reason = reason }, options);
         if (out != .done) return error.ModerationFailed;
     }
 
     fn putState(self: Run, who: *Account, room: []const u8, event_type: []const u8, key: []const u8, content: []const u8) !rooms.EventOutcome {
-        return rooms.putState(who.http, self.a, who.session, .{ .room_id = room, .event_type = event_type, .state_key = key, .content = content }, options);
+        return rooms.putState(who.http, self.a, &who.session, .{ .room_id = room, .event_type = event_type, .state_key = key, .content = content }, options);
     }
 
     fn setState(self: Run, room: []const u8, event_type: []const u8, key: []const u8, content: []const u8) !void {
-        if (try self.putState(self.alice, room, event_type, key, content) != .event_id) return error.StateNotSet;
+        if (try self.putState(self.alice, room, event_type, key, content) != .sent) return error.StateNotSet;
     }
 
     fn state(self: Run, room: []const u8, event_type: []const u8, key: []const u8) !Value {
-        const out = try rooms.getState(self.alice.http, self.a, self.alice.session, .{ .room_id = room, .event_type = event_type, .state_key = key }, options);
+        const out = try rooms.getState(self.alice.http, self.a, &self.alice.session, .{ .room_id = room, .event_type = event_type, .state_key = key }, options);
         if (out != .content) return error.StateNotFound;
         return (try matrix.parseJson(self.a, out.content)).value;
     }
 
     /// The member event of `user` as alice sees the room, in the order the server lists them.
     fn member(self: Run, room: []const u8, user: []const u8) !?ce.Member {
-        const out = try rooms.members(self.alice.http, self.a, self.alice.session, .{ .room_id = room }, options);
+        const out = try rooms.members(self.alice.http, self.a, &self.alice.session, .{ .room_id = room }, options);
         if (out != .members) return error.MembersFailed;
         var found: ?ce.Member = null;
         for (out.members.events()) |raw| {
@@ -153,14 +153,14 @@ const Run = struct {
 
     /// The server filters by membership, which must agree with the member events.
     fn expectOnly(self: Run, room: []const u8, kind: rooms.Membership, user: []const u8) !void {
-        const out = try rooms.members(self.alice.http, self.a, self.alice.session, .{ .room_id = room, .membership = kind }, options);
+        const out = try rooms.members(self.alice.http, self.a, &self.alice.session, .{ .room_id = room, .membership = kind }, options);
         if (out != .members) return error.MembersFailed;
         const events = out.members.events();
         try std.testing.expectEqual(1, events.len);
         const parsed = try ce.Member.parse((try events[0].decode(self.a)).value);
         try std.testing.expectEqualStrings(user, parsed.user_id.bytes);
         try std.testing.expectEqualStrings(@tagName(kind), @tagName(parsed.membership));
-        const others = try rooms.members(self.alice.http, self.a, self.alice.session, .{ .room_id = room, .not_membership = kind }, options);
+        const others = try rooms.members(self.alice.http, self.a, &self.alice.session, .{ .room_id = room, .not_membership = kind }, options);
         if (others != .members) return error.MembersFailed;
         for (others.members.events()) |raw| {
             const other = try ce.Member.parse((try raw.decode(self.a)).value);
@@ -200,7 +200,7 @@ const Run = struct {
 
     /// The rooms of a hierarchy page, in server order.
     fn hierarchy(self: Run, who: *Account, request: spaces_api.HierarchyRequest) ![]const []const u8 {
-        const out = try spaces_api.hierarchy(who.http, self.a, who.session, request, .{ .timeout = timeout });
+        const out = try spaces_api.hierarchy(who.http, self.a, &who.session, request, .{ .timeout = timeout });
         if (out != .page) return error.HierarchyFailed;
         try std.testing.expectEqual(null, out.page.next_batch);
         try std.testing.expectEqual(0, out.page.malformed_rooms);
@@ -278,8 +278,8 @@ fn moderation(run: Run) !void {
     // Bob has no power to moderate, alice has. The creator outranks everyone from version 12 on.
     try expectDecision(.denied, try run.predict(bob, room, bob_id, .{ .kick = alice_user }));
     try expectDecision(.denied, try run.predict(bob, room, bob_id, .{ .ban = alice_user }));
-    try expectRefused(try rooms.kick(bob.http, run.a, bob.session, .{ .room_id = room, .user_id = alice_id }, options), 403, "M_FORBIDDEN");
-    try expectRefused(try rooms.ban(bob.http, run.a, bob.session, .{ .room_id = room, .user_id = alice_id }, options), 403, "M_FORBIDDEN");
+    try expectRefused(try rooms.kick(bob.http, run.a, &bob.session, .{ .room_id = room, .user_id = alice_id }, options), 403, "M_FORBIDDEN");
+    try expectRefused(try rooms.ban(bob.http, run.a, &bob.session, .{ .room_id = room, .user_id = alice_id }, options), 403, "M_FORBIDDEN");
     try run.expectMembership(room, alice_id, .join);
     try expectDecision(.allowed, try run.predict(alice, room, alice_id, .{ .kick = bob_user }));
     try expectDecision(.allowed, try run.predict(alice, room, alice_id, .{ .ban = bob_user }));
@@ -307,7 +307,7 @@ fn moderation(run: Run) !void {
     try run.expectJoinRefusedWith(bob, room, "M_BAD_STATE");
     // A banned user cannot be invited either. Synapse reports both refusals as `M_BAD_STATE`.
     try expectDecision(.denied, try run.predict(alice, room, alice_id, .{ .invite = bob_user }));
-    try expectRefused(try rooms.invite(alice.http, run.a, alice.session, .{ .room_id = room, .user_id = bob_id }, options), 403, "M_BAD_STATE");
+    try expectRefused(try rooms.invite(alice.http, run.a, &alice.session, .{ .room_id = room, .user_id = bob_id }, options), 403, "M_BAD_STATE");
     try run.expectMembership(room, bob_id, .ban);
 
     try expectDecision(.allowed, try run.predict(alice, room, alice_id, .{ .unban = bob_user }));
@@ -316,7 +316,7 @@ fn moderation(run: Run) !void {
     try run.syncMember(alice, room, bob_id, .leave);
     // Unbanning does not open an invite-only room, and there is nothing left to unban (`M_BAD_STATE`).
     try expectDecision(.denied, try run.predict(alice, room, alice_id, .{ .unban = bob_user }));
-    try expectRefused(try rooms.unban(alice.http, run.a, alice.session, .{ .room_id = room, .user_id = bob_id }, options), 403, "M_BAD_STATE");
+    try expectRefused(try rooms.unban(alice.http, run.a, &alice.session, .{ .room_id = room, .user_id = bob_id }, options), 403, "M_BAD_STATE");
     try run.expectJoinRefused(bob, room);
     try run.invite(room);
     try run.join(bob, room);
@@ -329,7 +329,7 @@ fn knocking(run: Run) !void {
     const bob = run.bob;
     const bob_user = try matrix.UserId.parse(bob_id);
     const room = try run.create(.{ .name = "Synthetic knock", .preset = .private_chat });
-    try expectRefused(try rooms.knock(bob.http, run.a, bob.session, .{ .room = room, .via = via }, options), 403, "M_FORBIDDEN");
+    try expectRefused(try rooms.knock(bob.http, run.a, &bob.session, .{ .room = room, .via = via }, options), 403, "M_FORBIDDEN");
     try run.setState(room, "m.room.join_rules", "", "{\"join_rule\":\"knock\"}");
     try std.testing.expectEqualStrings("knock", try text(try run.state(room, "m.room.join_rules", ""), "join_rule"));
 
@@ -350,7 +350,7 @@ fn knocking(run: Run) !void {
 
     // Bob can also take the knock back himself.
     try run.knock(room);
-    const retracted = try rooms.leave(bob.http, run.a, bob.session, room, null, options);
+    const retracted = try rooms.leave(bob.http, run.a, &bob.session, room, null, options);
     if (retracted != .done) return error.LeaveFailed;
     try run.expectMembership(room, bob_id, .leave);
 
@@ -384,7 +384,7 @@ fn spaces(run: Run) !void {
     const add_child: permissions.Action = .{ .send_state = .{ .event_type = "m.space.child", .state_key = child } };
     try expectDecision(.denied, try run.predict(run.bob, space, bob_id, add_child));
     try expectRefused(try run.putState(run.bob, space, "m.space.child", child, content), 403, "M_FORBIDDEN");
-    try expectRefused(try rooms.getState(alice.http, run.a, alice.session, .{ .room_id = space, .event_type = "m.space.child", .state_key = "!unknown:matrix.test" }, options), 404, "M_NOT_FOUND");
+    try expectRefused(try rooms.getState(alice.http, run.a, &alice.session, .{ .room_id = space, .event_type = "m.space.child", .state_key = "!unknown:matrix.test" }, options), 404, "M_NOT_FOUND");
 
     const seen = (try run.syncChild(space, child, true)).?;
     try std.testing.expectEqualStrings(child, seen.room_id.bytes);
@@ -433,7 +433,7 @@ fn spaces(run: Run) !void {
         try std.testing.expectEqualStrings(space, found.canonical().?.room_id.bytes);
     }
     // Once bob lists the room, the claim is reciprocal. Both are canonical: the lowest room ID wins.
-    if (try rooms.putState(run.bob.http, run.a, run.bob.session, .{ .room_id = foreign, .event_type = "m.space.child", .state_key = child, .content = content }, options) != .event_id)
+    if (try rooms.putState(run.bob.http, run.a, &run.bob.session, .{ .room_id = foreign, .event_type = "m.space.child", .state_key = child, .content = content }, options) != .sent)
         return error.StateNotSet;
     _ = (try run.syncChild(foreign, child, true)).?;
     {
@@ -481,7 +481,7 @@ fn restricted(run: Run) !void {
     try std.testing.expectEqualStrings(alice_id, joined.join_authorised_via.?.bytes);
 
     for ([_][]const u8{ child, space }) |room| {
-        const left = try rooms.leave(run.bob.http, run.a, run.bob.session, room, null, options);
+        const left = try rooms.leave(run.bob.http, run.a, &run.bob.session, room, null, options);
         if (left != .done) return error.LeaveFailed;
     }
     try run.expectJoinRefused(run.bob, child);
@@ -506,7 +506,7 @@ fn creatorPower(run: Run) !void {
     const levels = try ce.PowerLevels.parse(event.value, ce.RoomVersion.parse(run.version));
     try std.testing.expectEqual(100, levels.userLevel(bob_id));
     try expectDecision(if (v12) .allowed else .denied, try run.predict(run.alice, room, alice_id, .{ .kick = target }));
-    const result = try rooms.kick(run.alice.http, run.a, run.alice.session, .{ .room_id = room, .user_id = bob_id }, options);
+    const result = try rooms.kick(run.alice.http, run.a, &run.alice.session, .{ .room_id = room, .user_id = bob_id }, options);
     if (v12) {
         try std.testing.expect(result == .done);
     } else {
@@ -518,7 +518,7 @@ fn pagedHierarchy(run: Run, space: []const u8, expected: []const []const u8) !vo
     var request: spaces_api.HierarchyRequest = .{ .room_id = space, .limit = 2 };
     var seen: usize = 0;
     for (0..expected.len + 1) |page_index| {
-        const out = try spaces_api.hierarchy(run.alice.http, run.a, run.alice.session, request, .{ .timeout = timeout });
+        const out = try spaces_api.hierarchy(run.alice.http, run.a, &run.alice.session, request, .{ .timeout = timeout });
         if (out != .page) return error.HierarchyFailed;
         try std.testing.expectEqual(0, out.page.malformed_rooms);
         try std.testing.expect(out.page.rooms.len <= 2);

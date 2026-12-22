@@ -77,8 +77,8 @@ pub fn freeSecret(allocator: std.mem.Allocator, secret: []u8) void {
 /// Creates a random backup key, in unpadded base64. Release it with `freeSecret`.
 pub fn createKey(allocator: std.mem.Allocator) MachineError![]u8 {
     var out: c.Bytes = undefined;
-    try Machine.check(c.matrix_crypto_backup_key_create(&out, null));
-    return Machine.copyBytes(allocator, &out);
+    try c.check(c.matrix_crypto_backup_key_create(&out, null));
+    return c.copyBytes(allocator, &out);
 }
 
 /// A key of the account's secret storage, together with its public description.
@@ -93,20 +93,20 @@ pub const RecoveryKey = struct {
     pub fn create(allocator: std.mem.Allocator) MachineError!RecoveryKey {
         var secret: c.Bytes = undefined;
         var out: c.Bytes = undefined;
-        try Machine.check(c.matrix_crypto_secret_storage_key_create(&secret, &out, null));
-        defer Machine.freeBytes(&secret);
+        try c.check(c.matrix_crypto_secret_storage_key_create(&secret, &out, null));
+        defer c.freeBytes(&secret);
         const doc = try parse(struct { key_id: []const u8, content: std.json.Value }, allocator, &out);
         defer doc.deinit();
         const content = try std.json.Stringify.valueAlloc(allocator, doc.value.content, .{});
         defer allocator.free(content);
-        return dupe(allocator, Machine.bytes(secret), doc.value.key_id, content);
+        return dupe(allocator, c.slice(secret), doc.value.key_id, content);
     }
 
     /// Returns `error.CryptoError` if `recovery_key` is not the described key, and
     /// `error.InvalidArgument` if it is not a recovery key at all. A description without a MAC
     /// accepts every well-formed key. Passphrases are not supported.
     pub fn open(allocator: std.mem.Allocator, recovery_key: []const u8, key_id: []const u8, content_json: []const u8) MachineError!RecoveryKey {
-        try Machine.check(c.matrix_crypto_secret_storage_key_check(input(recovery_key), input(key_id), input(content_json), null));
+        try c.check(c.matrix_crypto_secret_storage_key_check(input(recovery_key), input(key_id), input(content_json), null));
         return dupe(allocator, recovery_key, key_id, content_json);
     }
 
@@ -131,8 +131,8 @@ pub const RecoveryKey = struct {
     /// Returns the content of the account data event `name`.
     pub fn encrypt(self: *const RecoveryKey, allocator: std.mem.Allocator, name: []const u8, secret: []const u8) MachineError![]u8 {
         var out: c.Bytes = undefined;
-        try Machine.check(c.matrix_crypto_secret_encrypt(input(self.recovery_key), input(self.key_id), input(self.content_json), input(name), input(secret), &out, null));
-        return Machine.copyBytes(allocator, &out);
+        try c.check(c.matrix_crypto_secret_encrypt(input(self.recovery_key), input(self.key_id), input(self.content_json), input(name), input(secret), &out, null));
+        return c.copyBytes(allocator, &out);
     }
 
     /// Returns `error.CryptoError` for a wrong MAC and `error.InvalidState` if the secret is not
@@ -141,8 +141,8 @@ pub const RecoveryKey = struct {
     /// `Machine.importCrossSigning` do. Release the result with `freeSecret`.
     pub fn decrypt(self: *const RecoveryKey, allocator: std.mem.Allocator, name: []const u8, secret_json: []const u8) MachineError![]u8 {
         var out: c.Bytes = undefined;
-        try Machine.check(c.matrix_crypto_secret_decrypt(input(self.recovery_key), input(self.key_id), input(self.content_json), input(name), input(secret_json), &out, null));
-        return Machine.copyBytes(allocator, &out);
+        try c.check(c.matrix_crypto_secret_decrypt(input(self.recovery_key), input(self.key_id), input(self.content_json), input(name), input(secret_json), &out, null));
+        return c.copyBytes(allocator, &out);
     }
 
     /// Never prints the key. `{any}` bypasses this and prints it.
@@ -162,31 +162,31 @@ pub const RecoveryKey = struct {
 /// Returns the signed `info_json` of a new backup version for `key`.
 pub fn backupInfo(machine: *Machine, allocator: std.mem.Allocator, key: []const u8) MachineError![]u8 {
     var out: c.Bytes = undefined;
-    try Machine.check(c.matrix_crypto_machine_backup_info(machine.handle(), input(key), &out, null));
-    return Machine.copyBytes(allocator, &out);
+    try c.check(c.matrix_crypto_machine_backup_info(c.handle(machine), input(key), &out, null));
+    return c.copyBytes(allocator, &out);
 }
 
 /// Checks the signatures of `info_json`. Returns `error.InvalidArgument` for other algorithms.
 pub fn verifyBackup(machine: *Machine, info_json: []const u8) Machine.Error!Verification {
     var out: c.Bytes = undefined;
-    try Machine.check(c.matrix_crypto_machine_verify_backup(machine.handle(), input(info_json), &out, null));
+    try c.check(c.matrix_crypto_machine_verify_backup(c.handle(machine), input(info_json), &out, null));
     return parseFixed(Verification, &out);
 }
 
 /// Stores `key` and backs up room keys to `version` from now on, also after the store is opened
 /// again. Returns `error.InvalidState` if the key does not belong to `info_json`.
 pub fn enableBackup(machine: *Machine, info_json: []const u8, version: []const u8, key: []const u8) Machine.Error!void {
-    return Machine.check(c.matrix_crypto_machine_enable_backup(machine.handle(), input(info_json), input(version), input(key), null));
+    return c.check(c.matrix_crypto_machine_enable_backup(c.handle(machine), input(info_json), input(version), input(key), null));
 }
 
 /// Stops the backup on this device. The room keys on the server stay.
 pub fn disableBackup(machine: *Machine) Machine.Error!void {
-    return Machine.check(c.matrix_crypto_machine_disable_backup(machine.handle(), null));
+    return c.check(c.matrix_crypto_machine_disable_backup(c.handle(machine), null));
 }
 
 pub fn backupStatus(machine: *Machine, allocator: std.mem.Allocator) MachineError!std.json.Parsed(Status) {
     var out: c.Bytes = undefined;
-    try Machine.check(c.matrix_crypto_machine_backup_status(machine.handle(), &out, null));
+    try c.check(c.matrix_crypto_machine_backup_status(c.handle(machine), &out, null));
     return parse(Status, allocator, &out);
 }
 
@@ -195,23 +195,23 @@ pub fn backupStatus(machine: *Machine, allocator: std.mem.Allocator) MachineErro
 pub fn importBackup(machine: *Machine, room_id: ?[]const u8, keys_json: []const u8) Machine.Error!ImportResult {
     if (room_id) |id| if (id.len == 0) return error.InvalidArgument;
     var out: c.Bytes = undefined;
-    try Machine.check(c.matrix_crypto_machine_import_backup(machine.handle(), input(room_id orelse ""), input(keys_json), &out, null));
+    try c.check(c.matrix_crypto_machine_import_backup(c.handle(machine), input(room_id orelse ""), input(keys_json), &out, null));
     return parseFixed(ImportResult, &out);
 }
 
 /// Null if the machine does not hold the secret. Release the result with `freeSecret`.
 pub fn exportSecret(machine: *Machine, allocator: std.mem.Allocator, secret: Secret) MachineError!?[]u8 {
     var out: c.Bytes = undefined;
-    try Machine.check(c.matrix_crypto_machine_export_secret(machine.handle(), input(secret.name()), &out, null));
+    try c.check(c.matrix_crypto_machine_export_secret(c.handle(machine), input(secret.name()), &out, null));
     if (out.len == 0) return null;
-    return try Machine.copyBytes(allocator, &out);
+    return try c.copyBytes(allocator, &out);
 }
 
 /// Imports our private cross-signing keys and verifies our identity. Returns `error.InvalidState`
 /// if no identity is known, so query our own keys first, or if a key does not belong to it.
 pub fn importCrossSigning(machine: *Machine, keys: CrossSigningKeys) Machine.Error!void {
-    return Machine.check(c.matrix_crypto_machine_import_cross_signing(
-        machine.handle(),
+    return c.check(c.matrix_crypto_machine_import_cross_signing(
+        c.handle(machine),
         input(keys.master),
         input(keys.self_signing),
         input(keys.user_signing),
@@ -224,20 +224,20 @@ pub fn importCrossSigning(machine: *Machine, keys: CrossSigningKeys) Machine.Err
 pub fn exportRoomKeys(machine: *Machine, allocator: std.mem.Allocator, room_id: ?[]const u8, passphrase: []const u8, rounds: u32) MachineError![]u8 {
     if (room_id) |id| if (id.len == 0) return error.InvalidArgument;
     var out: c.Bytes = undefined;
-    try Machine.check(c.matrix_crypto_machine_export_room_keys(machine.handle(), input(room_id orelse ""), input(passphrase), rounds, &out, null));
-    return Machine.copyBytes(allocator, &out);
+    try c.check(c.matrix_crypto_machine_export_room_keys(c.handle(machine), input(room_id orelse ""), input(passphrase), rounds, &out, null));
+    return c.copyBytes(allocator, &out);
 }
 
 /// Returns `error.CryptoError` for a wrong passphrase or a changed file.
 pub fn importRoomKeys(machine: *Machine, file: []const u8, passphrase: []const u8) Machine.Error!ImportResult {
     var out: c.Bytes = undefined;
-    try Machine.check(c.matrix_crypto_machine_import_room_keys(machine.handle(), input(file), input(passphrase), &out, null));
+    try c.check(c.matrix_crypto_machine_import_room_keys(c.handle(machine), input(file), input(passphrase), &out, null));
     return parseFixed(ImportResult, &out);
 }
 
 fn parse(comptime T: type, allocator: std.mem.Allocator, out: *c.Bytes) MachineError!std.json.Parsed(T) {
-    defer Machine.freeBytes(out);
-    return std.json.parseFromSlice(T, allocator, Machine.bytes(out.*), .{ .allocate = .alloc_always }) catch |err| switch (err) {
+    defer c.freeBytes(out);
+    return std.json.parseFromSlice(T, allocator, c.slice(out.*), .{ .allocate = .alloc_always }) catch |err| switch (err) {
         error.OutOfMemory => error.OutOfMemory,
         else => error.InvalidBackendOutput,
     };
@@ -245,10 +245,10 @@ fn parse(comptime T: type, allocator: std.mem.Allocator, out: *c.Bytes) MachineE
 
 /// Parses a small object without strings.
 fn parseFixed(comptime T: type, out: *c.Bytes) Machine.Error!T {
-    defer Machine.freeBytes(out);
+    defer c.freeBytes(out);
     var buffer: [512]u8 = undefined;
     var fixed: std.heap.FixedBufferAllocator = .init(&buffer);
-    return std.json.parseFromSliceLeaky(T, fixed.allocator(), Machine.bytes(out.*), .{}) catch error.InvalidBackendOutput;
+    return std.json.parseFromSliceLeaky(T, fixed.allocator(), c.slice(out.*), .{}) catch error.InvalidBackendOutput;
 }
 
 pub const Failure = union(enum) {

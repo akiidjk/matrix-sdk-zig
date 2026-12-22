@@ -22,7 +22,7 @@ test "parsePage keeps events undecoded, so a hostile one does not hide the other
     const doc = try messages.parsePage(std.testing.allocator, "{\"start\":\"s\",\"chunk\":[" ++ deep ++ ",{\"type\":1},{\"type\":\"ok\",\"content\":{}}],\"extra\":{}}");
     defer doc.deinit();
     const page = doc.value;
-    try std.testing.expectEqualStrings("s", page.start.bytes);
+    try std.testing.expectEqualStrings("s", page.start);
     try std.testing.expect(page.end == null);
     try std.testing.expectEqual(0, page.state.len);
     try std.testing.expectEqual(3, page.chunk.len);
@@ -115,12 +115,12 @@ test "get encodes its query and the outcome owns the page" {
     try fixture.init();
     defer fixture.deinit();
 
-    var first = try messages.get(&fixture.client, allocator, fixture.session, request, .{});
+    var first = try messages.get(&fixture.client, allocator, &fixture.session, request, .{});
     defer first.deinit(allocator);
     try std.testing.expectEqualStrings(path ++ "?dir=b&from=t1", fixture.server.lastTarget());
 
     try fixture.usePath("/base");
-    var second = try messages.get(&fixture.client, allocator, fixture.session, .{
+    var second = try messages.get(&fixture.client, allocator, &fixture.session, .{
         .room_id = request.room_id,
         .from = "t&1",
         .dir = .forward,
@@ -132,8 +132,8 @@ test "get encodes its query and the outcome owns the page" {
     try std.testing.expectEqualStrings("/base" ++ path ++ "?dir=f&from=t%261&to=s%3D2&limit=50&filter=%7B%22a%22%3A%22%26%22%7D", fixture.server.lastTarget());
 
     const page = first.received.page();
-    try std.testing.expectEqualStrings("t1", page.start.bytes);
-    try std.testing.expectEqualStrings("t0", page.end.?.bytes);
+    try std.testing.expectEqualStrings("t1", page.start);
+    try std.testing.expectEqualStrings("t0", page.end.?);
     try std.testing.expectEqual(3, page.chunk.len);
     try std.testing.expectEqual(1, page.state.len);
     var event = try page.chunk[0].decode(allocator);
@@ -159,7 +159,7 @@ test "get classifies failures after one attempt" {
         .{ .path = "", .options = .{ .max_body_bytes = 100 }, .expected = .response_too_large },
     }, 1..) |case, count| {
         try fixture.usePath(case.path);
-        var outcome = try messages.get(&fixture.client, allocator, fixture.session, request, case.options);
+        var outcome = try messages.get(&fixture.client, allocator, &fixture.session, request, case.options);
         defer outcome.deinit(allocator);
         try std.testing.expectEqual(case.expected, std.meta.activeTag(outcome.failed));
         switch (outcome.failed) {
@@ -178,7 +178,7 @@ test "get classifies failures after one attempt" {
 
     var revoked = try fixture.newSession("", "revoked");
     defer revoked.deinit(allocator);
-    var outcome = try messages.get(&fixture.client, allocator, revoked, request, .{});
+    var outcome = try messages.get(&fixture.client, allocator, &revoked, request, .{});
     defer outcome.deinit(allocator);
     try std.testing.expectEqualStrings("M_UNKNOWN_TOKEN", outcome.failed.matrix_error.value.errcode);
 }
@@ -195,7 +195,7 @@ test "get refuses invalid requests and sessions before connecting" {
     cases[2].to = "";
     cases[3].filter = "";
     for (cases) |invalid| {
-        var outcome = try messages.get(&fixture.client, allocator, fixture.session, invalid, .{});
+        var outcome = try messages.get(&fixture.client, allocator, &fixture.session, invalid, .{});
         defer outcome.deinit(allocator);
         try std.testing.expect(outcome.failed == .invalid_request);
     }
@@ -203,13 +203,13 @@ test "get refuses invalid requests and sessions before connecting" {
     var session = fixture.session;
     var insecure = "http://example.org".*;
     session.base_url = &insecure;
-    var outcome = try messages.get(&fixture.client, allocator, session, request, .{});
+    var outcome = try messages.get(&fixture.client, allocator, &session, request, .{});
     defer outcome.deinit(allocator);
     try std.testing.expect(outcome.failed == .insecure_base_url);
     session = fixture.session;
     var bad_token = "a\r\nb".*;
     session.access_token = &bad_token;
-    var bad = try messages.get(&fixture.client, allocator, session, request, .{});
+    var bad = try messages.get(&fixture.client, allocator, &session, request, .{});
     defer bad.deinit(allocator);
     try std.testing.expect(bad.failed == .invalid_access_token);
     try std.testing.expectEqual(0, fixture.server.accepted.load(.acquire));
@@ -221,7 +221,7 @@ test "get retries only when asked" {
     try fixture.init();
     defer fixture.deinit();
     try fixture.usePath("/retry");
-    var outcome = try messages.get(&fixture.client, allocator, fixture.session, request, .{ .retry = .{ .max_retries = 1, .initial_delay_ms = 0 } });
+    var outcome = try messages.get(&fixture.client, allocator, &fixture.session, request, .{ .retry = .{ .max_retries = 1, .initial_delay_ms = 0 } });
     defer outcome.deinit(allocator);
     try std.testing.expect(outcome == .received);
     try std.testing.expectEqual(2, fixture.server.requests.load(.acquire));
@@ -234,14 +234,14 @@ test "get honors its deadline and cancellation" {
     defer fixture.deinit();
     try fixture.usePath("/stall");
 
-    var outcome = try messages.get(&fixture.client, allocator, fixture.session, request, .{
+    var outcome = try messages.get(&fixture.client, allocator, &fixture.session, request, .{
         .timeout = .{ .duration = .{ .raw = .fromMilliseconds(150), .clock = .awake } },
     });
     defer outcome.deinit(allocator);
     try std.testing.expectEqual(.timeout, outcome.failed.transport);
     try fixture.server.releaseStall();
 
-    var future = try std.testing.io.concurrent(messages.get, .{ &fixture.client, allocator, fixture.session, request, messages.Options{} });
+    var future = try std.testing.io.concurrent(messages.get, .{ &fixture.client, allocator, &fixture.session, request, messages.Options{} });
     try fixture.server.expectCanceledAfterStall(&future, allocator);
     try fixture.server.releaseStall();
 }
@@ -254,7 +254,7 @@ test "get cleans up after every allocation failure" {
         try fixture.usePath(prefix);
         try oom.sweep(struct {
             fn run(allocator: std.mem.Allocator, target: *Fixture) !void {
-                var outcome = try messages.get(&target.client, allocator, target.session, request, .{});
+                var outcome = try messages.get(&target.client, allocator, &target.session, request, .{});
                 outcome.deinit(allocator);
             }
         }.run, .{&fixture});

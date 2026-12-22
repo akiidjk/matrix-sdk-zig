@@ -189,11 +189,11 @@ pub const CrossSigningUploads = struct {
 
 pub fn crossSigningStatus(machine: *Machine) Machine.Error!CrossSigningStatus {
     var out: c.Bytes = undefined;
-    try Machine.check(c.matrix_crypto_machine_cross_signing_status(machine.handle(), &out, null));
-    defer Machine.freeBytes(&out);
+    try c.check(c.matrix_crypto_machine_cross_signing_status(c.handle(machine), &out, null));
+    defer c.freeBytes(&out);
     var buffer: [512]u8 = undefined;
     var fixed: std.heap.FixedBufferAllocator = .init(&buffer);
-    return std.json.parseFromSliceLeaky(CrossSigningStatus, fixed.allocator(), Machine.bytes(out), .{}) catch error.InvalidBackendOutput;
+    return std.json.parseFromSliceLeaky(CrossSigningStatus, fixed.allocator(), c.slice(out), .{}) catch error.InvalidBackendOutput;
 }
 
 /// Prepares the uploads of `Client.bootstrapCrossSigning`. Returns `error.InvalidState` while the
@@ -202,21 +202,21 @@ pub fn crossSigningStatus(machine: *Machine) Machine.Error!CrossSigningStatus {
 /// until then, repeated calls return the same keys and `signature_upload` is null.
 pub fn prepareCrossSigning(machine: *Machine, allocator: std.mem.Allocator, reset: bool) MachineError!std.json.Parsed(CrossSigningUploads) {
     var out: c.Bytes = undefined;
-    try Machine.check(c.matrix_crypto_machine_bootstrap_cross_signing(machine.handle(), @intFromBool(reset), &out, null));
+    try c.check(c.matrix_crypto_machine_bootstrap_cross_signing(c.handle(machine), @intFromBool(reset), &out, null));
     return parse(CrossSigningUploads, allocator, &out);
 }
 
 /// `.value` is null when no cross-signing identity is known for the user.
 pub fn userIdentity(machine: *Machine, allocator: std.mem.Allocator, user_id: []const u8) MachineError!std.json.Parsed(?UserIdentity) {
     var out: c.Bytes = undefined;
-    try Machine.check(c.matrix_crypto_machine_user_identity(machine.handle(), input(user_id), &out, null));
+    try c.check(c.matrix_crypto_machine_user_identity(c.handle(machine), input(user_id), &out, null));
     return parse(?UserIdentity, allocator, &out);
 }
 
 /// Known devices of a user. A device removed by a key query is absent.
 pub fn userDevices(machine: *Machine, allocator: std.mem.Allocator, user_id: []const u8) MachineError!std.json.Parsed([]const Device) {
     var out: c.Bytes = undefined;
-    try Machine.check(c.matrix_crypto_machine_user_devices(machine.handle(), input(user_id), &out, null));
+    try c.check(c.matrix_crypto_machine_user_devices(c.handle(machine), input(user_id), &out, null));
     return parse([]const Device, allocator, &out);
 }
 
@@ -224,16 +224,16 @@ pub fn userDevices(machine: *Machine, allocator: std.mem.Allocator, user_id: []c
 /// holds the self-signing key. Other values do not revoke published signatures.
 pub fn setDeviceTrust(machine: *Machine, allocator: std.mem.Allocator, user_id: []const u8, device_id: []const u8, trust: LocalTrust) MachineError![]u8 {
     var out: c.Bytes = undefined;
-    try Machine.check(c.matrix_crypto_machine_set_device_trust(machine.handle(), input(user_id), input(device_id), @backingInt(trust), &out, null));
-    return Machine.copyBytes(allocator, &out);
+    try c.check(c.matrix_crypto_machine_set_device_trust(c.handle(machine), input(user_id), input(device_id), @backingInt(trust), &out, null));
+    return c.copyBytes(allocator, &out);
 }
 
 /// Returns `requests_json`. After `.verify`, another user counts as verified once the signature is
 /// uploaded and a key query returns it.
 pub fn setUserTrust(machine: *Machine, allocator: std.mem.Allocator, user_id: []const u8, trust: UserTrust) MachineError![]u8 {
     var out: c.Bytes = undefined;
-    try Machine.check(c.matrix_crypto_machine_set_user_trust(machine.handle(), input(user_id), @backingInt(trust), &out, null));
-    return Machine.copyBytes(allocator, &out);
+    try c.check(c.matrix_crypto_machine_set_user_trust(c.handle(machine), input(user_id), @backingInt(trust), &out, null));
+    return c.copyBytes(allocator, &out);
 }
 
 /// Requests to-device SAS verification of one device, or of all our other cross-signed devices
@@ -242,7 +242,7 @@ pub fn setUserTrust(machine: *Machine, allocator: std.mem.Allocator, user_id: []
 pub fn requestVerification(machine: *Machine, allocator: std.mem.Allocator, user_id: []const u8, device_id: ?[]const u8) MachineError!Request {
     if (device_id) |id| if (id.len == 0) return error.InvalidArgument;
     var out: c.Bytes = undefined;
-    try Machine.check(c.matrix_crypto_machine_request_verification(machine.handle(), input(user_id), input(device_id orelse ""), &out, null));
+    try c.check(c.matrix_crypto_machine_request_verification(c.handle(machine), input(user_id), input(device_id orelse ""), &out, null));
     const parsed = try parse(struct { flow_id: []const u8, requests: std.json.Value }, allocator, &out);
     defer parsed.deinit();
     const flow_id = try allocator.dupe(u8, parsed.value.flow_id);
@@ -253,39 +253,39 @@ pub fn requestVerification(machine: *Machine, allocator: std.mem.Allocator, user
 /// Content of the `m.room.message` that requests in-room verification of another user.
 pub fn roomVerificationContent(machine: *Machine, allocator: std.mem.Allocator, user_id: []const u8) MachineError![]u8 {
     var out: c.Bytes = undefined;
-    try Machine.check(c.matrix_crypto_machine_room_verification_content(machine.handle(), input(user_id), &out, null));
-    return Machine.copyBytes(allocator, &out);
+    try c.check(c.matrix_crypto_machine_room_verification_content(c.handle(machine), input(user_id), &out, null));
+    return c.copyBytes(allocator, &out);
 }
 
 /// Registers a sent in-room request. `event_id` becomes the flow ID.
 pub fn requestRoomVerification(machine: *Machine, user_id: []const u8, room_id: []const u8, event_id: []const u8) Machine.Error!void {
-    return Machine.check(c.matrix_crypto_machine_request_room_verification(machine.handle(), input(user_id), input(room_id), input(event_id), null));
+    return c.check(c.matrix_crypto_machine_request_room_verification(c.handle(machine), input(user_id), input(room_id), input(event_id), null));
 }
 
 /// Takes a decrypted message-like event. Ignores unrelated events, requests older than ten
 /// minutes, and requests from devices without known keys.
 pub fn receiveRoomVerificationEvent(machine: *Machine, room_id: []const u8, event_json: []const u8) Machine.Error!void {
-    return Machine.check(c.matrix_crypto_machine_receive_room_verification_event(machine.handle(), input(room_id), input(event_json), null));
+    return c.check(c.matrix_crypto_machine_receive_room_verification_event(c.handle(machine), input(room_id), input(event_json), null));
 }
 
 /// `.value` is null for an unknown flow. Processing sync changes drops finished flows, so read
 /// their result before the next sync.
 pub fn verificationState(machine: *Machine, allocator: std.mem.Allocator, user_id: []const u8, flow_id: []const u8) MachineError!std.json.Parsed(?State) {
     var out: c.Bytes = undefined;
-    try Machine.check(c.matrix_crypto_machine_verification(machine.handle(), input(user_id), input(flow_id), &out, null));
+    try c.check(c.matrix_crypto_machine_verification(c.handle(machine), input(user_id), input(flow_id), &out, null));
     return parse(?State, allocator, &out);
 }
 
 /// Returns `requests_json`, or `error.InvalidState` when the phase does not allow the action.
 pub fn verificationAction(machine: *Machine, allocator: std.mem.Allocator, user_id: []const u8, flow_id: []const u8, action: Action) MachineError![]u8 {
     var out: c.Bytes = undefined;
-    try Machine.check(c.matrix_crypto_machine_verification_action(machine.handle(), input(user_id), input(flow_id), @backingInt(action), &out, null));
-    return Machine.copyBytes(allocator, &out);
+    try c.check(c.matrix_crypto_machine_verification_action(c.handle(machine), input(user_id), input(flow_id), @backingInt(action), &out, null));
+    return c.copyBytes(allocator, &out);
 }
 
 fn parse(comptime T: type, allocator: std.mem.Allocator, out: *c.Bytes) MachineError!std.json.Parsed(T) {
-    defer Machine.freeBytes(out);
-    return std.json.parseFromSlice(T, allocator, Machine.bytes(out.*), .{
+    defer c.freeBytes(out);
+    return std.json.parseFromSlice(T, allocator, c.slice(out.*), .{
         .allocate = .alloc_always,
         .ignore_unknown_fields = true,
     }) catch |err| switch (err) {

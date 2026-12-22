@@ -50,7 +50,7 @@ fn runScenario(io: std.Io, alice: *Account, bob: *Account) !void {
 
     // Create an encrypted room inviting Bob.
     const room_id = blk: {
-        var created = try matrix.rooms.create(alice.http, gpa, alice.session, .{
+        var created = try matrix.rooms.create(alice.http, gpa, &alice.session, .{
             .preset = .private_chat,
             .invite = &.{"@bob:matrix.test"},
             .initial_state = &.{matrix.rooms.encryption_state},
@@ -63,7 +63,7 @@ fn runScenario(io: std.Io, alice: *Account, bob: *Account) !void {
 
     try bob.syncUntilMembership(io, room_id, .invite);
     {
-        var joined = try matrix.rooms.join(bob.http, gpa, bob.session, .{ .room = room_id }, .{ .timeout = timeout });
+        var joined = try matrix.rooms.join(bob.http, gpa, &bob.session, .{ .room = room_id }, .{ .timeout = timeout });
         defer joined.deinit(gpa);
         if (joined != .room_id) return error.JoinRoomFailed;
     }
@@ -254,7 +254,7 @@ fn runScenario(io: std.Io, alice: *Account, bob: *Account) !void {
 
     // --- 3. Key Rotation: Bob leaves, Alice sends message 2 (new session_id), Bob rejoins ---
     {
-        var left = try matrix.rooms.leave(bob.http, gpa, bob.session, room_id, null, .{ .timeout = timeout });
+        var left = try matrix.rooms.leave(bob.http, gpa, &bob.session, room_id, null, .{ .timeout = timeout });
         defer left.deinit(gpa);
         if (left != .done) return error.LeaveRoomFailed;
     }
@@ -281,7 +281,7 @@ fn runScenario(io: std.Io, alice: *Account, bob: *Account) !void {
     if (std.mem.eql(u8, session_1, session_2)) return error.SessionNotRotatedOnLeave;
 
     // Bob cannot decrypt message 2 sent while he had left.
-    if (bob.crypto_client.decryptRoomEvent(gpa, room_id, .{ .bytes = msg2_raw })) |dec| {
+    if (bob.crypto_client.decryptRoomEvent(io, gpa, room_id, .{ .bytes = msg2_raw })) |dec| {
         var owned = dec;
         owned.deinit(gpa);
         return error.LeftMemberDecryptedRotatedMessage;
@@ -291,7 +291,7 @@ fn runScenario(io: std.Io, alice: *Account, bob: *Account) !void {
 
     // Re-invite Bob and let him rejoin.
     {
-        var inv = try matrix.rooms.invite(alice.http, gpa, alice.session, .{
+        var inv = try matrix.rooms.invite(alice.http, gpa, &alice.session, .{
             .room_id = room_id,
             .user_id = "@bob:matrix.test",
         }, .{ .timeout = timeout });
@@ -300,7 +300,7 @@ fn runScenario(io: std.Io, alice: *Account, bob: *Account) !void {
     }
     try bob.syncUntilMembership(io, room_id, .invite);
     {
-        var joined = try matrix.rooms.join(bob.http, gpa, bob.session, .{ .room = room_id }, .{ .timeout = timeout });
+        var joined = try matrix.rooms.join(bob.http, gpa, &bob.session, .{ .room = room_id }, .{ .timeout = timeout });
         defer joined.deinit(gpa);
         if (joined != .room_id) return error.RejoinFailed;
     }
@@ -326,7 +326,7 @@ fn runScenario(io: std.Io, alice: *Account, bob: *Account) !void {
     try bob.expectDecrypted(room_id, bob_msg3_raw, "m.text", "welcome back after rotation", "@alice:matrix.test");
 
     // Still must NOT decrypt message 2 (sent while left) even after receiving the rejoined session key!
-    if (bob.crypto_client.decryptRoomEvent(gpa, room_id, .{ .bytes = msg2_raw })) |dec| {
+    if (bob.crypto_client.decryptRoomEvent(io, gpa, room_id, .{ .bytes = msg2_raw })) |dec| {
         var owned = dec;
         owned.deinit(gpa);
         return error.RejoinedMemberDecryptedPriorSessionMessage;
@@ -464,7 +464,7 @@ const Account = struct {
 
     fn refresh(self: *Account) !void {
         var outcome = try self.session.refresh(self.http, self.gpa, .{ .timeout = timeout });
-        defer outcome.deinit();
+        defer outcome.deinit(self.gpa);
         if (outcome != .refreshed) return error.RefreshFailed;
     }
 
@@ -534,7 +534,7 @@ const Account = struct {
         expected_body: []const u8,
         expected_sender: []const u8,
     ) !void {
-        var decrypted = try self.crypto_client.decryptRoomEvent(self.gpa, room_id, .{ .bytes = raw_bytes });
+        var decrypted = try self.crypto_client.decryptRoomEvent(self.http.client.io, self.gpa, room_id, .{ .bytes = raw_bytes });
         defer decrypted.deinit(self.gpa);
         const event_type = decrypted.event.object.get("type") orelse return error.MissingType;
         if (event_type != .string or !std.mem.eql(u8, event_type.string, "m.room.message")) return error.UnexpectedEventType;
@@ -550,7 +550,7 @@ const Account = struct {
 
     fn logout(self: *Account) !void {
         var outcome = try self.session.logout(self.http, self.gpa, .{ .timeout = timeout });
-        defer outcome.deinit();
+        defer outcome.deinit(self.gpa);
         if (outcome != .logged_out) return error.LogoutFailed;
     }
 };

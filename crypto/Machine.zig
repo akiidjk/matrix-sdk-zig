@@ -69,7 +69,7 @@ pub const Machine = opaque {
 
     pub fn openMemory(user_id: []const u8, device_id: []const u8) Error!*Machine {
         var opened: ?*c.Machine = undefined;
-        try check(c.matrix_crypto_machine_open_memory(input(user_id), input(device_id), &opened, null));
+        try c.check(c.matrix_crypto_machine_open_memory(input(user_id), input(device_id), &opened, null));
         return @ptrCast(opened orelse return error.InvalidBackendOutput);
     }
 
@@ -83,20 +83,20 @@ pub const Machine = opaque {
             if (value.len == 0) return error.InvalidArgument;
             break :blk input(value);
         } else .{ .ptr = null, .len = 0 };
-        try check(c.matrix_crypto_machine_open_sqlite(input(path), secret, input(user_id), input(device_id), &opened, null));
+        try c.check(c.matrix_crypto_machine_open_sqlite(input(path), secret, input(user_id), input(device_id), &opened, null));
         return @ptrCast(opened orelse return error.InvalidBackendOutput);
     }
 
     /// Consumes the machine even on failure.
     pub fn deinit(self: *Machine) Error!void {
-        return check(c.matrix_crypto_machine_free(self.handle()));
+        return c.check(c.matrix_crypto_machine_free(c.handle(self)));
     }
 
     pub fn account(self: *Machine, allocator: std.mem.Allocator) (Error || std.mem.Allocator.Error)!Account {
         var out: c.Bytes = undefined;
-        try check(c.matrix_crypto_machine_account(self.handle(), &out, null));
-        defer freeBytes(&out);
-        const parsed = std.json.parseFromSlice(Account, allocator, bytes(out), .{}) catch |err| switch (err) {
+        try c.check(c.matrix_crypto_machine_account(c.handle(self), &out, null));
+        defer c.freeBytes(&out);
+        const parsed = std.json.parseFromSlice(Account, allocator, c.slice(out), .{}) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             else => return error.InvalidBackendOutput,
         };
@@ -109,9 +109,9 @@ pub const Machine = opaque {
 
     pub fn identityKeys(self: *Machine, allocator: std.mem.Allocator) (Error || std.mem.Allocator.Error)!IdentityKeys {
         var out: c.Bytes = undefined;
-        try check(c.matrix_crypto_machine_identity_keys(self.handle(), &out, null));
-        defer freeBytes(&out);
-        const parsed = std.json.parseFromSlice(IdentityKeys, allocator, bytes(out), .{}) catch |err| switch (err) {
+        try c.check(c.matrix_crypto_machine_identity_keys(c.handle(self), &out, null));
+        defer c.freeBytes(&out);
+        const parsed = std.json.parseFromSlice(IdentityKeys, allocator, c.slice(out), .{}) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             else => return error.InvalidBackendOutput,
         };
@@ -124,8 +124,8 @@ pub const Machine = opaque {
 
     pub fn receiveSyncChanges(self: *Machine, allocator: std.mem.Allocator, changes: SyncChanges) (Error || std.mem.Allocator.Error)![]u8 {
         var out: c.Bytes = undefined;
-        try check(c.matrix_crypto_machine_receive_sync_changes(
-            self.handle(),
+        try c.check(c.matrix_crypto_machine_receive_sync_changes(
+            c.handle(self),
             input(changes.to_device_json),
             input(changes.changed_users_json),
             input(changes.left_users_json),
@@ -134,46 +134,46 @@ pub const Machine = opaque {
             &out,
             null,
         ));
-        return copyBytes(allocator, &out);
+        return c.copyBytes(allocator, &out);
     }
 
     pub fn outgoingRequests(self: *Machine, allocator: std.mem.Allocator) (Error || std.mem.Allocator.Error)![]u8 {
         var out: c.Bytes = undefined;
-        try check(c.matrix_crypto_machine_outgoing_requests(self.handle(), &out, null));
-        return copyBytes(allocator, &out);
+        try c.check(c.matrix_crypto_machine_outgoing_requests(c.handle(self), &out, null));
+        return c.copyBytes(allocator, &out);
     }
 
     /// Returns an array containing a keys_claim request if sessions are missing.
     pub fn getMissingSessions(self: *Machine, allocator: std.mem.Allocator, users_json: []const u8) (Error || std.mem.Allocator.Error)![]u8 {
         var out: c.Bytes = undefined;
-        try check(c.matrix_crypto_machine_get_missing_sessions(self.handle(), input(users_json), &out, null));
-        return copyBytes(allocator, &out);
+        try c.check(c.matrix_crypto_machine_get_missing_sessions(c.handle(self), input(users_json), &out, null));
+        return c.copyBytes(allocator, &out);
     }
 
     /// Returns an array with a key query for `users_json`, even if their keys are already known.
     /// `updateTrackedUsers` queries only users that are new to the machine.
     pub fn queryKeys(self: *Machine, allocator: std.mem.Allocator, users_json: []const u8) (Error || std.mem.Allocator.Error)![]u8 {
         var out: c.Bytes = undefined;
-        try check(c.matrix_crypto_machine_query_keys(self.handle(), input(users_json), &out, null));
-        return copyBytes(allocator, &out);
+        try c.check(c.matrix_crypto_machine_query_keys(c.handle(self), input(users_json), &out, null));
+        return c.copyBytes(allocator, &out);
     }
 
     pub fn markRequestAsSent(self: *Machine, id: []const u8, kind: RequestKind, response_json: []const u8) Error!void {
-        return check(c.matrix_crypto_machine_mark_request_as_sent(self.handle(), input(id), @backingInt(kind), input(response_json), null));
+        return c.check(c.matrix_crypto_machine_mark_request_as_sent(c.handle(self), input(id), @backingInt(kind), input(response_json), null));
     }
 
     pub fn updateTrackedUsers(self: *Machine, users_json: []const u8) Error!void {
-        return check(c.matrix_crypto_machine_update_tracked_users(self.handle(), input(users_json), null));
+        return c.check(c.matrix_crypto_machine_update_tracked_users(c.handle(self), input(users_json), null));
     }
 
     pub fn invalidateGroupSession(self: *Machine, room_id: []const u8) Error!void {
-        return check(c.matrix_crypto_machine_invalidate_group_session(self.handle(), input(room_id), null));
+        return c.check(c.matrix_crypto_machine_invalidate_group_session(c.handle(self), input(room_id), null));
     }
 
     pub fn shareRoomKey(self: *Machine, allocator: std.mem.Allocator, room_id: []const u8, users_json: []const u8) (Error || std.mem.Allocator.Error)![]u8 {
         var out: c.Bytes = undefined;
-        try check(c.matrix_crypto_machine_share_room_key(self.handle(), input(room_id), input(users_json), &out, null));
-        return copyBytes(allocator, &out);
+        try c.check(c.matrix_crypto_machine_share_room_key(c.handle(self), input(room_id), input(users_json), &out, null));
+        return c.copyBytes(allocator, &out);
     }
 
     /// Applies optional room rotation settings and invalidates an active outbound session when
@@ -194,21 +194,21 @@ pub const Machine = opaque {
             .has_rotation_period_msgs = @intFromBool(settings.rotation_period_msgs != null),
         };
         var out: c.Bytes = undefined;
-        try check(c.matrix_crypto_machine_share_room_key_with_settings(self.handle(), input(room_id), input(users_json), &c_settings, &out, null));
-        return copyBytes(allocator, &out);
+        try c.check(c.matrix_crypto_machine_share_room_key_with_settings(c.handle(self), input(room_id), input(users_json), &c_settings, &out, null));
+        return c.copyBytes(allocator, &out);
     }
 
     pub fn encryptRoomEvent(self: *Machine, allocator: std.mem.Allocator, room_id: []const u8, event_type: []const u8, content_json: []const u8) (Error || std.mem.Allocator.Error)![]u8 {
         var out: c.Bytes = undefined;
-        try check(c.matrix_crypto_machine_encrypt_room_event(self.handle(), input(room_id), input(event_type), input(content_json), &out, null));
-        return copyBytes(allocator, &out);
+        try c.check(c.matrix_crypto_machine_encrypt_room_event(c.handle(self), input(room_id), input(event_type), input(content_json), &out, null));
+        return c.copyBytes(allocator, &out);
     }
 
     /// Returns event and encryption_info. The caller decides which senders to trust.
     pub fn decryptRoomEvent(self: *Machine, allocator: std.mem.Allocator, room_id: []const u8, event_json: []const u8) (Error || std.mem.Allocator.Error)![]u8 {
         var out: c.Bytes = undefined;
-        try check(c.matrix_crypto_machine_decrypt_room_event(self.handle(), input(room_id), input(event_json), &out, null));
-        return copyBytes(allocator, &out);
+        try c.check(c.matrix_crypto_machine_decrypt_room_event(c.handle(self), input(room_id), input(event_json), &out, null));
+        return c.copyBytes(allocator, &out);
     }
 
     pub const crossSigningStatus = verification.crossSigningStatus;
@@ -234,41 +234,4 @@ pub const Machine = opaque {
     pub const importCrossSigning = backup.importCrossSigning;
     pub const exportRoomKeys = backup.exportRoomKeys;
     pub const importRoomKeys = backup.importRoomKeys;
-
-    // Public for verification.zig and backup.zig only.
-    pub fn handle(self: *Machine) *c.Machine {
-        return @ptrCast(self);
-    }
-
-    pub fn bytes(out: c.Bytes) []const u8 {
-        return if (out.ptr) |ptr| ptr[0..out.len] else "";
-    }
-
-    pub fn freeBytes(out: *c.Bytes) void {
-        // Successful calls always give us a valid buffer from the same library.
-        const code = c.matrix_crypto_bytes_free(out);
-        std.debug.assert(code == .ok);
-    }
-
-    pub fn copyBytes(allocator: std.mem.Allocator, out: *c.Bytes) std.mem.Allocator.Error![]u8 {
-        defer freeBytes(out);
-        return allocator.dupe(u8, bytes(out.*));
-    }
-
-    pub fn check(code: c.Code) Error!void {
-        return switch (code) {
-            .ok => {},
-            .invalid_argument => error.InvalidArgument,
-            .invalid_utf8 => error.InvalidUtf8,
-            .invalid_json => error.InvalidJson,
-            .store => error.StoreError,
-            .runtime => error.RuntimeError,
-            .crypto => error.CryptoError,
-            .panic => error.BackendPanic,
-            .serialization => error.SerializationError,
-            .room_key_required => error.RoomKeyRequired,
-            .invalid_state => error.InvalidState,
-            _ => error.InvalidBackendOutput,
-        };
-    }
 };

@@ -616,14 +616,14 @@ const Saved = struct {
             for (change.timeline) |event| try room.event_ids.append(a, try a.dupe(u8, event.event_id));
             if (change.summary.@"m.heroes") |heroes| {
                 const copies = try a.alloc([]const u8, heroes.len);
-                for (copies, heroes) |*copy, hero| copy.* = try a.dupe(u8, hero.bytes);
+                for (copies, heroes) |*copy, hero| copy.* = try a.dupe(u8, hero);
                 room.info.heroes = copies;
             }
-            if (change.summary.@"m.joined_member_count") |count| room.info.joined_member_count = count.value;
-            if (change.summary.@"m.invited_member_count") |count| room.info.invited_member_count = count.value;
+            if (change.summary.@"m.joined_member_count") |count| room.info.joined_member_count = count;
+            if (change.summary.@"m.invited_member_count") |count| room.info.invited_member_count = count;
             if (change.unread) |unread| {
-                room.info.highlight_count = unread.highlight_count.value;
-                room.info.notification_count = unread.notification_count.value;
+                room.info.highlight_count = unread.highlight_count;
+                room.info.notification_count = unread.notification_count;
             }
         }
     }

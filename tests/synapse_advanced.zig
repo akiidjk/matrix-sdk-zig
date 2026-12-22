@@ -57,9 +57,9 @@ const Run = struct {
 
     /// A private room of alice that bob has joined and both have synced.
     fn pair(self: Run, version: ?[]const u8) ![]const u8 {
-        const created = try rooms.create(self.alice.http, self.a, self.alice.session, .{ .invite = &.{bob_id}, .room_version = version }, room_options);
+        const created = try rooms.create(self.alice.http, self.a, &self.alice.session, .{ .invite = &.{bob_id}, .room_version = version }, room_options);
         if (created != .room_id) return error.RoomActionFailed;
-        const joined = try rooms.join(self.bob.http, self.a, self.bob.session, .{ .room = created.room_id }, room_options);
+        const joined = try rooms.join(self.bob.http, self.a, &self.bob.session, .{ .room = created.room_id }, room_options);
         if (joined != .room_id) return error.RoomActionFailed;
         try self.bob.syncUntil(created.room_id, .join, null);
         for (0..10) |_| {
@@ -130,17 +130,17 @@ const Run = struct {
     }
 
     fn put(self: Run, request: push.PutRequest) !void {
-        const out = try push.put(self.bob.http, self.a, self.bob.session, request, push_options);
+        const out = try push.put(self.bob.http, self.a, &self.bob.session, request, push_options);
         if (out != .done) return error.PushRuleNotSet;
     }
 
     fn remove(self: Run, ref: push.RuleRef) !void {
-        const out = try push.delete(self.bob.http, self.a, self.bob.session, ref, push_options);
+        const out = try push.delete(self.bob.http, self.a, &self.bob.session, ref, push_options);
         if (out != .done) return error.PushRuleNotDeleted;
     }
 
     fn rule(self: Run, ref: push.RuleRef) !push.Rule {
-        const out = try push.get(self.bob.http, self.a, self.bob.session, ref, push_options);
+        const out = try push.get(self.bob.http, self.a, &self.bob.session, ref, push_options);
         if (out != .found) return error.PushRuleNotFound;
         return out.found.rule;
     }
@@ -180,7 +180,7 @@ const Run = struct {
     }
 
     fn page(self: Run, who: *Account, request: search.Request) !search.Page {
-        const out = try search.search(who.http, self.a, who.session, request, .{ .timeout = timeout });
+        const out = try search.search(who.http, self.a, &who.session, request, .{ .timeout = timeout });
         if (out != .page) return error.SearchFailed;
         try std.testing.expectEqual(0, out.page.malformed_results);
         return out.page;
@@ -192,7 +192,7 @@ fn searching(run: Run) !void {
     var term: [16]u8 = undefined;
     run.io.random(&term);
     for (&term) |*byte| byte.* = 'a' + byte.* % 26;
-    const created = try rooms.create(run.alice.http, run.a, run.alice.session, .{}, room_options);
+    const created = try rooms.create(run.alice.http, run.a, &run.alice.session, .{}, room_options);
     if (created != .room_id) return error.RoomActionFailed;
     const room = created.room_id;
     try run.alice.syncUntil(room, .join, null);
@@ -236,7 +236,7 @@ fn searching(run: Run) !void {
 
 /// Bob adds, disables, enables, repositions and deletes rules, and sees each change through sync.
 fn ruleManagement(run: Run) !void {
-    const all = try push.getAll(run.bob.http, run.a, run.bob.session, push_options);
+    const all = try push.getAll(run.bob.http, run.a, &run.bob.session, push_options);
     if (all != .rules) return error.PushRulesNotRead;
     var overrides = all.rules.ruleset.iterator(.override);
     // Evaluation relies on this to give the master rule priority.
@@ -252,11 +252,11 @@ fn ruleManagement(run: Run) !void {
     try expectSyncedOrder(run, &.{ second.rule_id, first.rule_id });
 
     for ([_]bool{ false, true }) |enabled| {
-        const out = try push.setEnabled(run.bob.http, run.a, run.bob.session, first, enabled, push_options);
+        const out = try push.setEnabled(run.bob.http, run.a, &run.bob.session, first, enabled, push_options);
         if (out != .done) return error.PushRuleNotChanged;
         try std.testing.expectEqual(enabled, (try run.rule(first)).enabled);
     }
-    const loud = try push.setActions(run.bob.http, run.a, run.bob.session, first, &.{ .notify, .{ .sound = "synthetic" }, .{ .highlight = true } }, push_options);
+    const loud = try push.setActions(run.bob.http, run.a, &run.bob.session, first, &.{ .notify, .{ .sound = "synthetic" }, .{ .highlight = true } }, push_options);
     if (loud != .done) return error.PushRuleNotChanged;
     const changed = (try run.rule(first)).actions;
     try std.testing.expect(changed.notify() and changed.highlight());
@@ -277,7 +277,7 @@ fn ruleManagement(run: Run) !void {
     try std.testing.expectEqual(5, count);
 
     for ([_]push.RuleRef{ first, second, conditional }) |ref| try run.remove(ref);
-    const gone = try push.get(run.bob.http, run.a, run.bob.session, first, push_options);
+    const gone = try push.get(run.bob.http, run.a, &run.bob.session, first, push_options);
     if (gone != .failed or gone.failed != .matrix_error) return error.PushRuleNotDeleted;
     try std.testing.expectEqualStrings("M_NOT_FOUND", gone.failed.matrix_error.value.errcode);
     try expectSyncedOrder(run, &.{});
@@ -383,7 +383,7 @@ fn signaling(run: Run) !void {
 }
 
 fn turnCredentials(run: Run) !void {
-    var out = try calls.getTurnServer(run.alice.http, run.a, run.alice.session, .{ .timeout = timeout });
+    var out = try calls.getTurnServer(run.alice.http, run.a, &run.alice.session, .{ .timeout = timeout });
     defer out.deinit(run.a);
     if (out != .server) return error.NoTurnServer;
     const server = out.server;

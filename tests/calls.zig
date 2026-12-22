@@ -301,7 +301,7 @@ test "getTurnServer returns owned, redacted credentials" {
     var fixture: Fixture = undefined;
     try fixture.init();
     defer fixture.deinit();
-    var outcome = try calls.getTurnServer(&fixture.client, gpa, fixture.session, .{});
+    var outcome = try calls.getTurnServer(&fixture.client, gpa, &fixture.session, .{});
     defer outcome.deinit(gpa);
     try std.testing.expectEqualStrings(turn_path, fixture.server.lastTarget());
     const server = outcome.server;
@@ -325,7 +325,7 @@ test "getTurnServer leaves no copy of the credentials in freed memory" {
     defer gpa.free(memory);
     @memset(memory, 0);
     var fixed = std.heap.FixedBufferAllocator.init(memory);
-    var outcome = try calls.getTurnServer(&fixture.client, fixed.allocator(), fixture.session, .{});
+    var outcome = try calls.getTurnServer(&fixture.client, fixed.allocator(), &fixture.session, .{});
     try std.testing.expect(std.mem.indexOf(u8, memory, "synthetic-turn-password") != null);
     outcome.deinit(fixed.allocator());
     try std.testing.expect(std.mem.indexOf(u8, memory, "synthetic-turn-password") == null);
@@ -336,7 +336,7 @@ test "getTurnServer tells an unconfigured server from failures" {
     try fixture.init();
     defer fixture.deinit();
     try fixture.usePath("/none");
-    var none = try calls.getTurnServer(&fixture.client, gpa, fixture.session, .{});
+    var none = try calls.getTurnServer(&fixture.client, gpa, &fixture.session, .{});
     defer none.deinit(gpa);
     try std.testing.expect(none == .unconfigured);
     const Failed = struct { []const u8, std.meta.Tag(calls.Failure) };
@@ -348,20 +348,20 @@ test "getTurnServer tells an unconfigured server from failures" {
         .{ "/redirect", .http_status },
     }) |case| {
         try fixture.usePath(case[0]);
-        var outcome = try calls.getTurnServer(&fixture.client, gpa, fixture.session, .{});
+        var outcome = try calls.getTurnServer(&fixture.client, gpa, &fixture.session, .{});
         defer outcome.deinit(gpa);
         try std.testing.expectEqual(case[1], std.meta.activeTag(outcome.failed));
     }
     try std.testing.expectEqual(6, fixture.server.requests.load(.acquire));
 
     try fixture.usePath("/stall");
-    var timed = try calls.getTurnServer(&fixture.client, gpa, fixture.session, .{
+    var timed = try calls.getTurnServer(&fixture.client, gpa, &fixture.session, .{
         .timeout = .{ .duration = .{ .raw = .fromMilliseconds(150), .clock = .awake } },
     });
     defer timed.deinit(gpa);
     try std.testing.expectEqual(.timeout, timed.failed.transport);
     try fixture.server.releaseStall();
-    var future = try std.testing.io.concurrent(calls.getTurnServer, .{ &fixture.client, gpa, fixture.session, calls.Options{} });
+    var future = try std.testing.io.concurrent(calls.getTurnServer, .{ &fixture.client, gpa, &fixture.session, calls.Options{} });
     try fixture.server.expectCanceledAfterStall(&future, gpa);
     try fixture.server.releaseStall();
 }
@@ -374,7 +374,7 @@ test "getTurnServer cleans up after every allocation failure" {
         try fixture.usePath(prefix);
         try oom.sweep(struct {
             fn run(allocator: std.mem.Allocator, target: *Fixture) !void {
-                var outcome = try calls.getTurnServer(&target.client, allocator, target.session, .{});
+                var outcome = try calls.getTurnServer(&target.client, allocator, &target.session, .{});
                 outcome.deinit(allocator);
             }
         }.run, .{&fixture});

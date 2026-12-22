@@ -266,7 +266,7 @@ const Device = struct {
                     if (!std.mem.eql(u8, object.get("type").?.string, "m.room.encrypted")) continue;
                     if (std.mem.eql(u8, object.get("sender").?.string, self.session.user_id)) continue;
                     // A device that joined the flow late has no keys for earlier events.
-                    var decrypted = self.client.decryptRoomEvent(self.gpa, room.room_id, .{ .bytes = entry.event.bytes }) catch |err| switch (err) {
+                    var decrypted = self.client.decryptRoomEvent(self.io, self.gpa, room.room_id, .{ .bytes = entry.event.bytes }) catch |err| switch (err) {
                         error.OutOfMemory => return err,
                         else => continue,
                     };
@@ -331,7 +331,7 @@ const Device = struct {
 
     fn logout(self: *Device) !void {
         var outcome = try self.session.logout(self.http, self.gpa, .{ .timeout = timeout });
-        defer outcome.deinit();
+        defer outcome.deinit(self.gpa);
         if (outcome != .logged_out) return error.LogoutFailed;
     }
 

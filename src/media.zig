@@ -22,7 +22,7 @@ const uri = @import("uri.zig");
 
 const EncryptedFile = encrypted_media.EncryptedFile;
 
-pub const default_max_response_bytes: usize = 64 * 1024;
+pub const default_max_body_bytes: usize = 64 * 1024;
 pub const default_max_download_bytes: u64 = 50 * 1024 * 1024;
 /// For `downloadEncryptedAlloc`, which holds the ciphertext and the plaintext in memory.
 pub const default_max_download_alloc_bytes: u64 = 16 * 1024 * 1024;
@@ -86,7 +86,7 @@ pub const Outcome = union(enum) {
 };
 
 pub const ConfigOptions = struct {
-    max_body_bytes: usize = default_max_response_bytes,
+    max_body_bytes: usize = default_max_body_bytes,
     /// Total deadline including retries.
     timeout: std.Io.Timeout = HttpClient.default_timeout,
     retry: HttpClient.RetryPolicy = .none,
@@ -108,7 +108,7 @@ pub const ConfigOutcome = union(enum) {
 };
 
 /// `GET /_matrix/client/v1/media/config`.
-pub fn getConfig(client: *HttpClient, allocator: std.mem.Allocator, session: Session, options: ConfigOptions) Error!ConfigOutcome {
+pub fn getConfig(client: *HttpClient, allocator: std.mem.Allocator, session: *const Session, options: ConfigOptions) Error!ConfigOutcome {
     const request = switch (try prepare(allocator, session, "/_matrix/client/v1/media/config")) {
         .ok => |request| request,
         .failed => |reason| return .{ .failed = reason },
@@ -133,7 +133,7 @@ pub fn getConfig(client: *HttpClient, allocator: std.mem.Allocator, session: Ses
 }
 
 pub const CreateOptions = struct {
-    max_body_bytes: usize = default_max_response_bytes,
+    max_body_bytes: usize = default_max_body_bytes,
     timeout: std.Io.Timeout = HttpClient.default_timeout,
 };
 
@@ -158,7 +158,7 @@ pub const CreateOutcome = union(enum) {
 };
 
 /// `POST /_matrix/media/v1/create`. Reserves an `mxc://` URI whose content follows later. Never retries.
-pub fn create(client: *HttpClient, allocator: std.mem.Allocator, session: Session, options: CreateOptions) Error!CreateOutcome {
+pub fn create(client: *HttpClient, allocator: std.mem.Allocator, session: *const Session, options: CreateOptions) Error!CreateOutcome {
     const request = switch (try prepare(allocator, session, "/_matrix/media/v1/create")) {
         .ok => |request| request,
         .failed => |reason| return .{ .failed = reason },
@@ -193,7 +193,7 @@ pub const UploadOptions = struct {
     filename: ?[]const u8 = null,
     /// `Config.max_upload_size`, to refuse a larger upload before connecting.
     max_upload_size: ?u64 = null,
-    max_response_bytes: usize = default_max_response_bytes,
+    max_body_bytes: usize = default_max_body_bytes,
     /// Total deadline including the transfer.
     timeout: std.Io.Timeout = default_transfer_timeout,
     progress: ?HttpClient.ProgressCallback = null,
@@ -218,7 +218,7 @@ pub const UploadOutcome = union(enum) {
 pub fn upload(
     client: *HttpClient,
     allocator: std.mem.Allocator,
-    session: Session,
+    session: *const Session,
     reader: *std.Io.Reader,
     content_length: u64,
     options: UploadOptions,
@@ -240,7 +240,7 @@ pub fn upload(
 pub fn uploadCreated(
     client: *HttpClient,
     allocator: std.mem.Allocator,
-    session: Session,
+    session: *const Session,
     mxc_uri: []const u8,
     reader: *std.Io.Reader,
     content_length: u64,
@@ -263,7 +263,7 @@ pub fn uploadCreated(
 pub const EncryptedUploadOptions = struct {
     /// As in `UploadOptions`. Ciphertext and plaintext have the same length.
     max_upload_size: ?u64 = null,
-    max_response_bytes: usize = default_max_response_bytes,
+    max_body_bytes: usize = default_max_body_bytes,
     /// Total deadline including the transfer.
     timeout: std.Io.Timeout = default_transfer_timeout,
     progress: ?HttpClient.ProgressCallback = null,
@@ -273,7 +273,7 @@ pub const EncryptedUploadOptions = struct {
             .content_type = octet_stream,
             .filename = null,
             .max_upload_size = self.max_upload_size,
-            .max_response_bytes = self.max_response_bytes,
+            .max_body_bytes = self.max_body_bytes,
             .timeout = self.timeout,
             .progress = self.progress,
         };
@@ -299,7 +299,7 @@ pub const EncryptedUploadOutcome = union(enum) {
 pub fn uploadEncrypted(
     client: *HttpClient,
     allocator: std.mem.Allocator,
-    session: Session,
+    session: *const Session,
     reader: *std.Io.Reader,
     content_length: u64,
     options: EncryptedUploadOptions,
@@ -318,7 +318,7 @@ pub fn uploadEncrypted(
 pub fn uploadCreatedEncrypted(
     client: *HttpClient,
     allocator: std.mem.Allocator,
-    session: Session,
+    session: *const Session,
     mxc_uri: []const u8,
     reader: *std.Io.Reader,
     content_length: u64,
@@ -401,7 +401,7 @@ pub const DownloadOutcome = union(enum) {
 pub fn download(
     client: *HttpClient,
     allocator: std.mem.Allocator,
-    session: Session,
+    session: *const Session,
     mxc_uri: []const u8,
     writer: *std.Io.Writer,
     options: DownloadOptions,
@@ -455,7 +455,7 @@ pub const ThumbnailOptions = struct {
 pub fn thumbnail(
     client: *HttpClient,
     allocator: std.mem.Allocator,
-    session: Session,
+    session: *const Session,
     mxc_uri: []const u8,
     writer: *std.Io.Writer,
     options: ThumbnailOptions,
@@ -489,10 +489,10 @@ pub const EncryptedDownloadOptions = struct {
     retry: HttpClient.RetryPolicy = .none,
     progress: ?HttpClient.ProgressCallback = null,
 
-    fn plain(self: EncryptedDownloadOptions, default_max_body_bytes: u64) DownloadOptions {
+    fn plain(self: EncryptedDownloadOptions, default_max: u64) DownloadOptions {
         return .{
             .timeout_ms = self.timeout_ms,
-            .max_body_bytes = self.max_body_bytes orelse default_max_body_bytes,
+            .max_body_bytes = self.max_body_bytes orelse default_max,
             .max_error_body_bytes = self.max_error_body_bytes,
             .timeout = self.timeout,
             .retry = self.retry,
@@ -510,7 +510,7 @@ pub const EncryptedDownloadOptions = struct {
 pub fn downloadEncrypted(
     client: *HttpClient,
     allocator: std.mem.Allocator,
-    session: Session,
+    session: *const Session,
     file: EncryptedFile,
     staging_writer: *std.Io.Writer,
     options: EncryptedDownloadOptions,
@@ -545,7 +545,7 @@ pub const DecryptedOutcome = union(enum) {
 pub fn downloadEncryptedAlloc(
     client: *HttpClient,
     allocator: std.mem.Allocator,
-    session: Session,
+    session: *const Session,
     file: EncryptedFile,
     options: EncryptedDownloadOptions,
 ) Error!DecryptedOutcome {
@@ -646,7 +646,7 @@ const Prepared = union(enum) {
 };
 
 /// `path` is already percent-encoded.
-fn prepare(allocator: std.mem.Allocator, session: Session, path: []const u8) error{OutOfMemory}!Prepared {
+fn prepare(allocator: std.mem.Allocator, session: *const Session, path: []const u8) error{OutOfMemory}!Prepared {
     const url = endpoint.url(allocator, session.base_url, session.scheme_policy, path) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         error.InvalidBaseUrl => return .{ .failed = .invalid_base_url },
@@ -689,7 +689,7 @@ const SendResult = union(enum) {
 fn sendContent(
     client: *HttpClient,
     allocator: std.mem.Allocator,
-    session: Session,
+    session: *const Session,
     target: ?MxcUri,
     reader: *std.Io.Reader,
     content_length: u64,
@@ -710,7 +710,7 @@ fn sendContent(
     const send = if (target == null) &HttpClient.postStream else &HttpClient.putStream;
     var response = send(client, allocator, request.url, reader, content_length, .{
         .content_type = options.content_type,
-        .max_body_bytes = options.max_response_bytes,
+        .max_body_bytes = options.max_body_bytes,
         .timeout = options.timeout,
         .headers = &.{request.authorization()},
         .credential_policy = request.credential_policy,
@@ -734,7 +734,7 @@ fn writeUploadPath(w: *std.Io.Writer, target: ?MxcUri, filename: ?[]const u8) st
 fn receive(
     client: *HttpClient,
     allocator: std.mem.Allocator,
-    session: Session,
+    session: *const Session,
     path: []const u8,
     writer: *std.Io.Writer,
     options: anytype,

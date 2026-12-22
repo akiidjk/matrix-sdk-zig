@@ -327,16 +327,16 @@ fn saveRoom(connection: Connection, allocator: std.mem.Allocator, change: SyncSt
         \\WHERE id = ?1
     , &.{
         key,
-        if (summary.@"m.joined_member_count") |count| unsigned(count.value) else .null,
-        if (summary.@"m.invited_member_count") |count| unsigned(count.value) else .null,
-        if (change.unread) |unread| unsigned(unread.highlight_count.value) else .null,
-        if (change.unread) |unread| unsigned(unread.notification_count.value) else .null,
+        if (summary.@"m.joined_member_count") |count| unsigned(count) else .null,
+        if (summary.@"m.invited_member_count") |count| unsigned(count) else .null,
+        if (change.unread) |unread| unsigned(unread.highlight_count) else .null,
+        if (change.unread) |unread| unsigned(unread.notification_count) else .null,
     });
     if (summary.@"m.heroes") |heroes| {
         try runOnce(connection, "DELETE FROM hero WHERE room = ?", &.{key});
         var insert = try connection.prepare("INSERT INTO hero VALUES (?, ?, ?)");
         defer insert.deinit();
-        for (heroes, 0..) |hero, position| try insert.run(&.{ key, .{ .int = @intCast(position) }, .{ .blob = hero.bytes } });
+        for (heroes, 0..) |hero, position| try insert.run(&.{ key, .{ .int = @intCast(position) }, .{ .blob = hero } });
     }
 
     var position = try lastPosition(connection);
@@ -629,7 +629,7 @@ pub fn fillGap(self: *Store, allocator: std.mem.Allocator, room_id: []const u8, 
         break :blk .{ .{ .int = try select.int(0) }, .{ .int = try select.int(1) } };
     };
 
-    const end = if (page.end) |token| token.bytes else null;
+    const end = page.end;
     filled.closed = end == null or std.mem.eql(u8, end.?, gap.from);
     if (!filled.closed and gap.to != null and std.mem.eql(u8, end.?, gap.to.?)) return error.NoProgress;
 
@@ -946,7 +946,7 @@ test "version 3 makes room in every gap and keeps the order" {
     for (gap_list.items, &fill_ids) |gap, id| {
         var buf: [64]u8 = undefined;
         const body = try std.fmt.bufPrint(&buf, "{{\"type\":\"x\",\"event_id\":\"{s}\"}}", .{id});
-        const filled = try store.fillGap(allocator, "!r", gap, .{ .start = .{ .bytes = "" }, .chunk = &.{.{ .bytes = body }} });
+        const filled = try store.fillGap(allocator, "!r", gap, .{ .start = "", .chunk = &.{.{ .bytes = body }} });
         try std.testing.expect(filled.closed);
     }
     // A new event continues after the migrated ones.

@@ -48,7 +48,7 @@ pub fn main(init: std.process.Init) !void {
 
 fn live(io: std.Io, alice: *Account, bob: *Account, db: *Store) !void {
     const gpa = alice.gpa;
-    const room_id = try expectRoom(try rooms.create(alice.http, gpa, alice.session, .{
+    const room_id = try expectRoom(try rooms.create(alice.http, gpa, &alice.session, .{
         .name = "Synthetic room",
         .topic = "synthetic",
         .room_alias_name = "synthetic-room",
@@ -60,17 +60,17 @@ fn live(io: std.Io, alice: *Account, bob: *Account, db: *Store) !void {
 
     // The room is private, so bob needs the invite.
     const join: rooms.JoinRequest = .{ .room = "#synthetic-room:matrix.test", .via = &.{"matrix.test"}, .reason = "synthetic" };
-    var refused = try rooms.join(bob.http, gpa, bob.session, join, options);
+    var refused = try rooms.join(bob.http, gpa, &bob.session, join, options);
     defer refused.deinit(gpa);
     if (refused != .failed or refused.failed != .matrix_error or refused.failed.matrix_error.value.status != 403) return error.JoinNotRefused;
-    try expectDone(gpa, try rooms.invite(alice.http, gpa, alice.session, .{ .room_id = room_id, .user_id = bob.session.user_id, .reason = "synthetic" }, options));
+    try expectDone(gpa, try rooms.invite(alice.http, gpa, &alice.session, .{ .room_id = room_id, .user_id = bob.session.user_id, .reason = "synthetic" }, options));
     try bob.syncUntil(room_id, .invite, null);
-    const joined = try expectRoom(try rooms.join(bob.http, gpa, bob.session, join, options));
+    const joined = try expectRoom(try rooms.join(bob.http, gpa, &bob.session, join, options));
     defer gpa.free(joined);
     if (!std.mem.eql(u8, room_id, joined)) return error.WrongRoom;
     try bob.syncUntil(room_id, .join, "org.example.synthetic");
 
-    var filter = try rooms.uploadFilter(alice.http, gpa, alice.session, "{\"room\":{\"timeline\":{\"limit\":2}}}", options);
+    var filter = try rooms.uploadFilter(alice.http, gpa, &alice.session, "{\"room\":{\"timeline\":{\"limit\":2}}}", options);
     defer filter.deinit(gpa);
     if (filter != .filter_id) return error.FilterNotUploaded;
     try syncAndSave(alice, db, filter.filter_id);
@@ -95,19 +95,19 @@ fn live(io: std.Io, alice: *Account, bob: *Account, db: *Store) !void {
     try recoverGap(alice, db, room_id, before, &sent);
 
     const last = sent[sent.len - 1];
-    try expectDone(gpa, try rooms.setTyping(bob.http, gpa, bob.session, .{ .room_id = room_id, .typing = true, .timeout_ms = 30_000 }, options));
+    try expectDone(gpa, try rooms.setTyping(bob.http, gpa, &bob.session, .{ .room_id = room_id, .typing = true, .timeout_ms = 30_000 }, options));
     try expectSynced(alice, room_id, .{ .typing = bob.session.user_id });
-    try expectDone(gpa, try rooms.setTyping(bob.http, gpa, bob.session, .{ .room_id = room_id, .typing = false }, options));
-    try expectDone(gpa, try rooms.sendReceipt(bob.http, gpa, bob.session, .{ .room_id = room_id, .event_id = last, .thread_id = "main" }, options));
+    try expectDone(gpa, try rooms.setTyping(bob.http, gpa, &bob.session, .{ .room_id = room_id, .typing = false }, options));
+    try expectDone(gpa, try rooms.sendReceipt(bob.http, gpa, &bob.session, .{ .room_id = room_id, .event_id = last, .thread_id = "main" }, options));
     try expectSynced(alice, room_id, .{ .receipt = .{ .event_id = last, .kind = "m.read", .user_id = bob.session.user_id, .thread_id = "main" } });
-    try expectDone(gpa, try rooms.sendReceipt(alice.http, gpa, alice.session, .{ .room_id = room_id, .event_id = sent[0], .kind = .read_private }, options));
+    try expectDone(gpa, try rooms.sendReceipt(alice.http, gpa, &alice.session, .{ .room_id = room_id, .event_id = sent[0], .kind = .read_private }, options));
     try expectSynced(alice, room_id, .{ .receipt = .{ .event_id = sent[0], .kind = "m.read.private", .user_id = alice.session.user_id, .thread_id = null } });
-    try expectDone(gpa, try rooms.setReadMarkers(alice.http, gpa, alice.session, .{ .room_id = room_id, .fully_read = last, .read = last, .read_private = last }, options));
+    try expectDone(gpa, try rooms.setReadMarkers(alice.http, gpa, &alice.session, .{ .room_id = room_id, .fully_read = last, .read = last, .read_private = last }, options));
     try expectSynced(alice, room_id, .{ .fully_read = last });
 
-    try expectDone(gpa, try rooms.leave(bob.http, gpa, bob.session, room_id, "synthetic", options));
+    try expectDone(gpa, try rooms.leave(bob.http, gpa, &bob.session, room_id, "synthetic", options));
     try bob.syncUntil(room_id, .leave, null);
-    try expectDone(gpa, try rooms.leave(alice.http, gpa, alice.session, room_id, null, options));
+    try expectDone(gpa, try rooms.leave(alice.http, gpa, &alice.session, room_id, null, options));
 }
 
 /// Pages through the gap, then requires everything after `before` to be exactly `sent`, in order.
@@ -120,7 +120,7 @@ fn recoverGap(account: *Account, db: *Store, room_id: []const u8, before: []cons
         if (gaps.items.len == 0) break;
         if (gaps.items.len != 1 or pages == 10) return error.UnexpectedGaps;
         const gap = gaps.items[0];
-        var outcome = try matrix.messages.get(account.http, gpa, account.session, .{
+        var outcome = try matrix.messages.get(account.http, gpa, &account.session, .{
             .room_id = room_id,
             .from = gap.to orelse return error.MissingToken,
             .dir = .backward,

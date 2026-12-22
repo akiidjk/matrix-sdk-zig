@@ -220,16 +220,16 @@ const Call = enum {
         var sink_buf: [64]u8 = undefined;
         var sink: std.Io.Writer = .fixed(&sink_buf);
         const reason = switch (call) {
-            .config => failure(allocator, try media.getConfig(http, allocator, session, .{ .timeout = timeout })),
-            .create => failure(allocator, try media.create(http, allocator, session, .{ .timeout = timeout })),
-            .upload => failure(allocator, try media.upload(http, allocator, session, &reader, len, .{ .timeout = timeout, .filename = "a" })),
-            .upload_created => failure(allocator, try media.uploadCreated(http, allocator, session, mxc, &reader, len, .{ .timeout = timeout })),
-            .upload_encrypted => failure(allocator, try media.uploadEncrypted(http, allocator, session, &reader, len, .{ .timeout = timeout })),
-            .upload_created_encrypted => failure(allocator, try media.uploadCreatedEncrypted(http, allocator, session, mxc, &reader, len, .{ .timeout = timeout })),
-            .download => failure(allocator, try media.download(http, allocator, session, mxc, &sink, .{ .timeout = timeout })),
-            .thumbnail => failure(allocator, try media.thumbnail(http, allocator, session, mxc, &sink, .{ .width = 1, .height = 1, .timeout = timeout })),
-            .download_encrypted => failure(allocator, try media.downloadEncrypted(http, allocator, session, file, &sink, .{ .timeout = timeout })),
-            .download_encrypted_alloc => failure(allocator, try media.downloadEncryptedAlloc(http, allocator, session, file, .{ .timeout = timeout })),
+            .config => failure(allocator, try media.getConfig(http, allocator, &session, .{ .timeout = timeout })),
+            .create => failure(allocator, try media.create(http, allocator, &session, .{ .timeout = timeout })),
+            .upload => failure(allocator, try media.upload(http, allocator, &session, &reader, len, .{ .timeout = timeout, .filename = "a" })),
+            .upload_created => failure(allocator, try media.uploadCreated(http, allocator, &session, mxc, &reader, len, .{ .timeout = timeout })),
+            .upload_encrypted => failure(allocator, try media.uploadEncrypted(http, allocator, &session, &reader, len, .{ .timeout = timeout })),
+            .upload_created_encrypted => failure(allocator, try media.uploadCreatedEncrypted(http, allocator, &session, mxc, &reader, len, .{ .timeout = timeout })),
+            .download => failure(allocator, try media.download(http, allocator, &session, mxc, &sink, .{ .timeout = timeout })),
+            .thumbnail => failure(allocator, try media.thumbnail(http, allocator, &session, mxc, &sink, .{ .width = 1, .height = 1, .timeout = timeout })),
+            .download_encrypted => failure(allocator, try media.downloadEncrypted(http, allocator, &session, file, &sink, .{ .timeout = timeout })),
+            .download_encrypted_alloc => failure(allocator, try media.downloadEncryptedAlloc(http, allocator, &session, file, .{ .timeout = timeout })),
         };
         if (reason) |r| if (r == .matrix_error or r == .http_status) std.debug.assert(sink.end == 0);
         return reason;
@@ -251,7 +251,7 @@ test "getConfig decodes the optional upload limit and retries on request" {
     const http = &fixture.client;
 
     try fixture.usePath("/base");
-    var outcome = try media.getConfig(http, allocator, fixture.session, .{});
+    var outcome = try media.getConfig(http, allocator, &fixture.session, .{});
     try std.testing.expectEqual(50_000_000, outcome.config.max_upload_size);
     try fixture.expectRequest("GET", "/base" ++ config_path);
 
@@ -262,23 +262,23 @@ test "getConfig decodes the optional upload limit and retries on request" {
         .{ "{\"m.upload.size\":9007199254740991}", 9007199254740991 },
     }) |case| {
         fixture.reply = case[0];
-        outcome = try media.getConfig(http, allocator, fixture.session, .{});
+        outcome = try media.getConfig(http, allocator, &fixture.session, .{});
         try std.testing.expectEqual(case[1], outcome.config.max_upload_size);
     }
     for ([_][]const u8{ "-1", "1.5", "1.0", "1e3", "\"5\"", "true", "9007199254740992", "99999999999999999999" }) |number| {
         var buf: [64]u8 = undefined;
         fixture.reply = try std.fmt.bufPrint(&buf, "{{\"m.upload.size\":{s}}}", .{number});
-        outcome = try media.getConfig(http, allocator, fixture.session, .{});
+        outcome = try media.getConfig(http, allocator, &fixture.session, .{});
         try std.testing.expect(outcome.failed == .invalid_response);
     }
     fixture.reply = null;
 
     try fixture.usePath("/flaky");
-    outcome = try media.getConfig(http, allocator, fixture.session, .{});
+    outcome = try media.getConfig(http, allocator, &fixture.session, .{});
     defer outcome.deinit(allocator);
     try std.testing.expectEqual(503, outcome.failed.http_status.status);
     fixture.server.target_hits.store(0, .release);
-    const retried = try media.getConfig(http, allocator, fixture.session, .{ .retry = quick_retry });
+    const retried = try media.getConfig(http, allocator, &fixture.session, .{ .retry = quick_retry });
     try std.testing.expectEqual(50_000_000, retried.config.max_upload_size);
     try std.testing.expectEqual(2, fixture.server.target_hits.load(.acquire));
 }
@@ -290,7 +290,7 @@ test "create reserves a URI that uploadCreated fills" {
     defer fixture.deinit();
     const http = &fixture.client;
 
-    var created = try media.create(http, allocator, fixture.session, .{});
+    var created = try media.create(http, allocator, &fixture.session, .{});
     defer created.deinit(allocator);
     try std.testing.expectEqualStrings(mxc, created.created.content_uri);
     try std.testing.expectEqual(1647257217083, created.created.unused_expires_at);
@@ -299,7 +299,7 @@ test "create reserves a URI that uploadCreated fills" {
     try std.testing.expectEqualStrings("{}", fixture.server.lastBody());
 
     var reader: std.Io.Reader = .fixed(&payload);
-    var uploaded = try media.uploadCreated(http, allocator, fixture.session, created.created.content_uri, &reader, payload.len, .{
+    var uploaded = try media.uploadCreated(http, allocator, &fixture.session, created.created.content_uri, &reader, payload.len, .{
         .content_type = "image/png",
         .filename = file_name,
     });
@@ -320,17 +320,17 @@ test "create reserves a URI that uploadCreated fills" {
         "{\"content_uri\":\"" ++ mxc ++ "\",\"unused_expires_at\":9007199254740992}",
     }) |body| {
         fixture.reply = body;
-        var outcome = try media.create(http, allocator, fixture.session, .{});
+        var outcome = try media.create(http, allocator, &fixture.session, .{});
         defer outcome.deinit(allocator);
         try std.testing.expect(outcome.failed == .invalid_response);
     }
     fixture.reply = "{\"content_uri\":\"" ++ mxc ++ "\"}";
-    var endless = try media.create(http, allocator, fixture.session, .{});
+    var endless = try media.create(http, allocator, &fixture.session, .{});
     defer endless.deinit(allocator);
     try std.testing.expectEqual(null, endless.created.unused_expires_at);
     fixture.reply = "[]";
     reader = .fixed("x");
-    var invalid = try media.uploadCreated(http, allocator, fixture.session, mxc, &reader, 1, .{});
+    var invalid = try media.uploadCreated(http, allocator, &fixture.session, mxc, &reader, 1, .{});
     defer invalid.deinit(allocator);
     try std.testing.expect(invalid.failed == .invalid_response);
 }
@@ -344,7 +344,7 @@ test "upload streams the content and returns its URI" {
 
     var recorder: Recorder = .{};
     var reader: std.Io.Reader = .fixed(&payload);
-    var outcome = try media.upload(http, allocator, fixture.session, &reader, payload.len, .{
+    var outcome = try media.upload(http, allocator, &fixture.session, &reader, payload.len, .{
         .content_type = "text/plain; charset=utf-8",
         .filename = file_name,
         .max_upload_size = payload.len,
@@ -360,7 +360,7 @@ test "upload streams the content and returns its URI" {
     // Neither reads past the length nor needs any content.
     reader = .fixed("content|rest");
     for ([_]u64{ 7, 0 }, [_][]const u8{ "content", "" }) |len, body| {
-        var partial = try media.upload(http, allocator, fixture.session, &reader, len, .{});
+        var partial = try media.upload(http, allocator, &fixture.session, &reader, len, .{});
         defer partial.deinit(allocator);
         try std.testing.expect(partial == .uploaded);
         try fixture.expectRequest("POST", upload_path);
@@ -372,7 +372,7 @@ test "upload streams the content and returns its URI" {
     for ([_][]const u8{ "{}", "[]", "oops", "{\"content_uri\":[109]}", "{\"content_uri\":\"mxc://example.org/\"}" }) |body| {
         fixture.reply = body;
         reader = .fixed("x");
-        var invalid = try media.upload(http, allocator, fixture.session, &reader, 1, .{});
+        var invalid = try media.upload(http, allocator, &fixture.session, &reader, 1, .{});
         defer invalid.deinit(allocator);
         try std.testing.expect(invalid.failed == .invalid_response);
     }
@@ -393,10 +393,10 @@ test "uploads report a reader that fails or ends early" {
             var failing: std.Io.Reader = .failing;
             const reader = if (expected == .read_failed) &failing else &fixed;
             var reason = switch (i) {
-                0 => (try media.upload(http, allocator, session, reader, len, .{})).failed,
-                1 => (try media.uploadCreated(http, allocator, session, mxc, reader, len, .{})).failed,
-                2 => (try media.uploadEncrypted(http, allocator, session, reader, len, .{})).failed,
-                else => (try media.uploadCreatedEncrypted(http, allocator, session, mxc, reader, len, .{})).failed,
+                0 => (try media.upload(http, allocator, &session, reader, len, .{})).failed,
+                1 => (try media.uploadCreated(http, allocator, &session, mxc, reader, len, .{})).failed,
+                2 => (try media.uploadEncrypted(http, allocator, &session, reader, len, .{})).failed,
+                else => (try media.uploadCreatedEncrypted(http, allocator, &session, mxc, reader, len, .{})).failed,
             };
             defer reason.deinit();
             try std.testing.expect(reason == expected);
@@ -424,7 +424,7 @@ test "download streams the media and returns its headers" {
         var recorder: Recorder = .{};
         var with_progress = options;
         with_progress.progress = recorder.callback();
-        var outcome = try media.download(&fixture.client, allocator, fixture.session, mxc, &sink.writer, with_progress);
+        var outcome = try media.download(&fixture.client, allocator, &fixture.session, mxc, &sink.writer, with_progress);
         defer outcome.deinit(allocator);
         const meta = outcome.downloaded;
         try std.testing.expectEqualStrings("image/png", meta.content_type.?);
@@ -450,18 +450,18 @@ test "downloads enforce their limits, retry on request and report a failed write
 
     var sink_buf: [16]u8 = undefined;
     var sink: std.Io.Writer = .fixed(&sink_buf);
-    var too_large = try media.download(http, allocator, fixture.session, mxc, &sink, .{ .max_body_bytes = 4 });
+    var too_large = try media.download(http, allocator, &fixture.session, mxc, &sink, .{ .max_body_bytes = 4 });
     defer too_large.deinit(allocator);
     try std.testing.expect(too_large.failed == .response_too_large);
     try std.testing.expectEqual(0, sink.end);
 
     var failing: std.Io.Writer = .failing;
-    var unwritten = try media.download(http, allocator, fixture.session, mxc, &failing, .{});
+    var unwritten = try media.download(http, allocator, &fixture.session, mxc, &failing, .{});
     defer unwritten.deinit(allocator);
     try std.testing.expect(unwritten.failed == .write_failed);
 
     try fixture.usePath("/flaky");
-    var retried = try media.download(http, allocator, fixture.session, mxc, &sink, .{ .retry = quick_retry });
+    var retried = try media.download(http, allocator, &fixture.session, mxc, &sink, .{ .retry = quick_retry });
     defer retried.deinit(allocator);
     try std.testing.expectEqual(5, retried.downloaded.bytes_written);
     try std.testing.expectEqualStrings("media", sink.buffered());
@@ -470,13 +470,13 @@ test "downloads enforce their limits, retry on request and report a failed write
     // Only status 200 carries the whole media.
     try fixture.usePath("/partial");
     sink.end = 0;
-    var partial = try media.download(http, allocator, fixture.session, mxc, &sink, .{});
+    var partial = try media.download(http, allocator, &fixture.session, mxc, &sink, .{});
     defer partial.deinit(allocator);
     try std.testing.expectEqual(206, partial.failed.http_status.status);
 
     try fixture.usePath("/pending");
     sink.end = 0;
-    var error_limit = try media.download(http, allocator, fixture.session, mxc, &sink, .{ .max_error_body_bytes = 4 });
+    var error_limit = try media.download(http, allocator, &fixture.session, mxc, &sink, .{ .max_error_body_bytes = 4 });
     defer error_limit.deinit(allocator);
     try std.testing.expect(error_limit.failed == .response_too_large);
     try std.testing.expectEqual(0, sink.end);
@@ -500,7 +500,7 @@ test "thumbnail encodes its options" {
     }) |options, target| {
         var sink_buf: [16]u8 = undefined;
         var sink: std.Io.Writer = .fixed(&sink_buf);
-        var outcome = try media.thumbnail(&fixture.client, allocator, fixture.session, mxc, &sink, options);
+        var outcome = try media.thumbnail(&fixture.client, allocator, &fixture.session, mxc, &sink, options);
         defer outcome.deinit(allocator);
         try std.testing.expectEqualStrings("image/png", outcome.downloaded.content_type.?);
         try std.testing.expectEqualStrings("thumbnail", sink.buffered());
@@ -521,9 +521,9 @@ test "encrypted uploads hide the file from the server and decrypt again" {
         var reader: std.Io.Reader = .fixed(&payload ++ "rest");
         const options: media.EncryptedUploadOptions = .{ .max_upload_size = payload.len, .progress = recorder.callback() };
         var uploaded = if (created)
-            try media.uploadCreatedEncrypted(http, allocator, fixture.session, mxc, &reader, payload.len, options)
+            try media.uploadCreatedEncrypted(http, allocator, &fixture.session, mxc, &reader, payload.len, options)
         else
-            try media.uploadEncrypted(http, allocator, fixture.session, &reader, payload.len, options);
+            try media.uploadEncrypted(http, allocator, &fixture.session, &reader, payload.len, options);
         defer uploaded.deinit(allocator);
         const file = uploaded.uploaded;
         try std.testing.expectEqualStrings(mxc, file.url);
@@ -546,14 +546,14 @@ test "encrypted uploads hide the file from the server and decrypt again" {
         var staging: std.Io.Writer.Allocating = .init(allocator);
         defer staging.deinit();
         recorder = .{};
-        var streamed = try media.downloadEncrypted(http, allocator, fixture.session, file, &staging.writer, .{ .timeout_ms = 9, .progress = recorder.callback() });
+        var streamed = try media.downloadEncrypted(http, allocator, &fixture.session, file, &staging.writer, .{ .timeout_ms = 9, .progress = recorder.callback() });
         defer streamed.deinit(allocator);
         try std.testing.expectEqual(payload.len, streamed.downloaded.bytes_written);
         try std.testing.expectEqualSlices(u8, &payload, staging.written());
         try recorder.expectComplete();
         try fixture.expectRequest("GET", download_path ++ "?timeout_ms=9");
 
-        var in_memory = try media.downloadEncryptedAlloc(http, allocator, fixture.session, file, .{});
+        var in_memory = try media.downloadEncryptedAlloc(http, allocator, &fixture.session, file, .{});
         defer in_memory.deinit(allocator);
         try std.testing.expectEqualSlices(u8, &payload, in_memory.decrypted);
         try fixture.expectRequest("GET", download_path);
@@ -582,10 +582,10 @@ test "encrypted downloads reject altered, truncated and oversized ciphertext" {
         }
         var staging: std.Io.Writer.Allocating = .init(allocator);
         defer staging.deinit();
-        var streamed = try media.downloadEncrypted(http, allocator, fixture.session, sealed.file, &staging.writer, .{});
+        var streamed = try media.downloadEncrypted(http, allocator, &fixture.session, sealed.file, &staging.writer, .{});
         defer streamed.deinit(allocator);
         try std.testing.expect(streamed.failed == .hash_mismatch);
-        var in_memory = try media.downloadEncryptedAlloc(http, allocator, fixture.session, sealed.file, .{});
+        var in_memory = try media.downloadEncryptedAlloc(http, allocator, &fixture.session, sealed.file, .{});
         defer in_memory.deinit(allocator);
         try std.testing.expect(in_memory.failed == .hash_mismatch);
     }
@@ -593,22 +593,22 @@ test "encrypted downloads reject altered, truncated and oversized ciphertext" {
     fixture.store(sealed.result.ciphertext);
     var staging: std.Io.Writer.Allocating = .init(allocator);
     defer staging.deinit();
-    var streamed = try media.downloadEncrypted(http, allocator, fixture.session, sealed.file, &staging.writer, .{ .max_body_bytes = payload.len - 1 });
+    var streamed = try media.downloadEncrypted(http, allocator, &fixture.session, sealed.file, &staging.writer, .{ .max_body_bytes = payload.len - 1 });
     defer streamed.deinit(allocator);
     try std.testing.expect(streamed.failed == .response_too_large);
-    var in_memory = try media.downloadEncryptedAlloc(http, allocator, fixture.session, sealed.file, .{ .max_body_bytes = payload.len - 1 });
+    var in_memory = try media.downloadEncryptedAlloc(http, allocator, &fixture.session, sealed.file, .{ .max_body_bytes = payload.len - 1 });
     defer in_memory.deinit(allocator);
     try std.testing.expect(in_memory.failed == .response_too_large);
 
     var failing: std.Io.Writer = .failing;
-    var unwritten = try media.downloadEncrypted(http, allocator, fixture.session, sealed.file, &failing, .{});
+    var unwritten = try media.downloadEncrypted(http, allocator, &fixture.session, sealed.file, &failing, .{});
     defer unwritten.deinit(allocator);
     try std.testing.expect(unwritten.failed == .write_failed);
 
     // A retry starts before the first ciphertext byte, so it does not disturb the cipher.
     try fixture.usePath("/flaky");
     staging.clearRetainingCapacity();
-    var retried = try media.downloadEncrypted(http, allocator, fixture.session, sealed.file, &staging.writer, .{ .retry = quick_retry });
+    var retried = try media.downloadEncrypted(http, allocator, &fixture.session, sealed.file, &staging.writer, .{ .retry = quick_retry });
     defer retried.deinit(allocator);
     try std.testing.expect(retried == .downloaded);
     try std.testing.expectEqualSlices(u8, &payload, staging.written());
@@ -688,25 +688,25 @@ test "invalid requests and sessions are refused before connecting" {
         .{ .filename = "a\x00b" },
         .{ .filename = "\xff" },
     }) |options| {
-        try expectFailed(allocator, .invalid_request, media.upload(http, allocator, session, &reader, 7, options));
-        try expectFailed(allocator, .invalid_request, media.uploadCreated(http, allocator, session, mxc, &reader, 7, options));
+        try expectFailed(allocator, .invalid_request, media.upload(http, allocator, &session, &reader, 7, options));
+        try expectFailed(allocator, .invalid_request, media.uploadCreated(http, allocator, &session, mxc, &reader, 7, options));
     }
-    try expectFailed(allocator, .file_too_large, media.upload(http, allocator, session, &reader, 7, .{ .max_upload_size = 6 }));
-    try expectFailed(allocator, .file_too_large, media.uploadCreated(http, allocator, session, mxc, &reader, 7, .{ .max_upload_size = 6 }));
-    try expectFailed(allocator, .file_too_large, media.uploadEncrypted(http, allocator, session, &reader, 7, .{ .max_upload_size = 6 }));
-    try expectFailed(allocator, .file_too_large, media.uploadCreatedEncrypted(http, allocator, session, mxc, &reader, 7, .{ .max_upload_size = 6 }));
+    try expectFailed(allocator, .file_too_large, media.upload(http, allocator, &session, &reader, 7, .{ .max_upload_size = 6 }));
+    try expectFailed(allocator, .file_too_large, media.uploadCreated(http, allocator, &session, mxc, &reader, 7, .{ .max_upload_size = 6 }));
+    try expectFailed(allocator, .file_too_large, media.uploadEncrypted(http, allocator, &session, &reader, 7, .{ .max_upload_size = 6 }));
+    try expectFailed(allocator, .file_too_large, media.uploadCreatedEncrypted(http, allocator, &session, mxc, &reader, 7, .{ .max_upload_size = 6 }));
 
     for ([_][]const u8{ "", "https://example.org/a", "mxc://example.org", "mxc://example.org/", "mxc://example.org/..", "mxc://example.org/a?b", "mxc://a/b/c" }) |bad| {
-        try expectFailed(allocator, .invalid_request, media.uploadCreated(http, allocator, session, bad, &reader, 7, .{}));
-        try expectFailed(allocator, .invalid_request, media.uploadCreatedEncrypted(http, allocator, session, bad, &reader, 7, .{}));
-        try expectFailed(allocator, .invalid_request, media.download(http, allocator, session, bad, &sink, .{}));
-        try expectFailed(allocator, .invalid_request, media.thumbnail(http, allocator, session, bad, &sink, .{ .width = 1, .height = 1 }));
+        try expectFailed(allocator, .invalid_request, media.uploadCreated(http, allocator, &session, bad, &reader, 7, .{}));
+        try expectFailed(allocator, .invalid_request, media.uploadCreatedEncrypted(http, allocator, &session, bad, &reader, 7, .{}));
+        try expectFailed(allocator, .invalid_request, media.download(http, allocator, &session, bad, &sink, .{}));
+        try expectFailed(allocator, .invalid_request, media.thumbnail(http, allocator, &session, bad, &sink, .{ .width = 1, .height = 1 }));
         const url = try allocator.dupe(u8, bad);
         defer allocator.free(url);
         var file = sealed.file;
         file.url = url;
-        try expectFailed(allocator, .invalid_request, media.downloadEncrypted(http, allocator, session, file, &sink, .{}));
-        try expectFailed(allocator, .invalid_request, media.downloadEncryptedAlloc(http, allocator, session, file, .{}));
+        try expectFailed(allocator, .invalid_request, media.downloadEncrypted(http, allocator, &session, file, &sink, .{}));
+        try expectFailed(allocator, .invalid_request, media.downloadEncryptedAlloc(http, allocator, &session, file, .{}));
     }
     for ([_]media.DownloadOptions{
         .{ .file_name = "" },
@@ -715,12 +715,12 @@ test "invalid requests and sessions are refused before connecting" {
         .{ .file_name = "a\x00" },
         .{ .file_name = "\xff" },
         .{ .timeout_ms = 1 << 53 },
-    }) |options| try expectFailed(allocator, .invalid_request, media.download(http, allocator, session, mxc, &sink, options));
+    }) |options| try expectFailed(allocator, .invalid_request, media.download(http, allocator, &session, mxc, &sink, options));
     for ([_]media.ThumbnailOptions{
         .{ .width = 0, .height = 1 },
         .{ .width = 1, .height = 0 },
         .{ .width = 1, .height = 1, .timeout_ms = 1 << 53 },
-    }) |options| try expectFailed(allocator, .invalid_request, media.thumbnail(http, allocator, session, mxc, &sink, options));
+    }) |options| try expectFailed(allocator, .invalid_request, media.thumbnail(http, allocator, &session, mxc, &sink, options));
     // No refused upload consumed the reader.
     try std.testing.expectEqualStrings("content", reader.buffered());
 
@@ -766,17 +766,17 @@ test "transfers honor their deadline and cancellation" {
 
         var sink_buf: [64]u8 = undefined;
         var sink: std.Io.Writer = .fixed(&sink_buf);
-        var downloading = try io.concurrent(media.download, .{ http, allocator, fixture.session, mxc, &sink, media.DownloadOptions{} });
+        var downloading = try io.concurrent(media.download, .{ http, allocator, &fixture.session, mxc, &sink, media.DownloadOptions{} });
         try fixture.server.expectCanceledAfterStall(&downloading, allocator);
         try fixture.server.releaseStall();
-        var decrypting = try io.concurrent(media.downloadEncrypted, .{ http, allocator, fixture.session, sealed.file, &sink, media.EncryptedDownloadOptions{} });
+        var decrypting = try io.concurrent(media.downloadEncrypted, .{ http, allocator, &fixture.session, sealed.file, &sink, media.EncryptedDownloadOptions{} });
         try fixture.server.expectCanceledAfterStall(&decrypting, allocator);
         try fixture.server.releaseStall();
     }
 
     try fixture.usePath("/stall");
     var reader: std.Io.Reader = .fixed("content");
-    var uploading = try io.concurrent(media.uploadEncrypted, .{ http, allocator, fixture.session, &reader, 7, media.EncryptedUploadOptions{} });
+    var uploading = try io.concurrent(media.uploadEncrypted, .{ http, allocator, &fixture.session, &reader, 7, media.EncryptedUploadOptions{} });
     try fixture.server.expectCanceledAfterStall(&uploading, allocator);
     try fixture.server.releaseStall();
 }

@@ -1,7 +1,6 @@
 const std = @import("std");
 
-const HttpClient = @import("HttpClient.zig");
-const json = @import("json.zig");
+const retry = @import("retry.zig");
 
 const RetryPolicy = @This();
 /// Maximum retry attempts after the initial attempt. `0` disables retries (1 total attempt).
@@ -18,48 +17,6 @@ max_server_delay_ms: u32 = 30_000,
 pub const none: RetryPolicy = .{};
 /// Bounded opt-in retry policy for safe repeatable requests.
 pub const default: RetryPolicy = .{ .max_retries = 3 };
-
-pub const Operation = struct {
-    method: std.http.Method,
-    repeatable_body: bool = true,
-
-    /// Retries are allowed only when both the HTTP method is safe (RFC 9110 §9.2.1)
-    /// and the request payload can be replayed identically.
-    pub fn isRetryable(self: Operation) bool {
-        return self.method.safe() and self.repeatable_body;
-    }
-};
-
-pub fn isRetryableStatus(status: u16) bool {
-    return switch (status) {
-        408, 429, 502, 503, 504 => true,
-        else => false,
-    };
-}
-
-pub fn shouldRetryError(self: RetryPolicy, operation: Operation, err: HttpClient.Error) bool {
-    if (self.max_retries == 0 or !operation.isRetryable()) return false;
-    return switch (err) {
-        error.ConnectionFailed, error.TruncatedResponse => true,
-        error.InvalidUrl,
-        error.UnsupportedScheme,
-        error.InvalidHeader,
-        error.UnsupportedOptions,
-        error.InsecureCredentials,
-        error.TlsFailed,
-        error.InvalidResponse,
-        error.ResponseTooLarge,
-        error.UnsupportedContentEncoding,
-        error.TooManyRedirects,
-        error.InvalidRedirect,
-        error.InsecureRedirect,
-        error.Timeout,
-        error.Canceled,
-        error.ConcurrencyUnavailable,
-        error.OutOfMemory,
-        => false,
-    };
-}
 
 /// Computes bounded exponential backoff with equal jitter in `[ceiling / 2, ceiling]`,
 /// where `ceiling = min(max_delay_ms, initial_delay_ms * 2^retry_index)`.
@@ -82,48 +39,13 @@ pub fn backoffDelayMs(self: RetryPolicy, retry_index: u8, random_u64: u64) u64 {
     return half + jitter;
 }
 
-pub const ResponseDecision = union(enum) {
-    /// Return the response to the caller without retrying.
-    return_response,
-    /// Free the intermediate response, sleep for the given milliseconds, and retry.
-    retry: u64,
-};
-
-/// Decides whether a received HTTP response should be retried and after what delay.
-/// Honors HTTP `Retry-After` on retryable responses, falling back to Matrix `retry_after_ms` on 429.
-/// Returns `.return_response` instead of retrying early when a server-supplied delay exceeds `max_server_delay_ms`.
-pub fn decideResponse(
-    self: RetryPolicy,
-    allocator: std.mem.Allocator,
-    operation: Operation,
-    retries_used: u8,
-    response: HttpClient.Response,
-    now_epoch_ms: i64,
-    random_u64: u64,
-) std.mem.Allocator.Error!ResponseDecision {
-    if (!operation.isRetryable() or retries_used >= self.max_retries or !isRetryableStatus(response.status)) {
-        return .return_response;
-    }
-
-    var server_delay_ms = if (response.retry_after) |header| parseRetryAfterMs(header, now_epoch_ms) else null;
-    if (server_delay_ms == null and response.status == 429) {
-        server_delay_ms = try parseMatrixRetryAfterMs(allocator, response.body);
-    }
-
-    if (server_delay_ms) |delay_ms| {
-        if (delay_ms > self.max_server_delay_ms) return .return_response;
-        return .{ .retry = delay_ms };
-    }
-    return .{ .retry = self.backoffDelayMs(retries_used, random_u64) };
-}
-
 /// Parses an RFC 9110 §10.2.3 `Retry-After` header (`delay-seconds` or HTTP-date) into milliseconds.
 /// Returns `null` when absent or malformed. Past HTTP-dates return `0`. Huge values saturate to `maxInt(u64)`.
 pub fn parseRetryAfterMs(header_value: []const u8, now_epoch_ms: i64) ?u64 {
     const trimmed = std.mem.trim(u8, header_value, " \t");
     if (trimmed.len == 0) return null;
 
-    if (parseDecimalSaturating(trimmed)) |seconds| {
+    if (retry.parseDecimalSaturating(trimmed)) |seconds| {
         return std.math.mul(u64, seconds, 1000) catch std.math.maxInt(u64);
     }
 
@@ -131,49 +53,6 @@ pub fn parseRetryAfterMs(header_value: []const u8, now_epoch_ms: i64) ?u64 {
     const target_ms: i128 = @as(i128, epoch_s) * 1000;
     if (target_ms <= now_epoch_ms) return 0;
     return std.math.cast(u64, target_ms - now_epoch_ms) orelse std.math.maxInt(u64);
-}
-
-const RateLimitBody = struct {
-    errcode: json.String,
-    retry_after_ms: RetryAfterMs = .{},
-
-    const RetryAfterMs = struct {
-        ms: ?u64 = null,
-
-        pub fn jsonParse(_: std.mem.Allocator, source: anytype, _: std.json.ParseOptions) std.json.ParseError(@TypeOf(source.*))!RetryAfterMs {
-            const raw = switch (try source.next()) {
-                .number => |digits| digits,
-                else => return error.UnexpectedToken,
-            };
-            const value = parseDecimalSaturating(raw) orelse return error.UnexpectedToken;
-            return .{ .ms = value };
-        }
-    };
-};
-
-/// Extracts `retry_after_ms` from a Matrix `M_LIMIT_EXCEEDED` JSON response body.
-/// Returns `null` for non-JSON, non-`M_LIMIT_EXCEEDED`, missing, or malformed values.
-pub fn parseMatrixRetryAfterMs(allocator: std.mem.Allocator, body: []const u8) std.mem.Allocator.Error!?u64 {
-    if (body.len == 0) return null;
-    const parsed = json.parse(RateLimitBody, allocator, body) catch |err| switch (err) {
-        error.OutOfMemory => return error.OutOfMemory,
-        else => return null,
-    };
-    defer parsed.deinit();
-
-    if (!std.mem.eql(u8, parsed.value.errcode.bytes, "M_LIMIT_EXCEEDED")) return null;
-    return parsed.value.retry_after_ms.ms;
-}
-
-fn parseDecimalSaturating(text: []const u8) ?u64 {
-    if (text.len == 0) return null;
-    var acc: u64 = 0;
-    for (text) |ch| {
-        if (!std.ascii.isDigit(ch)) return null;
-        acc = std.math.mul(u64, acc, 10) catch std.math.maxInt(u64);
-        acc = acc +| @as(u64, ch - '0');
-    }
-    return acc;
 }
 
 // RFC 9110 §5.6.7 requires recipients to accept both legacy date formats.
@@ -276,15 +155,6 @@ fn daysFromCivil(year: u16, month: u4, day: u8) i64 {
     const doy: u64 = (153 * (if (m > 2) m - 3 else m + 9) + 2) / 5 + day - 1;
     const doe: u64 = yoe * 365 + yoe / 4 - yoe / 100 + doy;
     return era * 146097 + @as(i64, @intCast(doe)) - 719468;
-}
-
-test "parseMatrixRetryAfterMs cleans up on every allocation failure" {
-    const body = "{\"errcode\":\"M_LIMIT_EXCEEDED\",\"error\":\"Slow down\",\"retry_after_ms\":250}";
-    try std.testing.checkAllAllocationFailures(std.testing.allocator, struct {
-        fn run(failing: std.mem.Allocator) !void {
-            try std.testing.expectEqual(@as(?u64, 250), try parseMatrixRetryAfterMs(failing, body));
-        }
-    }.run, .{});
 }
 
 test "daysFromCivil matches Unix epoch reference dates" {

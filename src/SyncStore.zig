@@ -227,7 +227,7 @@ pub fn apply(self: *SyncStore, since: ?[]const u8, batch: *const sync.Batch) App
     var stage: Stage = .{ .store = self, .arena = arena.allocator() };
     errdefer stage.abort();
 
-    const next_batch = try stage.dupe(batch.next_batch.bytes);
+    const next_batch = try stage.dupe(batch.next_batch);
     try self.account_data.ensureUnusedCapacity(self.allocator, batch.account_data.events.len);
     const account_data = try stage.keyed(batch.account_data.events, .account_data);
     const owned_account_data = try stage.own(account_data.items);
@@ -243,7 +243,7 @@ pub fn apply(self: *SyncStore, since: ?[]const u8, batch: *const sync.Batch) App
             try stage.owned_lists.ensureUnusedCapacity(stage.arena, 1);
             const copies = try self.allocator.alloc([]const u8, heroes.len);
             stage.owned_lists.appendAssumeCapacity(copies);
-            for (copies, heroes) |*copy, hero| copy.* = try stage.dupe(hero.bytes);
+            for (copies, heroes) |*copy, hero| copy.* = try stage.dupe(hero);
             staged.heroes = copies;
         }
         staged.change.unread = joined.unread_notifications;
@@ -274,7 +274,7 @@ pub fn apply(self: *SyncStore, since: ?[]const u8, batch: *const sync.Batch) App
     return .{
         .arena = arena,
         .since = saved_since,
-        .next_batch = batch.next_batch.bytes,
+        .next_batch = batch.next_batch,
         .rooms = changes,
         .account_data = account_data.items,
         .to_device = batch.to_device.events,
@@ -310,11 +310,11 @@ const StagedRoom = struct {
             freeStrings(gpa, target.heroes);
             target.heroes = heroes;
         }
-        if (self.change.summary.@"m.joined_member_count") |count| target.joined_member_count = count.value;
-        if (self.change.summary.@"m.invited_member_count") |count| target.invited_member_count = count.value;
+        if (self.change.summary.@"m.joined_member_count") |count| target.joined_member_count = count;
+        if (self.change.summary.@"m.invited_member_count") |count| target.invited_member_count = count;
         if (self.change.unread) |unread| {
-            target.highlight_count = unread.highlight_count.value;
-            target.notification_count = unread.notification_count.value;
+            target.highlight_count = unread.highlight_count;
+            target.notification_count = unread.notification_count;
         }
     }
 };
@@ -389,7 +389,7 @@ const Stage = struct {
             // Copied because the commit frees the token.
             if (self.store.next_batch) |from| staged.change.gap = .{
                 .from = try self.arena.dupe(u8, from),
-                .to = if (timeline.prev_batch) |token| token.bytes else null,
+                .to = timeline.prev_batch,
             };
         }
 

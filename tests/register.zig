@@ -93,7 +93,7 @@ test "checkUsernameAvailable reports availability and Matrix errors over loopbac
 
     {
         var outcome = try auth.checkUsernameAvailable(&f.client, allocator, try f.url(""), "taken", .{});
-        defer outcome.deinit();
+        defer outcome.deinit(allocator);
         try std.testing.expect(outcome == .failed and outcome.failed == .insecure_base_url);
         try std.testing.expectEqual(0, f.server.accepted.load(.acquire));
     }
@@ -102,7 +102,7 @@ test "checkUsernameAvailable reports availability and Matrix errors over loopbac
         .{ .username = "hidden", .available = false },
     }) |case| {
         var outcome = try auth.checkUsernameAvailable(&f.client, allocator, try f.url(""), case.username, options);
-        defer outcome.deinit();
+        defer outcome.deinit(allocator);
         try std.testing.expectEqual(case.available, outcome.available);
         try std.testing.expect(f.server.lastHeader("authorization") == null);
     }
@@ -112,14 +112,14 @@ test "checkUsernameAvailable reports availability and Matrix errors over loopbac
         .{ .path = "/unrecognized", .username = "alice", .errcode = "M_UNRECOGNIZED" },
     }) |case| {
         var outcome = try auth.checkUsernameAvailable(&f.client, allocator, try f.url(case.path), case.username, options);
-        defer outcome.deinit();
+        defer outcome.deinit(allocator);
         try std.testing.expectEqualStrings(case.errcode, outcome.failed.matrix_error.value.errcode);
         try std.testing.expectEqual(std.mem.eql(u8, case.path, "/unrecognized"), outcome.legacyAuthUnsupported());
     }
     {
         f.server.requests.store(0, .release);
         var outcome = try auth.checkUsernameAvailable(&f.client, allocator, try f.url("/redirect"), "alice", options);
-        defer outcome.deinit();
+        defer outcome.deinit(allocator);
         try std.testing.expectEqual(302, outcome.failed.http_status.status);
         try std.testing.expectEqual(1, f.server.requests.load(.acquire));
     }
@@ -134,7 +134,7 @@ test "checkUsernameAvailable reports availability and Matrix errors over loopbac
             .scheme_policy = .allow_loopback_http,
             .retry = case.retry,
         });
-        defer outcome.deinit();
+        defer outcome.deinit(allocator);
         try std.testing.expectEqual(case.requests, f.server.requests.load(.acquire));
         try std.testing.expectEqual(case.requests == 2, outcome == .available);
     }
@@ -249,7 +249,7 @@ test "register and checkUsernameAvailable enforce timeouts and propagate cancell
     try f.server.releaseStall();
     {
         var outcome = try auth.checkUsernameAvailable(&f.client, allocator, url, "alice", .{ .scheme_policy = .allow_loopback_http, .timeout = short });
-        defer outcome.deinit();
+        defer outcome.deinit(allocator);
         try std.testing.expectEqual(matrix.errors.TransportFailure.timeout, outcome.failed.transport);
     }
     try f.server.releaseStall();
@@ -266,7 +266,7 @@ test "register and checkUsernameAvailable enforce timeouts and propagate cancell
     const Available = struct {
         fn run(c: *matrix.HttpClient, a: std.mem.Allocator, base: []const u8) auth.AvailabilityError!void {
             var outcome = try auth.checkUsernameAvailable(c, a, base, "alice", .{ .scheme_policy = .allow_loopback_http, .timeout = .none });
-            outcome.deinit();
+            outcome.deinit(a);
         }
     };
     var available = try io.concurrent(Available.run, .{ &f.client, allocator, url });
@@ -303,7 +303,7 @@ test "register and checkUsernameAvailable clean up after every allocation failur
         }
         fn available(a: std.mem.Allocator, f: *Fixture) !void {
             var outcome = try auth.checkUsernameAvailable(&f.client, a, try f.url(""), "hidden", .{ .scheme_policy = .allow_loopback_http });
-            defer outcome.deinit();
+            defer outcome.deinit(a);
             try std.testing.expect(outcome == .available);
         }
     };

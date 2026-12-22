@@ -176,12 +176,12 @@ test "hierarchy encodes its query and follows pagination" {
     try fixture.init();
     defer fixture.deinit();
 
-    var first = try spaces.hierarchy(&fixture.client, gpa, fixture.session, request, .{});
+    var first = try spaces.hierarchy(&fixture.client, gpa, &fixture.session, request, .{});
     defer first.deinit(gpa);
     try std.testing.expectEqualStrings(path, fixture.server.lastTarget());
 
     try fixture.usePath("/base");
-    var second = try spaces.hierarchy(&fixture.client, gpa, fixture.session, .{
+    var second = try spaces.hierarchy(&fixture.client, gpa, &fixture.session, .{
         .room_id = request.room_id,
         .from = first.page.next_batch,
         .limit = 50,
@@ -192,7 +192,7 @@ test "hierarchy encodes its query and follows pagination" {
     try std.testing.expectEqualStrings("/base" ++ path ++ "?suggested_only=true&limit=50&max_depth=0&from=p%262", fixture.server.lastTarget());
     try std.testing.expectEqual(2, second.page.rooms.len);
 
-    var third = try spaces.hierarchy(&fixture.client, gpa, fixture.session, .{ .room_id = request.room_id, .max_depth = 3 }, .{});
+    var third = try spaces.hierarchy(&fixture.client, gpa, &fixture.session, .{ .room_id = request.room_id, .max_depth = 3 }, .{});
     defer third.deinit(gpa);
     try std.testing.expectEqualStrings("/base" ++ path ++ "?max_depth=3", fixture.server.lastTarget());
 }
@@ -213,7 +213,7 @@ test "hierarchy classifies failures after one attempt" {
         .{ .path = "", .options = .{ .max_body_bytes = 100 }, .expected = .response_too_large },
     }, 1..) |case, count| {
         try fixture.usePath(case.path);
-        var outcome = try spaces.hierarchy(&fixture.client, gpa, fixture.session, request, case.options);
+        var outcome = try spaces.hierarchy(&fixture.client, gpa, &fixture.session, request, case.options);
         defer outcome.deinit(gpa);
         try std.testing.expectEqual(case.expected, std.meta.activeTag(outcome.failed));
         switch (outcome.failed) {
@@ -234,20 +234,20 @@ test "hierarchy refuses invalid requests and sessions before connecting" {
         .{ .room_id = "!s:x", .from = "" },
         .{ .room_id = "!s:x", .limit = 0 },
     }) |invalid| {
-        var outcome = try spaces.hierarchy(&fixture.client, gpa, fixture.session, invalid, .{});
+        var outcome = try spaces.hierarchy(&fixture.client, gpa, &fixture.session, invalid, .{});
         defer outcome.deinit(gpa);
         try std.testing.expect(outcome.failed == .invalid_request);
     }
     var session = fixture.session;
     var insecure = "http://example.org".*;
     session.base_url = &insecure;
-    var outcome = try spaces.hierarchy(&fixture.client, gpa, session, request, .{});
+    var outcome = try spaces.hierarchy(&fixture.client, gpa, &session, request, .{});
     defer outcome.deinit(gpa);
     try std.testing.expect(outcome.failed == .insecure_base_url);
     session = fixture.session;
     var bad_token = "a\r\nb".*;
     session.access_token = &bad_token;
-    var bad = try spaces.hierarchy(&fixture.client, gpa, session, request, .{});
+    var bad = try spaces.hierarchy(&fixture.client, gpa, &session, request, .{});
     defer bad.deinit(gpa);
     try std.testing.expect(bad.failed == .invalid_access_token);
     try std.testing.expectEqual(0, fixture.server.accepted.load(.acquire));
@@ -258,20 +258,20 @@ test "hierarchy retries only when asked and honors its deadline and cancellation
     try fixture.init();
     defer fixture.deinit();
     try fixture.usePath("/retry");
-    var retried = try spaces.hierarchy(&fixture.client, gpa, fixture.session, request, .{ .retry = .{ .max_retries = 1, .initial_delay_ms = 0 } });
+    var retried = try spaces.hierarchy(&fixture.client, gpa, &fixture.session, request, .{ .retry = .{ .max_retries = 1, .initial_delay_ms = 0 } });
     defer retried.deinit(gpa);
     try std.testing.expect(retried == .page);
     try std.testing.expectEqual(2, fixture.server.requests.load(.acquire));
 
     try fixture.usePath("/stall");
-    var outcome = try spaces.hierarchy(&fixture.client, gpa, fixture.session, request, .{
+    var outcome = try spaces.hierarchy(&fixture.client, gpa, &fixture.session, request, .{
         .timeout = .{ .duration = .{ .raw = .fromMilliseconds(150), .clock = .awake } },
     });
     defer outcome.deinit(gpa);
     try std.testing.expectEqual(.timeout, outcome.failed.transport);
     try fixture.server.releaseStall();
 
-    var future = try std.testing.io.concurrent(spaces.hierarchy, .{ &fixture.client, gpa, fixture.session, request, spaces.HierarchyOptions{} });
+    var future = try std.testing.io.concurrent(spaces.hierarchy, .{ &fixture.client, gpa, &fixture.session, request, spaces.HierarchyOptions{} });
     try fixture.server.expectCanceledAfterStall(&future, gpa);
     try fixture.server.releaseStall();
 }
@@ -284,7 +284,7 @@ test "hierarchy cleans up after every allocation failure" {
         try fixture.usePath(prefix);
         try oom.sweep(struct {
             fn run(allocator: std.mem.Allocator, target: *Fixture) !void {
-                var outcome = try spaces.hierarchy(&target.client, allocator, target.session, request, .{});
+                var outcome = try spaces.hierarchy(&target.client, allocator, &target.session, request, .{});
                 outcome.deinit(allocator);
             }
         }.run, .{&fixture});

@@ -171,7 +171,6 @@ pub const ProcessSyncError = error{ Canceled, OutOfMemory } || Machine.Error;
 pub const FlushError = error{ Canceled, ConcurrencyUnavailable, OutOfMemory } || Machine.Error;
 pub const SendError = error{ Canceled, ConcurrencyUnavailable, OutOfMemory } || Machine.Error;
 pub const StateError = error{ Canceled, OutOfMemory } || Machine.Error;
-pub const DecryptError = error{OutOfMemory} || Machine.Error;
 
 pub const OutgoingRequest = struct {
     id: []const u8,
@@ -217,13 +216,10 @@ pub fn processSyncChanges(
     const a = arena.allocator();
 
     const to_device_json = try encodeRawEvents(a, batch.to_device.events);
-    const changed_json = try encodeJsonStrings(a, batch.device_lists.changed);
-    const left_json = try encodeJsonStrings(a, batch.device_lists.left);
-    const otks_json = try encodeOtkCounts(a, &batch.device_one_time_keys_count);
-    const fallback_json = if (batch.device_unused_fallback_key_types) |types|
-        try encodeJsonStrings(a, types)
-    else
-        "null";
+    const changed_json = try std.json.Stringify.valueAlloc(a, batch.device_lists.changed, .{});
+    const left_json = try std.json.Stringify.valueAlloc(a, batch.device_lists.left, .{});
+    const otks_json = try std.json.Stringify.valueAlloc(a, batch.device_one_time_keys_count, .{});
+    const fallback_json = try std.json.Stringify.valueAlloc(a, batch.device_unused_fallback_key_types, .{});
 
     return self.machine.receiveSyncChanges(allocator, .{
         .to_device_json = to_device_json,
@@ -573,7 +569,7 @@ fn sendEncryptedLocked(
 /// Matrix v1.19 ignores an `m.relates_to` inside the encrypted payload: the homeserver only sees the
 /// cleartext one, so the client must agree with it, even when there is none. The backend prefers the
 /// payload's.
-fn useCleartextRelation(allocator: std.mem.Allocator, arena: std.mem.Allocator, event: std.json.Value, raw_event: []const u8) DecryptError!void {
+fn useCleartextRelation(allocator: std.mem.Allocator, arena: std.mem.Allocator, event: std.json.Value, raw_event: []const u8) StateError!void {
     const content = if (event.object.getPtr("content")) |content| switch (content.*) {
         .object => |*object| object,
         else => return,
@@ -603,14 +599,19 @@ fn useCleartextRelation(allocator: std.mem.Allocator, arena: std.mem.Allocator, 
 
 /// Decrypts an `m.room.encrypted` event of a timeline and reports how far its sender is trusted. The decrypted content's `m.relates_to` is
 /// the cleartext one or absent, as the payload's is ignored. `json` still holds the backend's output.
-/// Caller must not invoke concurrently with other operations on the same `Client`.
+/// Waits for the other operations on this `Client`, including their requests.
 pub fn decryptRoomEvent(
     self: *Client,
+    io: std.Io,
     allocator: std.mem.Allocator,
     room_id: []const u8,
     raw_event: matrix.sync.RawEvent,
-) DecryptError!DecryptedRoomEvent {
-    const json_bytes = try self.machine.decryptRoomEvent(allocator, room_id, raw_event.bytes);
+) StateError!DecryptedRoomEvent {
+    const json_bytes = blk: {
+        try self.lock(io);
+        defer self.release(io);
+        break :blk try self.machine.decryptRoomEvent(allocator, room_id, raw_event.bytes);
+    };
     errdefer allocator.free(json_bytes);
 
     const doc = matrix.parseJson(allocator, json_bytes) catch |err| switch (err) {
@@ -1552,40 +1553,4 @@ fn writeRawEvents(w: *std.Io.Writer, events: []const matrix.sync.RawEvent) std.I
         try w.writeAll(ev.bytes);
     }
     try w.writeByte(']');
-}
-
-fn encodeJsonStrings(allocator: std.mem.Allocator, values: anytype) std.mem.Allocator.Error![]u8 {
-    var out: std.Io.Writer.Allocating = .init(allocator);
-    defer out.deinit();
-    writeJsonStrings(&out.writer, values) catch return error.OutOfMemory;
-    return out.toOwnedSlice();
-}
-
-fn writeJsonStrings(w: *std.Io.Writer, values: anytype) std.Io.Writer.Error!void {
-    try w.writeByte('[');
-    for (values, 0..) |item, i| {
-        if (i > 0) try w.writeByte(',');
-        try std.json.Stringify.encodeJsonString(item.bytes, .{}, w);
-    }
-    try w.writeByte(']');
-}
-
-fn encodeOtkCounts(allocator: std.mem.Allocator, counts: anytype) std.mem.Allocator.Error![]u8 {
-    var out: std.Io.Writer.Allocating = .init(allocator);
-    defer out.deinit();
-    writeOtkCounts(&out.writer, counts) catch return error.OutOfMemory;
-    return out.toOwnedSlice();
-}
-
-fn writeOtkCounts(w: *std.Io.Writer, counts: anytype) std.Io.Writer.Error!void {
-    try w.writeByte('{');
-    var it = counts.map.iterator();
-    var first = true;
-    while (it.next()) |entry| {
-        if (!first) try w.writeByte(',');
-        first = false;
-        try std.json.Stringify.encodeJsonString(entry.key_ptr.*, .{}, w);
-        try w.print(":{d}", .{entry.value_ptr.value});
-    }
-    try w.writeByte('}');
 }

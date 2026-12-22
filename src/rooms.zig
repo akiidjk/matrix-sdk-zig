@@ -9,6 +9,7 @@ const endpoint = @import("endpoint.zig");
 const HttpClient = @import("HttpClient.zig");
 const identifiers = @import("identifiers.zig");
 const json = @import("json.zig");
+const Sent = @import("send.zig").Sent;
 const ServerName = @import("ServerName.zig");
 const Session = @import("auth.zig").Session;
 const sync = @import("sync.zig");
@@ -75,13 +76,12 @@ pub const RoomOutcome = union(enum) {
 };
 
 pub const EventOutcome = union(enum) {
-    /// Validated with `EventId.parse`.
-    event_id: []u8,
+    sent: Sent,
     failed: Failure,
 
     pub fn deinit(self: *EventOutcome, allocator: std.mem.Allocator) void {
         switch (self.*) {
-            .event_id => |id| allocator.free(id),
+            .sent => |sent| allocator.free(sent.event_id),
             .failed => |*reason| reason.deinit(),
         }
         self.* = undefined;
@@ -186,7 +186,7 @@ pub const CreateRequest = struct {
 };
 
 /// `POST /_matrix/client/v3/createRoom`. Repeating it after an unknown result can create a second room.
-pub fn create(client: *HttpClient, allocator: std.mem.Allocator, session: Session, request: CreateRequest, options: Options) Error!RoomOutcome {
+pub fn create(client: *HttpClient, allocator: std.mem.Allocator, session: *const Session, request: CreateRequest, options: Options) Error!RoomOutcome {
     if (!try isValidCreate(allocator, request)) return .{ .failed = .invalid_request };
     const body = try stringify(allocator, .{
         .name = request.name,
@@ -226,7 +226,7 @@ pub const JoinRequest = struct {
 };
 
 /// `POST /_matrix/client/v3/join/{roomIdOrAlias}`.
-pub fn join(client: *HttpClient, allocator: std.mem.Allocator, session: Session, request: JoinRequest, options: Options) Error!RoomOutcome {
+pub fn join(client: *HttpClient, allocator: std.mem.Allocator, session: *const Session, request: JoinRequest, options: Options) Error!RoomOutcome {
     if (!isValidJoin(request)) return .{ .failed = .invalid_request };
     return joinOrKnock(client, allocator, session, "join", request, options);
 }
@@ -234,12 +234,12 @@ pub fn join(client: *HttpClient, allocator: std.mem.Allocator, session: Session,
 pub const KnockRequest = JoinRequest;
 
 /// `POST /_matrix/client/v3/knock/{roomIdOrAlias}`. The room must allow knocking.
-pub fn knock(client: *HttpClient, allocator: std.mem.Allocator, session: Session, request: KnockRequest, options: Options) Error!RoomOutcome {
+pub fn knock(client: *HttpClient, allocator: std.mem.Allocator, session: *const Session, request: KnockRequest, options: Options) Error!RoomOutcome {
     if (!isValidJoin(request)) return .{ .failed = .invalid_request };
     return joinOrKnock(client, allocator, session, "knock", request, options);
 }
 
-fn joinOrKnock(client: *HttpClient, allocator: std.mem.Allocator, session: Session, action: []const u8, request: JoinRequest, options: Options) Error!RoomOutcome {
+fn joinOrKnock(client: *HttpClient, allocator: std.mem.Allocator, session: *const Session, action: []const u8, request: JoinRequest, options: Options) Error!RoomOutcome {
     var path: std.Io.Writer.Allocating = .init(allocator);
     defer path.deinit();
     writeJoinPath(&path.writer, action, request) catch return error.OutOfMemory;
@@ -260,7 +260,7 @@ fn writeJoinPath(w: *std.Io.Writer, action: []const u8, request: JoinRequest) st
 }
 
 /// `POST /_matrix/client/v3/rooms/{roomId}/leave`. Also rejects an invite.
-pub fn leave(client: *HttpClient, allocator: std.mem.Allocator, session: Session, room_id: []const u8, reason: ?[]const u8, options: Options) Error!Outcome {
+pub fn leave(client: *HttpClient, allocator: std.mem.Allocator, session: *const Session, room_id: []const u8, reason: ?[]const u8, options: Options) Error!Outcome {
     if (!isRoomId(room_id) or !isText(reason)) return .{ .failed = .invalid_request };
     const path = try std.fmt.allocPrint(allocator, rooms_path ++ "{f}/leave", .{uri.escaped(room_id)});
     defer allocator.free(path);
@@ -275,7 +275,7 @@ pub const InviteRequest = struct {
 };
 
 /// `POST /_matrix/client/v3/rooms/{roomId}/invite`.
-pub fn invite(client: *HttpClient, allocator: std.mem.Allocator, session: Session, request: InviteRequest, options: Options) Error!Outcome {
+pub fn invite(client: *HttpClient, allocator: std.mem.Allocator, session: *const Session, request: InviteRequest, options: Options) Error!Outcome {
     if (!isRoomId(request.room_id) or !isText(request.reason)) return .{ .failed = .invalid_request };
     _ = UserId.parseHistorical(request.user_id) catch return .{ .failed = .invalid_request };
     const path = try std.fmt.allocPrint(allocator, rooms_path ++ "{f}/invite", .{uri.escaped(request.room_id)});
@@ -291,21 +291,21 @@ pub const ModerationRequest = struct {
 };
 
 /// `POST /_matrix/client/v3/rooms/{roomId}/kick`. Needs the power level to kick.
-pub fn kick(client: *HttpClient, allocator: std.mem.Allocator, session: Session, request: ModerationRequest, options: Options) Error!Outcome {
+pub fn kick(client: *HttpClient, allocator: std.mem.Allocator, session: *const Session, request: ModerationRequest, options: Options) Error!Outcome {
     return moderate(client, allocator, session, "kick", request, options);
 }
 
 /// `POST /_matrix/client/v3/rooms/{roomId}/ban`. Needs the power level to ban.
-pub fn ban(client: *HttpClient, allocator: std.mem.Allocator, session: Session, request: ModerationRequest, options: Options) Error!Outcome {
+pub fn ban(client: *HttpClient, allocator: std.mem.Allocator, session: *const Session, request: ModerationRequest, options: Options) Error!Outcome {
     return moderate(client, allocator, session, "ban", request, options);
 }
 
 /// `POST /_matrix/client/v3/rooms/{roomId}/unban`. Needs the power level to ban.
-pub fn unban(client: *HttpClient, allocator: std.mem.Allocator, session: Session, request: ModerationRequest, options: Options) Error!Outcome {
+pub fn unban(client: *HttpClient, allocator: std.mem.Allocator, session: *const Session, request: ModerationRequest, options: Options) Error!Outcome {
     return moderate(client, allocator, session, "unban", request, options);
 }
 
-fn moderate(client: *HttpClient, allocator: std.mem.Allocator, session: Session, action: []const u8, request: ModerationRequest, options: Options) Error!Outcome {
+fn moderate(client: *HttpClient, allocator: std.mem.Allocator, session: *const Session, action: []const u8, request: ModerationRequest, options: Options) Error!Outcome {
     if (!isRoomId(request.room_id) or !isText(request.reason)) return .{ .failed = .invalid_request };
     _ = UserId.parseHistorical(request.user_id) catch return .{ .failed = .invalid_request };
     const path = try std.fmt.allocPrint(allocator, rooms_path ++ "{f}/{s}", .{ uri.escaped(request.room_id), action });
@@ -327,7 +327,7 @@ pub const MembersRequest = struct {
 
 /// `GET /_matrix/client/v3/rooms/{roomId}/members`. The default `Options.max_body_bytes` can be
 /// too small for a large room.
-pub fn members(client: *HttpClient, allocator: std.mem.Allocator, session: Session, request: MembersRequest, options: Options) Error!MembersOutcome {
+pub fn members(client: *HttpClient, allocator: std.mem.Allocator, session: *const Session, request: MembersRequest, options: Options) Error!MembersOutcome {
     if (!isRoomId(request.room_id)) return .{ .failed = .invalid_request };
     if (request.at) |token| if (token.len == 0) return .{ .failed = .invalid_request };
     var path: std.Io.Writer.Allocating = .init(allocator);
@@ -377,7 +377,7 @@ pub const StateRequest = struct {
 
 /// `GET /_matrix/client/v3/rooms/{roomId}/state/{eventType}/{stateKey}`. The server answers 404
 /// `M_NOT_FOUND` when the room has no such state.
-pub fn getState(client: *HttpClient, allocator: std.mem.Allocator, session: Session, request: StateRequest, options: Options) Error!StateOutcome {
+pub fn getState(client: *HttpClient, allocator: std.mem.Allocator, session: *const Session, request: StateRequest, options: Options) Error!StateOutcome {
     if (!isValidState(request.room_id, request.event_type, request.state_key)) return .{ .failed = .invalid_request };
     const path = try statePath(allocator, request.room_id, request.event_type, request.state_key);
     defer allocator.free(path);
@@ -409,7 +409,7 @@ pub const PutStateRequest = struct {
 
 /// `PUT /_matrix/client/v3/rooms/{roomId}/state/{eventType}/{stateKey}`. Repeating it after an
 /// unknown result can send a second state event.
-pub fn putState(client: *HttpClient, allocator: std.mem.Allocator, session: Session, request: PutStateRequest, options: Options) Error!EventOutcome {
+pub fn putState(client: *HttpClient, allocator: std.mem.Allocator, session: *const Session, request: PutStateRequest, options: Options) Error!EventOutcome {
     if (!isValidState(request.room_id, request.event_type, request.state_key) or !try json.isObject(allocator, request.content))
         return .{ .failed = .invalid_request };
     const path = try statePath(allocator, request.room_id, request.event_type, request.state_key);
@@ -424,7 +424,7 @@ pub fn putState(client: *HttpClient, allocator: std.mem.Allocator, session: Sess
     defer doc.deinit();
     const id = doc.value.event_id.bytes;
     if (!isEventId(id)) return .{ .failed = .invalid_response };
-    return .{ .event_id = try allocator.dupe(u8, id) };
+    return .{ .sent = .{ .event_id = try allocator.dupe(u8, id) } };
 }
 
 fn isValidState(room_id: []const u8, event_type: []const u8, state_key: []const u8) bool {
@@ -445,7 +445,7 @@ pub const Typing = struct {
 };
 
 /// `PUT /_matrix/client/v3/rooms/{roomId}/typing/{userId}` for the session's user.
-pub fn setTyping(client: *HttpClient, allocator: std.mem.Allocator, session: Session, typing: Typing, options: Options) Error!Outcome {
+pub fn setTyping(client: *HttpClient, allocator: std.mem.Allocator, session: *const Session, typing: Typing, options: Options) Error!Outcome {
     if (!isRoomId(typing.room_id)) return .{ .failed = .invalid_request };
     const path = try std.fmt.allocPrint(allocator, rooms_path ++ "{f}/typing/{f}", .{ uri.escaped(typing.room_id), uri.escaped(session.user_id) });
     defer allocator.free(path);
@@ -470,7 +470,7 @@ pub const Receipt = struct {
 };
 
 /// `POST /_matrix/client/v3/rooms/{roomId}/receipt/{receiptType}/{eventId}`.
-pub fn sendReceipt(client: *HttpClient, allocator: std.mem.Allocator, session: Session, receipt: Receipt, options: Options) Error!Outcome {
+pub fn sendReceipt(client: *HttpClient, allocator: std.mem.Allocator, session: *const Session, receipt: Receipt, options: Options) Error!Outcome {
     if (!isRoomId(receipt.room_id) or !isEventId(receipt.event_id)) return .{ .failed = .invalid_request };
     if (receipt.thread_id) |id| if (!std.mem.eql(u8, id, "main") and !isEventId(id)) return .{ .failed = .invalid_request };
     const kind = switch (receipt.kind) {
@@ -494,7 +494,7 @@ pub const ReadMarkers = struct {
 };
 
 /// `POST /_matrix/client/v3/rooms/{roomId}/read_markers`.
-pub fn setReadMarkers(client: *HttpClient, allocator: std.mem.Allocator, session: Session, markers: ReadMarkers, options: Options) Error!Outcome {
+pub fn setReadMarkers(client: *HttpClient, allocator: std.mem.Allocator, session: *const Session, markers: ReadMarkers, options: Options) Error!Outcome {
     if (!isRoomId(markers.room_id)) return .{ .failed = .invalid_request };
     for ([_]?[]const u8{ markers.fully_read, markers.read, markers.read_private }) |optional| {
         if (optional) |id| if (!isEventId(id)) return .{ .failed = .invalid_request };
@@ -507,7 +507,7 @@ pub fn setReadMarkers(client: *HttpClient, allocator: std.mem.Allocator, session
 
 /// `POST /_matrix/client/v3/user/{userId}/filter` for the session's user.
 /// `filter` is a JSON object sent unchanged.
-pub fn uploadFilter(client: *HttpClient, allocator: std.mem.Allocator, session: Session, filter: []const u8, options: Options) Error!FilterOutcome {
+pub fn uploadFilter(client: *HttpClient, allocator: std.mem.Allocator, session: *const Session, filter: []const u8, options: Options) Error!FilterOutcome {
     if (!try json.isObject(allocator, filter)) return .{ .failed = .invalid_request };
     const path = try std.fmt.allocPrint(allocator, "/_matrix/client/v3/user/{f}/filter", .{uri.escaped(session.user_id)});
     defer allocator.free(path);
@@ -563,7 +563,7 @@ fn stringify(allocator: std.mem.Allocator, value: anytype) error{OutOfMemory}![]
     return std.json.Stringify.valueAlloc(allocator, value, .{ .emit_null_optional_fields = false });
 }
 
-fn requestRoomId(client: *HttpClient, allocator: std.mem.Allocator, session: Session, path: []const u8, body: []const u8, options: Options) Error!RoomOutcome {
+fn requestRoomId(client: *HttpClient, allocator: std.mem.Allocator, session: *const Session, path: []const u8, body: []const u8, options: Options) Error!RoomOutcome {
     var result = try send(client, allocator, session, .post, path, body, options);
     const response = switch (result) {
         .ok => |*response| response,
@@ -577,11 +577,11 @@ fn requestRoomId(client: *HttpClient, allocator: std.mem.Allocator, session: Ses
     return .{ .room_id = try allocator.dupe(u8, id) };
 }
 
-fn perform(client: *HttpClient, allocator: std.mem.Allocator, session: Session, method: endpoint.Method, path: []const u8, value: anytype, options: Options) Error!Outcome {
+fn perform(client: *HttpClient, allocator: std.mem.Allocator, session: *const Session, method: endpoint.Method, path: []const u8, value: anytype, options: Options) Error!Outcome {
     return endpoint.perform(Outcome, client, allocator, session, method, path, value, requestOptions(options));
 }
 
-fn send(client: *HttpClient, allocator: std.mem.Allocator, session: Session, method: endpoint.Method, path: []const u8, body: []const u8, options: Options) Error!endpoint.Result(Failure) {
+fn send(client: *HttpClient, allocator: std.mem.Allocator, session: *const Session, method: endpoint.Method, path: []const u8, body: []const u8, options: Options) Error!endpoint.Result(Failure) {
     return endpoint.send(Failure, client, allocator, session, method, path, body, requestOptions(options));
 }
 
