@@ -301,7 +301,7 @@ test "classifyFailure separates retryable and terminal send failures" {
 
     try std.testing.expectEqual(Outbox.FailureDisposition.retryable, Outbox.classifyFailure(.{ .transport = .connection_failed }));
     try std.testing.expectEqual(Outbox.FailureDisposition.retryable, Outbox.classifyFailure(.response_too_large));
-    try std.testing.expectEqual(Outbox.FailureDisposition.retryable, Outbox.classifyFailure(.invalid_send_response));
+    try std.testing.expectEqual(Outbox.FailureDisposition.retryable, Outbox.classifyFailure(.invalid_response));
     try std.testing.expectEqual(Outbox.FailureDisposition.retryable, Outbox.classifyFailure(.{ .http_status = .{ .status = 429 } }));
     try std.testing.expectEqual(Outbox.FailureDisposition.retryable, Outbox.classifyFailure(.{ .http_status = .{ .status = 502 } }));
     try std.testing.expectEqual(Outbox.FailureDisposition.retryable, Outbox.classifyFailure(.{ .encryption_check = .{ .transport = .timeout } }));

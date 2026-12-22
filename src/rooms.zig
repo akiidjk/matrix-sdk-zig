@@ -12,7 +12,7 @@ const json = @import("json.zig");
 const ServerName = @import("ServerName.zig");
 const Session = @import("auth.zig").Session;
 const sync = @import("sync.zig");
-const transport_error = @import("transport_error.zig");
+const errors = @import("errors.zig");
 const uri = @import("uri.zig");
 const UserId = @import("UserId.zig");
 
@@ -32,13 +32,13 @@ pub const Failure = union(enum) {
     insecure_base_url,
     invalid_access_token,
     /// Non-200 HTTP error carrying a valid Matrix standard error JSON payload.
-    matrix_error: transport_error.MatrixHttpError,
+    matrix_error: errors.MatrixHttpError,
     /// Non-200 HTTP response without a valid Matrix error payload (including unfollowed 3xx).
-    http_status: transport_error.HttpStatus,
+    http_status: errors.HttpStatus,
     response_too_large,
     /// HTTP 200 response that is not a JSON object or lacks a valid ID.
     invalid_response,
-    transport: transport_error.TransportFailure,
+    transport: errors.TransportFailure,
 
     pub fn deinit(self: *Failure) void {
         switch (self.*) {

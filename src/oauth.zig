@@ -4,7 +4,7 @@ const std = @import("std");
 const discovery = @import("discovery.zig");
 const HttpClient = @import("HttpClient.zig");
 const json = @import("json.zig");
-const transport_error = @import("transport_error.zig");
+const errors = @import("errors.zig");
 const uri = @import("uri.zig");
 const ZeroingAllocator = @import("secret.zig").ZeroingAllocator;
 const freeSecret = @import("secret.zig").freeSecret;
@@ -19,8 +19,8 @@ const api_scope = "urn:matrix:client:api:*";
 const device_scope_prefix = "urn:matrix:client:device:";
 
 pub const SchemePolicy = discovery.SchemePolicy;
-pub const TransportFailure = transport_error.TransportFailure;
-pub const MatrixHttpError = transport_error.MatrixHttpError;
+const TransportFailure = errors.TransportFailure;
+const MatrixHttpError = errors.MatrixHttpError;
 
 /// Authorization server metadata. Endpoints are kept exactly as the server sent them.
 pub const AuthMetadata = struct {
@@ -219,15 +219,16 @@ pub const MetadataFailure = union(enum) {
     /// Non-200 HTTP error carrying a valid Matrix standard error JSON payload.
     matrix_error: MatrixHttpError,
     /// Non-200 HTTP response without a valid Matrix error payload (including unfollowed 3xx).
-    http_status: u16,
+    http_status: errors.HttpStatus,
     response_too_large,
     /// HTTP 200 response that `parseAuthMetadata` rejected.
-    invalid_metadata,
+    invalid_response,
     transport: TransportFailure,
 
     pub fn deinit(self: *MetadataFailure) void {
         switch (self.*) {
             .matrix_error => |*err| err.deinit(),
+            .http_status => |*status| status.deinit(),
             else => {},
         }
         self.* = undefined;
@@ -250,7 +251,7 @@ pub const AuthMetadataOutcome = union(enum) {
     /// back to `auth.getLoginFlows`.
     pub fn oauthUnsupported(self: AuthMetadataOutcome) bool {
         return self == .failed and self.failed == .matrix_error and
-            transport_error.isUnrecognized(self.failed.matrix_error);
+            errors.isUnrecognized(self.failed.matrix_error);
     }
 };
 
@@ -289,11 +290,11 @@ pub fn getAuthMetadata(
     }) catch |err| return .{ .failed = try requestFailure(MetadataFailure, err) };
     defer response.deinit(allocator);
 
-    if (response.status != 200) return .{ .failed = try transport_error.statusFailure(MetadataFailure, allocator, response) };
+    if (response.status != 200) return .{ .failed = try errors.statusFailure(MetadataFailure, allocator, response) };
     const metadata = parseAuthMetadata(allocator, response.body, options.max_body_bytes, options.scheme_policy) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         error.ResponseTooLarge => return .{ .failed = .response_too_large },
-        error.InvalidMetadata => return .{ .failed = .invalid_metadata },
+        error.InvalidMetadata => return .{ .failed = .invalid_response },
     };
     return .{ .metadata = metadata };
 }
@@ -304,7 +305,7 @@ fn requestFailure(comptime Failure: type, err: HttpClient.Error) error{ Canceled
         error.Canceled => error.Canceled,
         error.ConcurrencyUnavailable => error.ConcurrencyUnavailable,
         error.ResponseTooLarge => .response_too_large,
-        else => .{ .transport = transport_error.map(err) },
+        else => .{ .transport = errors.map(err) },
     };
 }
 
@@ -683,8 +684,11 @@ pub fn parseTokenResponse(
 pub const OAuthHttpError = struct {
     status: u16,
     info: OAuthErrorInfo,
+    /// HTTP Retry-After header.
+    retry_after: ?[]const u8 = null,
 
     pub fn deinit(self: *OAuthHttpError, allocator: std.mem.Allocator) void {
+        if (self.retry_after) |header| allocator.free(header);
         self.info.deinit(allocator);
         self.* = undefined;
     }
@@ -715,11 +719,14 @@ fn parseErrorResponse(allocator: std.mem.Allocator, body: []const u8) std.mem.Al
 
 fn errorResponseFailure(comptime Failure: type, allocator: std.mem.Allocator, response: HttpClient.Response) std.mem.Allocator.Error!Failure {
     if (response.status >= 400 and response.body.len != 0) {
-        if (try parseErrorResponse(allocator, response.body)) |info| {
-            return .{ .oauth_error = .{ .status = response.status, .info = info } };
+        if (try parseErrorResponse(allocator, response.body)) |parsed| {
+            var info = parsed;
+            errdefer info.deinit(allocator);
+            const retry_after = if (response.retry_after) |header| try allocator.dupe(u8, header) else null;
+            return .{ .oauth_error = .{ .status = response.status, .info = info, .retry_after = retry_after } };
         }
     }
-    return .{ .http_status = response.status };
+    return .{ .http_status = try .init(allocator, response) };
 }
 
 pub const TokenFailure = union(enum) {
@@ -729,15 +736,16 @@ pub const TokenFailure = union(enum) {
     invalid_request,
     oauth_error: OAuthHttpError,
     /// Non-200 HTTP response without a valid OAuth error payload (including unfollowed 3xx).
-    http_status: u16,
+    http_status: errors.HttpStatus,
     response_too_large,
     /// HTTP 200 response that `parseTokenResponse` rejected.
-    invalid_token_response,
+    invalid_response,
     transport: TransportFailure,
 
     pub fn deinit(self: *TokenFailure, allocator: std.mem.Allocator) void {
         switch (self.*) {
             .oauth_error => |*err| err.deinit(allocator),
+            .http_status => |*status| status.deinit(),
             else => {},
         }
         self.* = undefined;
@@ -881,7 +889,7 @@ fn requestTokens(
     const tokens = parseTokenResponse(allocator, response.body, options.max_body_bytes) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         error.ResponseTooLarge => return .{ .failed = .response_too_large },
-        error.InvalidTokenResponse => return .{ .failed = .invalid_token_response },
+        error.InvalidTokenResponse => return .{ .failed = .invalid_response },
     };
     return .{ .tokens = tokens };
 }
@@ -910,13 +918,14 @@ pub const RevokeFailure = union(enum) {
     invalid_request,
     oauth_error: OAuthHttpError,
     /// Non-200 HTTP response without a valid OAuth error payload (including unfollowed 3xx).
-    http_status: u16,
+    http_status: errors.HttpStatus,
     response_too_large,
     transport: TransportFailure,
 
     pub fn deinit(self: *RevokeFailure, allocator: std.mem.Allocator) void {
         switch (self.*) {
             .oauth_error => |*err| err.deinit(allocator),
+            .http_status => |*status| status.deinit(),
             else => {},
         }
         self.* = undefined;
@@ -1275,6 +1284,7 @@ test "parseTokenResponse rejects malformed, oversized and unsafe responses" {
 const StubTransport = struct {
     status: u16 = 200,
     body: []const u8 = "",
+    retry_after: ?[]const u8 = null,
     err: ?HttpClient.Error = null,
     calls: usize = 0,
     sent_buf: [1024]u8 = undefined,
@@ -1308,7 +1318,10 @@ const StubTransport = struct {
         self.timeout = options.timeout;
         if (self.err) |err| return err;
         if (self.body.len > options.max_body_bytes) return error.ResponseTooLarge;
-        return .{ .status = self.status, .body = try allocator.dupe(u8, self.body) };
+        const response_body = try allocator.dupe(u8, self.body);
+        errdefer allocator.free(response_body);
+        const retry_after = if (self.retry_after) |value| try allocator.dupe(u8, value) else null;
+        return .{ .status = self.status, .body = response_body, .retry_after = retry_after };
     }
 };
 
@@ -1393,6 +1406,31 @@ test "token requests validate everything before network I/O" {
     try std.testing.expectEqual(@as(usize, 0), stub.calls);
 }
 
+test "token failures keep the Retry-After header" {
+    var fail_index: usize = 0;
+    while (true) : (fail_index += 1) {
+        var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = fail_index, .resize_fail_index = 0 });
+        retryAfterFailures(failing.allocator()) catch |err| {
+            try std.testing.expectEqual(error.OutOfMemory, err);
+            continue;
+        };
+        try std.testing.expect(fail_index > 0);
+        return;
+    }
+}
+
+fn retryAfterFailures(allocator: std.mem.Allocator) !void {
+    var limited: StubTransport = .{ .status = 429, .body = "{\"error\":\"slow_down\",\"error_description\":\"Wait\"}", .retry_after = "7" };
+    var refused = try refreshOAuthTokenWith(&limited, allocator, test_endpoint, test_refresh, .{});
+    defer refused.deinit(allocator);
+    try std.testing.expectEqualStrings("7", refused.failed.oauth_error.retry_after.?);
+
+    var unavailable: StubTransport = .{ .status = 503, .retry_after = "9" };
+    var down = try refreshOAuthTokenWith(&unavailable, allocator, test_endpoint, test_refresh, .{});
+    defer down.deinit(allocator);
+    try std.testing.expectEqualStrings("9", down.failed.http_status.retry_after.?);
+}
+
 test "token requests classify OAuth errors, statuses, bad bodies and transport failures" {
     const allocator = std.testing.allocator;
     {
@@ -1417,13 +1455,13 @@ test "token requests classify OAuth errors, statuses, bad bodies and transport f
         var stub = case;
         var outcome = try refreshOAuthTokenWith(&stub, allocator, test_endpoint, test_refresh, .{});
         defer outcome.deinit(allocator);
-        try std.testing.expectEqual(case.status, outcome.failed.http_status);
+        try std.testing.expectEqual(case.status, outcome.failed.http_status.status);
     }
     {
         var stub: StubTransport = .{ .body = "{}" };
         var outcome = try refreshOAuthTokenWith(&stub, allocator, test_endpoint, test_refresh, .{});
         defer outcome.deinit(allocator);
-        try std.testing.expect(outcome.failed == .invalid_token_response);
+        try std.testing.expect(outcome.failed == .invalid_response);
     }
     {
         var stub: StubTransport = .{ .body = test_tokens };
@@ -1470,7 +1508,7 @@ test "revokeToken sends RFC 7009 form bodies and classifies responses" {
         var stub: StubTransport = .{ .status = 503, .body = "down" };
         var outcome = try revokeTokenWith(&stub, allocator, endpoint, .{ .token = "t" }, .{});
         defer outcome.deinit(allocator);
-        try std.testing.expectEqual(@as(u16, 503), outcome.failed.http_status);
+        try std.testing.expectEqual(@as(u16, 503), outcome.failed.http_status.status);
     }
     {
         var stub: StubTransport = .{ .status = 400, .body = "{\"error\":\"unsupported_token_type\"}" };

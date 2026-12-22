@@ -5,7 +5,7 @@ const HttpClient = @import("HttpClient.zig");
 const json = @import("json.zig");
 const secret = @import("secret.zig");
 const Session = @import("auth.zig").Session;
-const transport_error = @import("transport_error.zig");
+const errors = @import("errors.zig");
 
 const bearer_prefix = "Bearer ";
 
@@ -107,11 +107,11 @@ pub fn send(
         error.Canceled => return error.Canceled,
         error.ConcurrencyUnavailable => return error.ConcurrencyUnavailable,
         error.ResponseTooLarge => return .{ .failed = .response_too_large },
-        else => return .{ .failed = .{ .transport = transport_error.map(err) } },
+        else => return .{ .failed = .{ .transport = errors.map(err) } },
     };
     if (response.status == 200) return .{ .ok = response };
     defer response.deinit(response_allocator);
-    return .{ .failed = try transport_error.statusFailure(Failure, allocator, response) };
+    return .{ .failed = try errors.statusFailure(Failure, allocator, response) };
 }
 
 /// Sends `value` as JSON to an endpoint that answers with an empty object. A null `value` sends no

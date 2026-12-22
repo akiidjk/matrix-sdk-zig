@@ -11,7 +11,7 @@ const RetryPolicy = @import("RetryPolicy.zig");
 const send = @import("send.zig");
 const SyncClient = @import("SyncClient.zig");
 const SyncStore = @import("SyncStore.zig");
-const transport_error = @import("transport_error.zig");
+const errors = @import("errors.zig");
 const Outbox = @This();
 
 allocator: std.mem.Allocator,
@@ -148,7 +148,7 @@ pub fn classifyFailure(failure: send.Failure) FailureDisposition {
         => .terminal,
         .transport,
         .response_too_large,
-        .invalid_send_response,
+        .invalid_response,
         => .retryable,
         .http_status => |status| classifyHttpStatus(status.status),
         .matrix_error => |err| classifyMatrixError(err.value.status, err.value.errcode),
@@ -180,7 +180,7 @@ pub const RetryOptions = struct {
 /// A 401 M_UNKNOWN_TOKEN leaves the entry pending for caller refresh and replay.
 pub fn retryDelayMs(failure: send.Failure, policy: RetryPolicy, retries_used: u8, now_epoch_ms: i64, random_u64: u64) ?u64 {
     if (retries_used >= policy.max_retries or classifyFailure(failure) != .retryable) return null;
-    const matrix_error: ?transport_error.MatrixHttpError = switch (failure) {
+    const matrix_error: ?errors.MatrixHttpError = switch (failure) {
         .matrix_error => |err| err,
         .encryption_check => |check| if (check == .matrix_error) check.matrix_error else null,
         else => null,

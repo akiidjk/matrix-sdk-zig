@@ -118,7 +118,7 @@ fn probeHomeserver(
             .insecure_base_url => error.LoopbackHttpRequired,
             .http_status => error.UnexpectedVersionsStatus,
             .response_too_large => error.ResponseTooLarge,
-            .invalid_versions => error.InvalidVersions,
+            .invalid_response => error.InvalidVersions,
             .transport => |transport_err| switch (transport_err) {
                 .timeout => error.Timeout,
                 else => error.HomeserverValidationFailed,
@@ -151,7 +151,7 @@ fn probeHomeserver(
         .failed => |reason| return switch (reason) {
             .matrix_error, .http_status => error.UnexpectedLoginFlowsStatus,
             .response_too_large => error.ResponseTooLarge,
-            .invalid_login_flows => error.InvalidLoginFlows,
+            .invalid_response => error.InvalidLoginFlows,
             .transport => |transport_err| switch (transport_err) {
                 .timeout => error.Timeout,
                 else => error.LoginFlowsFailed,
@@ -296,7 +296,7 @@ fn probeHomeserver(
                 .timeout => error.Timeout,
                 else => error.RegisterFailed,
             },
-            .invalid_request, .http_status, .invalid_register_response => return error.RegisterFailed,
+            .invalid_request, .http_status, .invalid_response => return error.RegisterFailed,
         },
     }
 }
@@ -492,7 +492,7 @@ fn syncError(reason: matrix.sync.Failure) ProbeError {
         .invalid_base_url, .insecure_base_url => error.InvalidHomeserverUrl,
         .invalid_access_token, .matrix_error, .http_status => error.SyncRejected,
         .response_too_large => error.ResponseTooLarge,
-        .invalid_sync_response => error.InvalidSyncResponse,
+        .invalid_response => error.InvalidSyncResponse,
         .transport => |transport_err| switch (transport_err) {
             .timeout => error.Timeout,
             else => error.SyncFailed,
@@ -510,7 +510,7 @@ fn loginError(reason: matrix.auth.LoginFailure) ProbeError {
         .invalid_request => error.InvalidLoginRequest,
         .matrix_error, .http_status => error.LoginRejected,
         .response_too_large => error.ResponseTooLarge,
-        .invalid_login_response => error.InvalidLoginResponse,
+        .invalid_response => error.InvalidLoginResponse,
         .transport => |transport_err| switch (transport_err) {
             .timeout => error.Timeout,
             else => error.LoginFailed,
@@ -524,7 +524,7 @@ fn refreshError(reason: matrix.auth.RefreshFailure) ProbeError {
         .invalid_refresh_token => error.MissingRefreshToken,
         .matrix_error, .http_status => error.RefreshRejected,
         .response_too_large => error.ResponseTooLarge,
-        .invalid_refresh_response => error.InvalidRefreshResponse,
+        .invalid_response => error.InvalidRefreshResponse,
         .transport => |transport_err| switch (transport_err) {
             .timeout => error.Timeout,
             else => error.RefreshFailed,
@@ -538,7 +538,7 @@ fn whoamiError(reason: matrix.auth.WhoamiFailure) ProbeError {
         .invalid_access_token => error.WhoamiRejected,
         .matrix_error, .http_status => error.WhoamiRejected,
         .response_too_large => error.ResponseTooLarge,
-        .invalid_whoami_response => error.InvalidWhoamiResponse,
+        .invalid_response => error.InvalidWhoamiResponse,
         .transport => |transport_err| switch (transport_err) {
             .timeout => error.Timeout,
             else => error.WhoamiFailed,
@@ -552,7 +552,7 @@ fn logoutError(reason: matrix.auth.LogoutFailure) ProbeError {
         .invalid_access_token => error.LogoutRejected,
         .matrix_error, .http_status => error.LogoutRejected,
         .response_too_large => error.ResponseTooLarge,
-        .invalid_logout_response => error.InvalidLogoutResponse,
+        .invalid_response => error.InvalidLogoutResponse,
         .transport => |transport_err| switch (transport_err) {
             .timeout => error.Timeout,
             else => error.LogoutFailed,

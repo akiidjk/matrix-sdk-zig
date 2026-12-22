@@ -132,7 +132,7 @@ pub fn retryDelayMs(
         .invalid_membership,
         => return null,
     };
-    const matrix_error: ?endpoints.MatrixHttpError = switch (http_failure) {
+    const matrix_error: ?matrix.errors.MatrixHttpError = switch (http_failure) {
         .matrix_error => |err| err,
         else => null,
     };

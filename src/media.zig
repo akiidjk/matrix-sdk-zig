@@ -17,7 +17,7 @@ const max_safe_int = @import("media_events.zig").max_safe_int;
 const MxcUri = @import("MxcUri.zig");
 const secret = @import("secret.zig");
 const Session = @import("auth.zig").Session;
-const transport_error = @import("transport_error.zig");
+const errors = @import("errors.zig");
 const uri = @import("uri.zig");
 
 const EncryptedFile = encrypted_media.EncryptedFile;
@@ -42,9 +42,9 @@ pub const Failure = union(enum) {
     insecure_base_url,
     invalid_access_token,
     /// Non-200 HTTP error carrying a valid Matrix standard error JSON payload.
-    matrix_error: transport_error.MatrixHttpError,
+    matrix_error: errors.MatrixHttpError,
     /// Non-200 HTTP response without a valid Matrix error payload (including unfollowed 3xx).
-    http_status: transport_error.HttpStatus,
+    http_status: errors.HttpStatus,
     /// The body exceeded the limit for its kind: media, JSON response or error response.
     response_too_large,
     /// HTTP 200 response that is not the expected JSON, or holds an invalid `mxc://` URI or number.
@@ -57,7 +57,7 @@ pub const Failure = union(enum) {
     write_failed,
     /// The ciphertext does not match `EncryptedFile.sha256`. Discard what the staging writer received.
     hash_mismatch,
-    transport: transport_error.TransportFailure,
+    transport: errors.TransportFailure,
 
     pub fn deinit(self: *Failure) void {
         switch (self.*) {
@@ -122,7 +122,7 @@ pub fn getConfig(client: *HttpClient, allocator: std.mem.Allocator, session: Ses
         .credential_policy = request.credential_policy,
     }) catch |err| return .{ .failed = try transferFailure(err) };
     defer response.deinit(allocator);
-    if (response.status != 200) return .{ .failed = try transport_error.statusFailure(Failure, allocator, response) };
+    if (response.status != 200) return .{ .failed = try errors.statusFailure(Failure, allocator, response) };
 
     const doc = try parse(struct { @"m.upload.size": ?json.Unsigned = null }, allocator, response.body) orelse
         return .{ .failed = .invalid_response };
@@ -172,7 +172,7 @@ pub fn create(client: *HttpClient, allocator: std.mem.Allocator, session: Sessio
         .credential_policy = request.credential_policy,
     }) catch |err| return .{ .failed = try transferFailure(err) };
     defer response.deinit(allocator);
-    if (response.status != 200) return .{ .failed = try transport_error.statusFailure(Failure, allocator, response) };
+    if (response.status != 200) return .{ .failed = try errors.statusFailure(Failure, allocator, response) };
 
     const doc = try parse(struct { content_uri: json.String, unused_expires_at: ?json.Unsigned = null }, allocator, response.body) orelse
         return .{ .failed = .invalid_response };
@@ -675,7 +675,7 @@ fn transferFailure(err: (HttpClient.StreamError || HttpClient.StreamSendError)) 
         error.WriteFailed => .write_failed,
         // `UploadOptions.content_type` is the only header value that is not validated here.
         error.InvalidHeader => .invalid_request,
-        else => |e| .{ .transport = transport_error.map(e) },
+        else => |e| .{ .transport = errors.map(e) },
     };
 }
 
@@ -718,7 +718,7 @@ fn sendContent(
     }) catch |err| return .{ .failed = try transferFailure(err) };
     if (response.status == 200) return .{ .ok = response };
     defer response.deinit(allocator);
-    return .{ .failed = try transport_error.statusFailure(Failure, allocator, response) };
+    return .{ .failed = try errors.statusFailure(Failure, allocator, response) };
 }
 
 fn writeUploadPath(w: *std.Io.Writer, target: ?MxcUri, filename: ?[]const u8) std.Io.Writer.Error!void {
@@ -754,7 +754,7 @@ fn receive(
         .progress = options.progress,
     }) catch |err| return .{ .failed = try transferFailure(err) };
     defer response.deinit(allocator);
-    if (response.status != 200) return .{ .failed = try transport_error.statusFailure(Failure, allocator, .{
+    if (response.status != 200) return .{ .failed = try errors.statusFailure(Failure, allocator, .{
         .status = response.status,
         .body = response.error_body,
         .retry_after = response.retry_after,

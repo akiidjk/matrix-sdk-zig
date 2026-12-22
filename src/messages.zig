@@ -7,7 +7,7 @@ const json = @import("json.zig");
 const secret = @import("secret.zig");
 const Session = @import("auth.zig").Session;
 const sync = @import("sync.zig");
-const transport_error = @import("transport_error.zig");
+const errors = @import("errors.zig");
 const uri = @import("uri.zig");
 
 pub const default_max_body_bytes: usize = 16 * 1024 * 1024;
@@ -93,17 +93,18 @@ pub const Failure = union(enum) {
     /// The access token failed local validation; nothing was sent.
     invalid_access_token,
     /// Non-200 HTTP error carrying a valid Matrix standard error JSON payload.
-    matrix_error: transport_error.MatrixHttpError,
+    matrix_error: errors.MatrixHttpError,
     /// Non-200 HTTP response without a valid Matrix error payload (including unfollowed 3xx).
-    http_status: u16,
+    http_status: errors.HttpStatus,
     response_too_large,
     /// HTTP 200 response rejected by `parsePage`.
-    invalid_messages_response,
-    transport: transport_error.TransportFailure,
+    invalid_response,
+    transport: errors.TransportFailure,
 
     pub fn deinit(self: *Failure) void {
         switch (self.*) {
             .matrix_error => |*err| err.deinit(),
+            .http_status => |*status| status.deinit(),
             else => {},
         }
         self.* = undefined;
@@ -160,14 +161,14 @@ pub fn get(
         error.Canceled => return error.Canceled,
         error.ConcurrencyUnavailable => return error.ConcurrencyUnavailable,
         error.ResponseTooLarge => return .{ .failed = .response_too_large },
-        else => return .{ .failed = .{ .transport = transport_error.map(err) } },
+        else => return .{ .failed = .{ .transport = errors.map(err) } },
     };
     defer response.deinit(allocator);
-    if (response.status != 200) return .{ .failed = try transport_error.statusFailure(Failure, allocator, response) };
+    if (response.status != 200) return .{ .failed = try errors.statusFailure(Failure, allocator, response) };
 
     const doc = parsePage(allocator, response.body) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
-        error.InvalidMessagesResponse => return .{ .failed = .invalid_messages_response },
+        error.InvalidMessagesResponse => return .{ .failed = .invalid_response },
     };
     const body = response.body;
     response.body = &.{}; // Now owned by the outcome.

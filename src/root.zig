@@ -18,6 +18,7 @@ pub const media_events = @import("media_events.zig");
 pub const MediaCache = @import("MediaCache.zig");
 
 pub const MatrixError = @import("MatrixError.zig");
+pub const errors = @import("errors.zig");
 pub const RetryPolicy = @import("RetryPolicy.zig");
 pub const HttpClient = @import("HttpClient.zig");
 pub const discovery = @import("discovery.zig");

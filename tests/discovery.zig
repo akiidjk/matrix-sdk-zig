@@ -47,7 +47,7 @@ test "parseWellKnownResponse distinguishes IGNORE, FAIL_PROMPT, FAIL_ERROR and v
     for ([_]u16{ 204, 302, 400, 403, 500, 502 }) |status| {
         var outcome = try discovery.parseWellKnownResponse(allocator, status, "{\"m.homeserver\":{\"base_url\":\"https://example.org\"}}", discovery.default_max_well_known_bytes);
         defer outcome.deinit(allocator);
-        try std.testing.expectEqual(discovery.WellKnownOutcome{ .fail_prompt = .{ .http_status = status } }, outcome);
+        try std.testing.expectEqual(status, outcome.fail_prompt.http_status.status);
     }
 
     // Empty body on 200 -> FAIL_PROMPT
@@ -426,7 +426,7 @@ test "validateHomeserver verifies /_matrix/client/versions on loopback preservin
             .scheme_policy = .allow_loopback_http,
         });
         defer outcome.deinit(allocator);
-        try std.testing.expectEqual(discovery.ValidationOutcome{ .failed = .{ .http_status = 404 } }, outcome);
+        try std.testing.expectEqual(404, outcome.failed.http_status.status);
     }
     {
         const url = try server.url(&url_buf, "/redirect");
@@ -434,17 +434,17 @@ test "validateHomeserver verifies /_matrix/client/versions on loopback preservin
             .scheme_policy = .allow_loopback_http,
         });
         defer outcome.deinit(allocator);
-        try std.testing.expectEqual(discovery.ValidationOutcome{ .failed = .{ .http_status = 302 } }, outcome);
+        try std.testing.expectEqual(302, outcome.failed.http_status.status);
     }
 
-    // Invalid versions schema fails with .invalid_versions
+    // Invalid versions schema fails with .invalid_response
     {
         const url = try server.url(&url_buf, "/bad-json");
         var outcome = try discovery.validateHomeserver(&client, allocator, url, .{
             .scheme_policy = .allow_loopback_http,
         });
         defer outcome.deinit(allocator);
-        try std.testing.expectEqual(discovery.ValidationOutcome{ .failed = .invalid_versions }, outcome);
+        try std.testing.expectEqual(discovery.ValidationOutcome{ .failed = .invalid_response }, outcome);
     }
 
     // Bounded max_versions_bytes rejects oversized responses
@@ -668,7 +668,7 @@ test "validateHomeserver forwards opt-in retry policy and keeps single attempt b
             .scheme_policy = .allow_loopback_http,
         });
         defer outcome.deinit(allocator);
-        try std.testing.expectEqual(discovery.ValidationOutcome{ .failed = .{ .http_status = 503 } }, outcome);
+        try std.testing.expectEqual(503, outcome.failed.http_status.status);
         try std.testing.expectEqual(@as(usize, 1), server.target_hits.load(.acquire));
     }
 
