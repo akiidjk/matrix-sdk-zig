@@ -557,17 +557,17 @@ test "push rules are read all at once or one by one" {
     var fixture: Fixture = undefined;
     try fixture.init();
     defer fixture.deinit();
-    var all = try push.getAll(&fixture.client, gpa, fixture.session, .{});
+    var all = try push.getAll(&fixture.client, gpa, &fixture.session, .{});
     defer all.deinit(gpa);
     try fixture.expectRequest("GET", rules_path, "");
     var overrides = all.rules.ruleset.iterator(.override);
     try std.testing.expectEqualStrings(".m.rule.master", overrides.next().?.rule_id);
 
-    var one = try push.get(&fixture.client, gpa, fixture.session, .{ .kind = .content, .rule_id = "a b%?" }, .{});
+    var one = try push.get(&fixture.client, gpa, &fixture.session, .{ .kind = .content, .rule_id = "a b%?" }, .{});
     defer one.deinit(gpa);
     try fixture.expectRequest("GET", rules_path ++ "global/content/a%20b%25%3F", "");
     try std.testing.expectEqualStrings("tea", one.found.rule.pattern.?);
-    var predefined_rule = try push.get(&fixture.client, gpa, fixture.session, .{ .kind = .override, .rule_id = ".m.rule.master" }, .{});
+    var predefined_rule = try push.get(&fixture.client, gpa, &fixture.session, .{ .kind = .override, .rule_id = ".m.rule.master" }, .{});
     defer predefined_rule.deinit(gpa);
     try fixture.expectRequest("GET", rules_path ++ "global/override/.m.rule.master", "");
 }
@@ -578,7 +578,7 @@ test "push rule writes send exact requests" {
     defer fixture.deinit();
     const client = &fixture.client;
 
-    var added = try push.put(client, gpa, fixture.session, .{
+    var added = try push.put(client, gpa, &fixture.session, .{
         .kind = .override,
         .rule_id = "mine",
         .actions = &.{ .notify, .{ .sound = "bing" }, .{ .highlight = true }, .{ .highlight = false } },
@@ -596,7 +596,7 @@ test "push rule writes send exact requests" {
     try std.testing.expect(added == .failed and added.failed == .invalid_request);
     try std.testing.expectEqual(0, fixture.server.accepted.load(.acquire));
 
-    var full = try push.put(client, gpa, fixture.session, .{
+    var full = try push.put(client, gpa, &fixture.session, .{
         .kind = .override,
         .rule_id = "mine",
         .actions = &.{ .notify, .{ .sound = "bing" }, .{ .highlight = true }, .{ .highlight = false } },
@@ -619,15 +619,15 @@ test "push rule writes send exact requests" {
         "{\"kind\":\"sender_notification_permission\",\"key\":\"room\"}]}");
 
     // Synapse requires the conditions of override and underride rules, even when there are none.
-    var bare = try push.put(client, gpa, fixture.session, .{ .kind = .underride, .rule_id = "u", .actions = &.{} }, .{});
+    var bare = try push.put(client, gpa, &fixture.session, .{ .kind = .underride, .rule_id = "u", .actions = &.{} }, .{});
     defer bare.deinit(gpa);
     try fixture.expectRequest("PUT", rules_path ++ "global/underride/u", "{\"actions\":[],\"conditions\":[]}");
 
-    var content = try push.put(client, gpa, fixture.session, .{ .kind = .content, .rule_id = "c", .actions = &.{.notify}, .pattern = "tea" }, .{});
+    var content = try push.put(client, gpa, &fixture.session, .{ .kind = .content, .rule_id = "c", .actions = &.{.notify}, .pattern = "tea" }, .{});
     defer content.deinit(gpa);
     try fixture.expectRequest("PUT", rules_path ++ "global/content/c", "{\"actions\":[\"notify\"],\"pattern\":\"tea\"}");
 
-    var muted = try push.put(client, gpa, fixture.session, .{ .kind = .room, .rule_id = "!r a:x", .actions = &.{} }, .{});
+    var muted = try push.put(client, gpa, &fixture.session, .{ .kind = .room, .rule_id = "!r a:x", .actions = &.{} }, .{});
     defer muted.deinit(gpa);
     try fixture.expectRequest("PUT", rules_path ++ "global/room/%21r%20a%3Ax", "{\"actions\":[]}");
 }
@@ -637,14 +637,14 @@ test "push rule changes address one rule" {
     try fixture.init();
     defer fixture.deinit();
     const client = &fixture.client;
-    var removed = try push.delete(client, gpa, fixture.session, .{ .kind = .sender, .rule_id = "@bob:x" }, .{});
+    var removed = try push.delete(client, gpa, &fixture.session, .{ .kind = .sender, .rule_id = "@bob:x" }, .{});
     defer removed.deinit(gpa);
     try std.testing.expect(removed == .done);
     try fixture.expectRequest("DELETE", rules_path ++ "global/sender/%40bob%3Ax", "");
-    var disabled = try push.setEnabled(client, gpa, fixture.session, .{ .kind = .override, .rule_id = ".m.rule.master" }, false, .{});
+    var disabled = try push.setEnabled(client, gpa, &fixture.session, .{ .kind = .override, .rule_id = ".m.rule.master" }, false, .{});
     defer disabled.deinit(gpa);
     try fixture.expectRequest("PUT", rules_path ++ "global/override/.m.rule.master/enabled", "{\"enabled\":false}");
-    var quiet = try push.setActions(client, gpa, fixture.session, .{ .kind = .underride, .rule_id = ".m.rule.message" }, &.{.notify}, .{});
+    var quiet = try push.setActions(client, gpa, &fixture.session, .{ .kind = .underride, .rule_id = ".m.rule.message" }, &.{.notify}, .{});
     defer quiet.deinit(gpa);
     try fixture.expectRequest("PUT", rules_path ++ "global/underride/.m.rule.message/actions", "{\"actions\":[\"notify\"]}");
 }
@@ -657,14 +657,14 @@ test "push rule requests are validated before connecting" {
     const session = fixture.session;
     for ([_][]const u8{ "", "a/b", "a\\b", ".", "..", "\xff", "a\x00" }) |id| {
         const ref: push.RuleRef = .{ .kind = .override, .rule_id = id };
-        var got = try push.get(client, gpa, session, ref, .{});
+        var got = try push.get(client, gpa, &session, ref, .{});
         defer got.deinit(gpa);
         try std.testing.expect(got.failed == .invalid_request);
-        var set = try push.setEnabled(client, gpa, session, ref, true, .{});
+        var set = try push.setEnabled(client, gpa, &session, ref, true, .{});
         defer set.deinit(gpa);
         try std.testing.expect(set.failed == .invalid_request);
     }
-    var reserved = try push.delete(client, gpa, session, .{ .kind = .override, .rule_id = ".m.rule.master" }, .{});
+    var reserved = try push.delete(client, gpa, &session, .{ .kind = .override, .rule_id = ".m.rule.master" }, .{});
     defer reserved.deinit(gpa);
     try std.testing.expect(reserved.failed == .invalid_request);
     const nothing: std.json.Value = .{ .object = .empty };
@@ -682,7 +682,7 @@ test "push rule requests are validated before connecting" {
         .{ .kind = .override, .rule_id = "o", .actions = &.{}, .conditions = &.{.{ .event_property_is = .{ .key = "k", .value = .{ .integer = 1 << 53 } } }} },
         .{ .kind = .override, .rule_id = "o", .actions = &.{}, .conditions = &.{.{ .event_match = .{ .key = "\xff", .pattern = "a" } }} },
     }) |invalid| {
-        var outcome = try push.put(client, gpa, session, invalid, .{});
+        var outcome = try push.put(client, gpa, &session, invalid, .{});
         defer outcome.deinit(gpa);
         try std.testing.expect(outcome.failed == .invalid_request);
     }
@@ -702,24 +702,24 @@ test "push rule requests classify failures and honor deadlines and cancellation"
         .{ .path = "/malformed", .expected = .invalid_response },
     }) |case| {
         try fixture.usePath(case.path);
-        var all = try push.getAll(client, gpa, fixture.session, .{});
+        var all = try push.getAll(client, gpa, &fixture.session, .{});
         defer all.deinit(gpa);
         try std.testing.expectEqual(case.expected, std.meta.activeTag(all.failed));
-        var one = try push.get(client, gpa, fixture.session, ref, .{});
+        var one = try push.get(client, gpa, &fixture.session, ref, .{});
         defer one.deinit(gpa);
         try std.testing.expectEqual(case.expected, std.meta.activeTag(one.failed));
-        var removed = try push.delete(client, gpa, fixture.session, ref, .{});
+        var removed = try push.delete(client, gpa, &fixture.session, ref, .{});
         defer removed.deinit(gpa);
         try std.testing.expectEqual(case.expected, std.meta.activeTag(removed.failed));
     }
     try fixture.usePath("/stall");
-    var outcome = try push.getAll(client, gpa, fixture.session, .{
+    var outcome = try push.getAll(client, gpa, &fixture.session, .{
         .timeout = .{ .duration = .{ .raw = .fromMilliseconds(150), .clock = .awake } },
     });
     defer outcome.deinit(gpa);
     try std.testing.expectEqual(.timeout, outcome.failed.transport);
     try fixture.server.releaseStall();
-    var future = try std.testing.io.concurrent(push.delete, .{ client, gpa, fixture.session, ref, push.Options{} });
+    var future = try std.testing.io.concurrent(push.delete, .{ client, gpa, &fixture.session, ref, push.Options{} });
     try fixture.server.expectCanceledAfterStall(&future, gpa);
     try fixture.server.releaseStall();
 }
@@ -733,13 +733,13 @@ test "push rule requests clean up after every allocation failure" {
         try oom.sweep(struct {
             fn run(allocator: std.mem.Allocator, target: *Fixture) !void {
                 const ref: push.RuleRef = .{ .kind = .content, .rule_id = "r" };
-                var all = try push.getAll(&target.client, allocator, target.session, .{});
+                var all = try push.getAll(&target.client, allocator, &target.session, .{});
                 all.deinit(allocator);
-                var one = try push.get(&target.client, allocator, target.session, ref, .{});
+                var one = try push.get(&target.client, allocator, &target.session, ref, .{});
                 one.deinit(allocator);
-                var added = try push.put(&target.client, allocator, target.session, .{ .kind = .content, .rule_id = "c", .actions = &.{.notify}, .pattern = "a", .before = "b" }, .{});
+                var added = try push.put(&target.client, allocator, &target.session, .{ .kind = .content, .rule_id = "c", .actions = &.{.notify}, .pattern = "a", .before = "b" }, .{});
                 added.deinit(allocator);
-                var removed = try push.delete(&target.client, allocator, target.session, ref, .{});
+                var removed = try push.delete(&target.client, allocator, &target.session, ref, .{});
                 removed.deinit(allocator);
             }
         }.run, .{&fixture});

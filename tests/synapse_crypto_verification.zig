@@ -331,7 +331,7 @@ const Device = struct {
 
     fn logout(self: *Device) !void {
         var outcome = try self.session.logout(self.http, self.gpa, .{ .timeout = timeout });
-        defer outcome.deinit();
+        defer outcome.deinit(self.gpa);
         if (outcome != .logged_out) return error.LogoutFailed;
     }
 

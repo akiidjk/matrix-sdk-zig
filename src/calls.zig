@@ -501,7 +501,7 @@ pub const TurnOutcome = union(enum) {
 /// `GET /_matrix/client/v3/voip/turnServer`. Never retries or follows redirects. Zeroes the temporary
 /// buffers that held the credentials or the access token. Caller owns the returned outcome and must
 /// call `deinit`.
-pub fn getTurnServer(client: *HttpClient, allocator: std.mem.Allocator, session: Session, options: Options) Error!TurnOutcome {
+pub fn getTurnServer(client: *HttpClient, allocator: std.mem.Allocator, session: *const Session, options: Options) Error!TurnOutcome {
     var zeroing: secret.ZeroingAllocator = .{ .child = allocator };
     const temporary = zeroing.allocator();
     var result = try endpoint.send(Failure, client, allocator, session, .get, "/_matrix/client/v3/voip/turnServer", "", .{

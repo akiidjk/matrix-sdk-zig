@@ -95,13 +95,13 @@ fn reconcile(io: std.Io, alice: *Account, bob: *Account) !void {
     var scratch: std.heap.ArenaAllocator = .init(gpa);
     defer scratch.deinit();
     const room_id = room: {
-        var created = try matrix.rooms.create(alice.http, gpa, alice.session, .{ .invite = &.{"@bob:matrix.test"} }, .{ .timeout = timeout });
+        var created = try matrix.rooms.create(alice.http, gpa, &alice.session, .{ .invite = &.{"@bob:matrix.test"} }, .{ .timeout = timeout });
         errdefer created.deinit(gpa);
         if (created != .room_id) return error.RoomActionFailed;
         break :room created.room_id;
     };
     defer gpa.free(room_id);
-    var joined = try matrix.rooms.join(bob.http, gpa, bob.session, .{ .room = room_id }, .{ .timeout = timeout });
+    var joined = try matrix.rooms.join(bob.http, gpa, &bob.session, .{ .room = room_id }, .{ .timeout = timeout });
     defer joined.deinit(gpa);
     if (joined != .room_id) return error.RoomActionFailed;
     const room: Room = .{ .io = io, .scratch = scratch.allocator(), .id = room_id };
@@ -242,7 +242,7 @@ fn backfill(alice: *Account, room_id: []const u8, into: *Collected) !void {
     var token = try gpa.dupe(u8, alice.syncer.store.next_batch orelse return error.MissingToken);
     defer gpa.free(token);
     for (0..30) |_| {
-        var outcome = try matrix.messages.get(alice.http, gpa, alice.session, .{
+        var outcome = try matrix.messages.get(alice.http, gpa, &alice.session, .{
             .room_id = room_id,
             .from = token,
             .dir = .backward,
@@ -253,7 +253,7 @@ fn backfill(alice: *Account, room_id: []const u8, into: *Collected) !void {
         const page = outcome.received.page();
         for (page.chunk) |raw| try into.add(raw.bytes);
         const next = page.end orelse return;
-        const owned = try gpa.dupe(u8, next.bytes);
+        const owned = try gpa.dupe(u8, next);
         gpa.free(token);
         token = owned;
     }

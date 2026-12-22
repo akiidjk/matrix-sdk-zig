@@ -217,13 +217,10 @@ pub fn processSyncChanges(
     const a = arena.allocator();
 
     const to_device_json = try encodeRawEvents(a, batch.to_device.events);
-    const changed_json = try encodeJsonStrings(a, batch.device_lists.changed);
-    const left_json = try encodeJsonStrings(a, batch.device_lists.left);
-    const otks_json = try encodeOtkCounts(a, &batch.device_one_time_keys_count);
-    const fallback_json = if (batch.device_unused_fallback_key_types) |types|
-        try encodeJsonStrings(a, types)
-    else
-        "null";
+    const changed_json = try std.json.Stringify.valueAlloc(a, batch.device_lists.changed, .{});
+    const left_json = try std.json.Stringify.valueAlloc(a, batch.device_lists.left, .{});
+    const otks_json = try std.json.Stringify.valueAlloc(a, batch.device_one_time_keys_count, .{});
+    const fallback_json = try std.json.Stringify.valueAlloc(a, batch.device_unused_fallback_key_types, .{});
 
     return self.machine.receiveSyncChanges(allocator, .{
         .to_device_json = to_device_json,
@@ -1552,40 +1549,4 @@ fn writeRawEvents(w: *std.Io.Writer, events: []const matrix.sync.RawEvent) std.I
         try w.writeAll(ev.bytes);
     }
     try w.writeByte(']');
-}
-
-fn encodeJsonStrings(allocator: std.mem.Allocator, values: anytype) std.mem.Allocator.Error![]u8 {
-    var out: std.Io.Writer.Allocating = .init(allocator);
-    defer out.deinit();
-    writeJsonStrings(&out.writer, values) catch return error.OutOfMemory;
-    return out.toOwnedSlice();
-}
-
-fn writeJsonStrings(w: *std.Io.Writer, values: anytype) std.Io.Writer.Error!void {
-    try w.writeByte('[');
-    for (values, 0..) |item, i| {
-        if (i > 0) try w.writeByte(',');
-        try std.json.Stringify.encodeJsonString(item.bytes, .{}, w);
-    }
-    try w.writeByte(']');
-}
-
-fn encodeOtkCounts(allocator: std.mem.Allocator, counts: anytype) std.mem.Allocator.Error![]u8 {
-    var out: std.Io.Writer.Allocating = .init(allocator);
-    defer out.deinit();
-    writeOtkCounts(&out.writer, counts) catch return error.OutOfMemory;
-    return out.toOwnedSlice();
-}
-
-fn writeOtkCounts(w: *std.Io.Writer, counts: anytype) std.Io.Writer.Error!void {
-    try w.writeByte('{');
-    var it = counts.map.iterator();
-    var first = true;
-    while (it.next()) |entry| {
-        if (!first) try w.writeByte(',');
-        first = false;
-        try std.json.Stringify.encodeJsonString(entry.key_ptr.*, .{}, w);
-        try w.print(":{d}", .{entry.value_ptr.value});
-    }
-    try w.writeByte('}');
 }

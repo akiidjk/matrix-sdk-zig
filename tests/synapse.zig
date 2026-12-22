@@ -204,7 +204,7 @@ fn probeHomeserver(
             .max_body_bytes = options.max_body_bytes,
             .timeout = deadline,
         });
-        defer refreshed.deinit();
+        defer refreshed.deinit(allocator);
         switch (refreshed) {
             .refreshed => if (std.mem.eql(u8, session.access_token, old_access)) return error.AccessTokenNotRotated,
             .failed => |reason| return refreshError(reason),
@@ -237,7 +237,7 @@ fn probeHomeserver(
             .max_body_bytes = options.max_body_bytes,
             .timeout = deadline,
         });
-        defer out.deinit();
+        defer out.deinit(allocator);
         switch (out) {
             .logged_out => {},
             .failed => |reason| return logoutError(reason),

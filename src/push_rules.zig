@@ -331,7 +331,7 @@ pub const RuleOutcome = union(enum) {
 const rules_path = "/_matrix/client/v3/pushrules/";
 
 /// `GET /_matrix/client/v3/pushrules/`.
-pub fn getAll(client: *HttpClient, allocator: std.mem.Allocator, session: Session, options: Options) Error!RulesOutcome {
+pub fn getAll(client: *HttpClient, allocator: std.mem.Allocator, session: *const Session, options: Options) Error!RulesOutcome {
     var doc = switch (try fetch(client, allocator, session, rules_path, options)) {
         .doc => |doc| doc,
         .failed => |reason| return .{ .failed = reason },
@@ -345,7 +345,7 @@ pub fn getAll(client: *HttpClient, allocator: std.mem.Allocator, session: Sessio
 
 /// `GET /_matrix/client/v3/pushrules/global/{kind}/{ruleId}`, which carries whether the rule is
 /// enabled and its actions.
-pub fn get(client: *HttpClient, allocator: std.mem.Allocator, session: Session, ref: RuleRef, options: Options) Error!RuleOutcome {
+pub fn get(client: *HttpClient, allocator: std.mem.Allocator, session: *const Session, ref: RuleRef, options: Options) Error!RuleOutcome {
     if (!isRuleId(ref.rule_id)) return .{ .failed = .invalid_request };
     const path = try rulePath(allocator, ref, "");
     defer allocator.free(path);
@@ -377,7 +377,7 @@ pub const PutRequest = struct {
 };
 
 /// `PUT /_matrix/client/v3/pushrules/global/{kind}/{ruleId}`. Creates or replaces a user rule.
-pub fn put(client: *HttpClient, allocator: std.mem.Allocator, session: Session, request: PutRequest, options: Options) Error!Outcome {
+pub fn put(client: *HttpClient, allocator: std.mem.Allocator, session: *const Session, request: PutRequest, options: Options) Error!Outcome {
     if (!isValidPut(request)) return .{ .failed = .invalid_request };
     var path: std.Io.Writer.Allocating = .init(allocator);
     defer path.deinit();
@@ -391,7 +391,7 @@ pub fn put(client: *HttpClient, allocator: std.mem.Allocator, session: Session, 
 }
 
 /// `DELETE /_matrix/client/v3/pushrules/global/{kind}/{ruleId}`. Predefined rules cannot be deleted.
-pub fn delete(client: *HttpClient, allocator: std.mem.Allocator, session: Session, ref: RuleRef, options: Options) Error!Outcome {
+pub fn delete(client: *HttpClient, allocator: std.mem.Allocator, session: *const Session, ref: RuleRef, options: Options) Error!Outcome {
     if (!isUserRuleId(ref.rule_id)) return .{ .failed = .invalid_request };
     const path = try rulePath(allocator, ref, "");
     defer allocator.free(path);
@@ -399,7 +399,7 @@ pub fn delete(client: *HttpClient, allocator: std.mem.Allocator, session: Sessio
 }
 
 /// `PUT /_matrix/client/v3/pushrules/global/{kind}/{ruleId}/enabled`.
-pub fn setEnabled(client: *HttpClient, allocator: std.mem.Allocator, session: Session, ref: RuleRef, enabled: bool, options: Options) Error!Outcome {
+pub fn setEnabled(client: *HttpClient, allocator: std.mem.Allocator, session: *const Session, ref: RuleRef, enabled: bool, options: Options) Error!Outcome {
     if (!isRuleId(ref.rule_id)) return .{ .failed = .invalid_request };
     const path = try rulePath(allocator, ref, "/enabled");
     defer allocator.free(path);
@@ -407,7 +407,7 @@ pub fn setEnabled(client: *HttpClient, allocator: std.mem.Allocator, session: Se
 }
 
 /// `PUT /_matrix/client/v3/pushrules/global/{kind}/{ruleId}/actions`.
-pub fn setActions(client: *HttpClient, allocator: std.mem.Allocator, session: Session, ref: RuleRef, actions: []const Action, options: Options) Error!Outcome {
+pub fn setActions(client: *HttpClient, allocator: std.mem.Allocator, session: *const Session, ref: RuleRef, actions: []const Action, options: Options) Error!Outcome {
     if (!isRuleId(ref.rule_id)) return .{ .failed = .invalid_request };
     for (actions) |action| if (!action.isValid()) return .{ .failed = .invalid_request };
     const path = try rulePath(allocator, ref, "/actions");
@@ -451,7 +451,7 @@ fn writePutPath(w: *std.Io.Writer, request: PutRequest) std.Io.Writer.Error!void
     if (request.after) |rule_id| try w.print("{c}after={f}", .{ separator, uri.escaped(rule_id) });
 }
 
-fn perform(client: *HttpClient, allocator: std.mem.Allocator, session: Session, method: endpoint.Method, path: []const u8, value: anytype, options: Options) Error!Outcome {
+fn perform(client: *HttpClient, allocator: std.mem.Allocator, session: *const Session, method: endpoint.Method, path: []const u8, value: anytype, options: Options) Error!Outcome {
     return endpoint.perform(Outcome, client, allocator, session, method, path, value, .{ .max_body_bytes = options.max_body_bytes, .timeout = options.timeout });
 }
 
@@ -461,7 +461,7 @@ const Fetched = union(enum) {
 };
 
 /// A GET whose 200 response is JSON.
-fn fetch(client: *HttpClient, allocator: std.mem.Allocator, session: Session, path: []const u8, options: Options) Error!Fetched {
+fn fetch(client: *HttpClient, allocator: std.mem.Allocator, session: *const Session, path: []const u8, options: Options) Error!Fetched {
     var result = try endpoint.send(Failure, client, allocator, session, .get, path, "", .{ .max_body_bytes = options.max_body_bytes, .timeout = options.timeout });
     const response = switch (result) {
         .ok => |*response| response,

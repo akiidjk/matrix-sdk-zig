@@ -43,13 +43,15 @@ pub const Options = struct {
 };
 
 pub const Page = struct {
-    start: json.String,
+    start: []const u8,
     /// `from` of the next page. Null when no events remain. An empty `chunk` alone does not mean that.
-    end: ?json.String = null,
+    end: ?[]const u8 = null,
     /// Ordered as `Request.dir` says.
     chunk: []const sync.RawEvent,
     /// State relevant to `chunk`, for example lazy-loaded members. Not the current room state.
     state: []const sync.RawEvent = &.{},
+
+    pub const jsonParse = json.Strict(@This()).parse;
 };
 
 pub const ParseError = error{ InvalidMessagesResponse, OutOfMemory };
@@ -61,7 +63,7 @@ pub fn parsePage(allocator: std.mem.Allocator, body: []const u8) ParseError!std.
         error.OutOfMemory => return error.OutOfMemory,
         else => return error.InvalidMessagesResponse,
     };
-    if (doc.value.end) |end| if (end.bytes.len == 0) {
+    if (doc.value.end) |end| if (end.len == 0) {
         doc.deinit();
         return error.InvalidMessagesResponse;
     };
@@ -132,7 +134,7 @@ pub const Error = error{ Canceled, ConcurrencyUnavailable, OutOfMemory };
 pub fn get(
     client: *HttpClient,
     allocator: std.mem.Allocator,
-    session: Session,
+    session: *const Session,
     request: Request,
     options: Options,
 ) Error!Outcome {

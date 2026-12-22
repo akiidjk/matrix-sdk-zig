@@ -1,4 +1,7 @@
-//! Declarations for include/matrix_crypto.h.
+//! Declarations for include/matrix_crypto.h, and the conversions that its callers share.
+const std = @import("std");
+const Backend = @import("Machine.zig");
+
 pub const Machine = opaque {};
 pub const Code = enum(u32) {
     ok = 0,
@@ -78,3 +81,39 @@ pub extern fn matrix_crypto_machine_export_secret(machine: *Machine, name: Input
 pub extern fn matrix_crypto_machine_import_cross_signing(machine: *Machine, master: Input, self_signing: Input, user_signing: Input, err: ?*Error) Code;
 pub extern fn matrix_crypto_machine_export_room_keys(machine: *Machine, room_id: Input, passphrase: Input, rounds: u32, out: *Bytes, err: ?*Error) Code;
 pub extern fn matrix_crypto_machine_import_room_keys(machine: *Machine, file: Input, passphrase: Input, out: *Bytes, err: ?*Error) Code;
+
+pub fn handle(machine: *Backend.Machine) *Machine {
+    return @ptrCast(machine);
+}
+
+pub fn slice(out: Bytes) []const u8 {
+    return if (out.ptr) |ptr| ptr[0..out.len] else "";
+}
+
+pub fn freeBytes(out: *Bytes) void {
+    // Successful calls always give us a valid buffer from the same library.
+    const code = matrix_crypto_bytes_free(out);
+    std.debug.assert(code == .ok);
+}
+
+pub fn copyBytes(allocator: std.mem.Allocator, out: *Bytes) std.mem.Allocator.Error![]u8 {
+    defer freeBytes(out);
+    return allocator.dupe(u8, slice(out.*));
+}
+
+pub fn check(code: Code) Backend.Machine.Error!void {
+    return switch (code) {
+        .ok => {},
+        .invalid_argument => error.InvalidArgument,
+        .invalid_utf8 => error.InvalidUtf8,
+        .invalid_json => error.InvalidJson,
+        .store => error.StoreError,
+        .runtime => error.RuntimeError,
+        .crypto => error.CryptoError,
+        .panic => error.BackendPanic,
+        .serialization => error.SerializationError,
+        .room_key_required => error.RoomKeyRequired,
+        .invalid_state => error.InvalidState,
+        _ => error.InvalidBackendOutput,
+    };
+}

@@ -92,7 +92,7 @@ try db.save(allocator, update.changes);
 `db.gaps` lists ranges that sync skipped. Fetch each one backward and save it, until `fillGap` reports `closed`:
 
 ```zig
-var outcome = try matrix.messages.get(&http, allocator, session, .{
+var outcome = try matrix.messages.get(&http, allocator, &session, .{
     .room_id = room_id,
     .from = gap.to orelse return, // The server gave no token, so this gap cannot be fetched.
     .to = gap.from,
@@ -109,7 +109,7 @@ The database contains message bodies and is **not encrypted**. New files are rea
 `matrix.rooms` creates, joins and leaves rooms, invites users, and sends typing notifications, receipts and read markers. Each call makes one attempt.
 
 ```zig
-var created = try matrix.rooms.create(&http, allocator, session, .{ .name = "Plans", .invite = &.{"@bob:example.org"} }, .{});
+var created = try matrix.rooms.create(&http, allocator, &session, .{ .name = "Plans", .invite = &.{"@bob:example.org"} }, .{});
 defer created.deinit(allocator);
 ```
 
@@ -190,7 +190,7 @@ An encrypted send never falls back to plaintext. `matrix_crypto.verification` an
 `matrix.media` streams uploads and authenticated downloads.
 
 ```zig
-var uploaded = try matrix.media.upload(&http, allocator, session, reader, size, .{ .content_type = "image/png" });
+var uploaded = try matrix.media.upload(&http, allocator, &session, reader, size, .{ .content_type = "image/png" });
 defer uploaded.deinit(allocator);
 if (uploaded != .uploaded) return error.UploadFailed;
 
@@ -206,7 +206,7 @@ var sent = try client.sendMedia(allocator, .{
 }, .{});
 defer sent.deinit(allocator);
 
-var downloaded = try matrix.media.download(&http, allocator, session, uploaded.uploaded, writer, .{});
+var downloaded = try matrix.media.download(&http, allocator, &session, uploaded.uploaded, writer, .{});
 defer downloaded.deinit(allocator);
 ```
 
@@ -239,7 +239,7 @@ for (tree.nodes) |node| std.log.info("depth {d}, {t}", .{ node.depth, node.expan
 `matrix.search` pages through the server's results, which exclude encrypted messages. `matrix.push_rules` edits rules and evaluates events locally. `matrix.calls` encodes call signaling, and the application provides WebRTC.
 
 ```zig
-var found = try matrix.search.search(&http, allocator, session, .{ .search_term = "release", .order_by = .recent }, .{});
+var found = try matrix.search.search(&http, allocator, &session, .{ .search_term = "release", .order_by = .recent }, .{});
 defer found.deinit(allocator);
 ```
 

@@ -98,6 +98,64 @@ pub const Unsigned = struct {
     }
 };
 
+/// Parses a struct like `std.json`, but takes strings and `u64` as strictly as `String` and `Unsigned`.
+/// Public structs use it as their `jsonParse` to keep plain field types.
+pub fn Strict(comptime T: type) type {
+    return struct {
+        pub fn parse(allocator: std.mem.Allocator, source: anytype, options: std.json.ParseOptions) std.json.ParseError(@TypeOf(source.*))!T {
+            const info = @typeInfo(T).@"struct";
+            if (try source.next() != .object_begin) return error.UnexpectedToken;
+            var result: T = undefined;
+            var seen: [info.field_names.len]bool = @splat(false);
+            while (true) {
+                const key = switch (try source.nextAllocMax(allocator, .alloc_if_needed, options.max_value_len.?)) {
+                    inline .string, .allocated_string => |name| name,
+                    .object_end => break,
+                    else => return error.UnexpectedToken,
+                };
+                inline for (info.field_names, info.field_types, &seen) |name, Field, *was_seen| {
+                    if (std.mem.eql(u8, name, key)) {
+                        if (was_seen.*) return error.DuplicateField;
+                        was_seen.* = true;
+                        @field(result, name) = try strictValue(Field, allocator, source, options);
+                        break;
+                    }
+                } else if (options.ignore_unknown_fields) try source.skipValue() else return error.UnknownField;
+            }
+            inline for (info.field_names, info.field_types, info.field_attrs, seen) |name, Field, attrs, was_seen| {
+                if (!was_seen) @field(result, name) = attrs.defaultValue(Field) orelse return error.MissingField;
+            }
+            return result;
+        }
+    };
+}
+
+fn strictValue(comptime T: type, allocator: std.mem.Allocator, source: anytype, options: std.json.ParseOptions) std.json.ParseError(@TypeOf(source.*))!T {
+    switch (T) {
+        []const u8 => return (try String.jsonParse(allocator, source, options)).bytes,
+        u64 => return (try Unsigned.jsonParse(allocator, source, options)).value,
+        []const []const u8 => {
+            const items = try std.json.innerParse([]const String, allocator, source, options);
+            const strings = try allocator.alloc([]const u8, items.len);
+            for (strings, items) |*string, item| string.* = item.bytes;
+            return strings;
+        },
+        std.json.ArrayHashMap(u64) => {
+            const wire = try std.json.innerParse(std.json.ArrayHashMap(Unsigned), allocator, source, options);
+            var counts: T = .{};
+            for (wire.map.keys(), wire.map.values()) |key, count| try counts.map.put(allocator, key, count.value);
+            return counts;
+        },
+        else => {},
+    }
+    if (@typeInfo(T) == .optional) {
+        if (try source.peekNextTokenType() != .null) return try strictValue(@typeInfo(T).optional.child, allocator, source, options);
+        _ = try source.next();
+        return null;
+    }
+    return std.json.innerParse(T, allocator, source, options);
+}
+
 /// A number token with a finite value.
 pub const Finite = struct {
     value: f64,

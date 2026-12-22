@@ -85,5 +85,5 @@ fn isValid(session: *const Session, event_type: []const u8) bool {
 fn send(client: *HttpClient, allocator: std.mem.Allocator, session: *const Session, method: endpoint.Method, event_type: []const u8, body: []const u8, options: Options) Error!endpoint.Result(Failure) {
     const path = try std.fmt.allocPrint(allocator, "/_matrix/client/v3/user/{f}/account_data/{f}", .{ uri.escaped(session.user_id), uri.escaped(event_type) });
     defer allocator.free(path);
-    return endpoint.send(Failure, client, allocator, session.*, method, path, body, .{ .max_body_bytes = options.max_body_bytes, .timeout = options.timeout });
+    return endpoint.send(Failure, client, allocator, session, method, path, body, .{ .max_body_bytes = options.max_body_bytes, .timeout = options.timeout });
 }

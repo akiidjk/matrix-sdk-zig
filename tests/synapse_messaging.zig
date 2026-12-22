@@ -31,7 +31,7 @@ pub fn main(init: std.process.Init) !void {
 fn exchange(io: std.Io, alice: *Account, bob: *Account, parent_dir: []const u8) !void {
     const gpa = alice.gpa;
     const room_id = room: {
-        var created = try matrix.rooms.create(alice.http, gpa, alice.session, .{ .invite = &.{"@bob:matrix.test"} }, .{ .timeout = timeout });
+        var created = try matrix.rooms.create(alice.http, gpa, &alice.session, .{ .invite = &.{"@bob:matrix.test"} }, .{ .timeout = timeout });
         errdefer created.deinit(gpa);
         if (created != .room_id) return error.RoomActionFailed;
         break :room created.room_id;
@@ -40,7 +40,7 @@ fn exchange(io: std.Io, alice: *Account, bob: *Account, parent_dir: []const u8) 
 
     try bob.syncUntil(room_id, .invite, null);
     try bob.expectRefused(room_id, .not_joined);
-    var joined = try matrix.rooms.join(bob.http, gpa, bob.session, .{ .room = room_id }, .{ .timeout = timeout });
+    var joined = try matrix.rooms.join(bob.http, gpa, &bob.session, .{ .room = room_id }, .{ .timeout = timeout });
     defer joined.deinit(gpa);
     if (joined != .room_id) return error.RoomActionFailed;
     try bob.syncUntil(room_id, .join, null);
@@ -194,13 +194,13 @@ pub const Account = struct {
 
     pub fn logout(self: *Account) !void {
         var outcome = try self.session.logout(self.http, self.gpa, .{ .timeout = timeout });
-        defer outcome.deinit();
+        defer outcome.deinit(self.gpa);
         if (outcome != .logged_out) return error.LogoutFailed;
     }
 
     fn refresh(self: *Account) !void {
         var outcome = try self.session.refresh(self.http, self.gpa, .{ .timeout = timeout });
-        defer outcome.deinit();
+        defer outcome.deinit(self.gpa);
         if (outcome != .refreshed) return error.RefreshFailed;
     }
 

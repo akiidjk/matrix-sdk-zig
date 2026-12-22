@@ -68,7 +68,7 @@ pub fn main(init: std.process.Init) !void {
 /// Returns the URI of the uploaded payload.
 fn uploadAndCache(io: std.Io, alice: *Account, bob: *Account, cache: *MediaCache, payload: []const u8) ![]u8 {
     const gpa = alice.gpa;
-    var config = try media.getConfig(alice.http, gpa, alice.session, .{ .timeout = alice.timeout });
+    var config = try media.getConfig(alice.http, gpa, &alice.session, .{ .timeout = alice.timeout });
     defer config.deinit(gpa);
     if (config != .config) return error.ConfigFailed;
     const max_upload_size = config.config.max_upload_size orelse return error.MissingUploadLimit;
@@ -90,7 +90,7 @@ fn uploadAndCache(io: std.Io, alice: *Account, bob: *Account, cache: *MediaCache
         var buffer: [4096]u8 = undefined;
         var staging = try cache.beginWrite(io, key, octet_stream, &buffer);
         defer staging.abort();
-        var outcome = try media.download(bob.http, gpa, bob.session, content_uri, staging.writer(), .{ .timeout = bob.timeout });
+        var outcome = try media.download(bob.http, gpa, &bob.session, content_uri, staging.writer(), .{ .timeout = bob.timeout });
         defer outcome.deinit(gpa);
         try expectMeta(outcome, payload.len, octet_stream);
         _ = try staging.commit(null);
@@ -109,7 +109,7 @@ fn uploadAndCache(io: std.Io, alice: *Account, bob: *Account, cache: *MediaCache
 
     var renamed: std.Io.Writer.Allocating = .init(gpa);
     defer renamed.deinit();
-    var outcome = try media.download(bob.http, gpa, bob.session, content_uri, &renamed.writer, .{ .file_name = "downloaded.bin", .timeout = bob.timeout });
+    var outcome = try media.download(bob.http, gpa, &bob.session, content_uri, &renamed.writer, .{ .file_name = "downloaded.bin", .timeout = bob.timeout });
     defer outcome.deinit(gpa);
     try expectMeta(outcome, payload.len, octet_stream);
     if (!std.mem.eql(u8, renamed.written(), payload)) return error.UnexpectedContent;
@@ -120,21 +120,21 @@ fn uploadAndCache(io: std.Io, alice: *Account, bob: *Account, cache: *MediaCache
 
 fn createThenUpload(alice: *Account, bob: *Account) !void {
     const gpa = alice.gpa;
-    var created = try media.create(alice.http, gpa, alice.session, .{ .timeout = alice.timeout });
+    var created = try media.create(alice.http, gpa, &alice.session, .{ .timeout = alice.timeout });
     defer created.deinit(gpa);
     if (created != .created) return error.CreateFailed;
     const content_uri = created.created.content_uri;
 
     const content = "synthetic content uploaded later";
     var reader: std.Io.Reader = .fixed(content);
-    var uploaded = try media.uploadCreated(alice.http, gpa, alice.session, content_uri, &reader, content.len, .{ .timeout = alice.timeout });
+    var uploaded = try media.uploadCreated(alice.http, gpa, &alice.session, content_uri, &reader, content.len, .{ .timeout = alice.timeout });
     defer uploaded.deinit(gpa);
     if (uploaded != .done) return error.UploadFailed;
     try bob.expectDownload(content_uri, content);
 
     const replacement = "synthetic replacement";
     reader = .fixed(replacement);
-    var refused = try media.uploadCreated(alice.http, gpa, alice.session, content_uri, &reader, replacement.len, .{ .timeout = alice.timeout });
+    var refused = try media.uploadCreated(alice.http, gpa, &alice.session, content_uri, &reader, replacement.len, .{ .timeout = alice.timeout });
     defer refused.deinit(gpa);
     if (refused != .failed) return error.MediaOverwritten;
     try expectMatrixError(refused.failed, 409, "M_CANNOT_OVERWRITE_MEDIA");
@@ -151,7 +151,7 @@ fn thumbnail(io: std.Io, alice: *Account, bob: *Account, cache: *MediaCache) !vo
         var buffer: [1024]u8 = undefined;
         var staging = try cache.beginWrite(io, key, "image/png", &buffer);
         defer staging.abort();
-        var outcome = try media.thumbnail(bob.http, gpa, bob.session, content_uri, staging.writer(), .{
+        var outcome = try media.thumbnail(bob.http, gpa, &bob.session, content_uri, staging.writer(), .{
             .width = 16,
             .height = 16,
             .method = .scale,
@@ -175,13 +175,13 @@ fn thumbnail(io: std.Io, alice: *Account, bob: *Account, cache: *MediaCache) !vo
 fn sendFile(io: std.Io, alice: *Account, bob: *Account, content_uri: []const u8, payload: []const u8) !void {
     const gpa = alice.gpa;
     const room_id = room: {
-        var created = try matrix.rooms.create(alice.http, gpa, alice.session, .{ .preset = .private_chat, .invite = &.{"@bob:matrix.test"} }, .{ .timeout = alice.timeout });
+        var created = try matrix.rooms.create(alice.http, gpa, &alice.session, .{ .preset = .private_chat, .invite = &.{"@bob:matrix.test"} }, .{ .timeout = alice.timeout });
         errdefer created.deinit(gpa);
         if (created != .room_id) return error.RoomActionFailed;
         break :room created.room_id;
     };
     defer gpa.free(room_id);
-    var joined = try matrix.rooms.join(bob.http, gpa, bob.session, .{ .room = room_id }, .{ .timeout = bob.timeout });
+    var joined = try matrix.rooms.join(bob.http, gpa, &bob.session, .{ .room = room_id }, .{ .timeout = bob.timeout });
     defer joined.deinit(gpa);
     if (joined != .room_id) return error.RoomActionFailed;
     try bob.syncUntilJoined(room_id, null);
@@ -283,13 +283,13 @@ const Account = struct {
 
     fn logout(self: *Account) !void {
         var outcome = try self.session.logout(self.http, self.gpa, .{ .timeout = self.timeout });
-        defer outcome.deinit();
+        defer outcome.deinit(self.gpa);
         if (outcome != .logged_out) return error.LogoutFailed;
     }
 
     fn upload(self: *Account, bytes: []const u8, options: media.UploadOptions) ![]u8 {
         var reader: std.Io.Reader = .fixed(bytes);
-        var outcome = try media.upload(self.http, self.gpa, self.session, &reader, bytes.len, options);
+        var outcome = try media.upload(self.http, self.gpa, &self.session, &reader, bytes.len, options);
         switch (outcome) {
             .uploaded => |content_uri| return content_uri,
             .failed => |*reason| {
@@ -302,7 +302,7 @@ const Account = struct {
     fn expectDownload(self: *Account, content_uri: []const u8, expected: []const u8) !void {
         var body: std.Io.Writer.Allocating = .init(self.gpa);
         defer body.deinit();
-        var outcome = try media.download(self.http, self.gpa, self.session, content_uri, &body.writer, .{ .timeout = self.timeout });
+        var outcome = try media.download(self.http, self.gpa, &self.session, content_uri, &body.writer, .{ .timeout = self.timeout });
         defer outcome.deinit(self.gpa);
         try expectMeta(outcome, expected.len, octet_stream);
         if (!std.mem.eql(u8, body.written(), expected)) return error.UnexpectedContent;
@@ -311,7 +311,7 @@ const Account = struct {
     fn expectUnknownToken(self: *Account, content_uri: []const u8) !void {
         var body: std.Io.Writer.Allocating = .init(self.gpa);
         defer body.deinit();
-        var outcome = try media.download(self.http, self.gpa, self.session, content_uri, &body.writer, .{ .timeout = self.timeout });
+        var outcome = try media.download(self.http, self.gpa, &self.session, content_uri, &body.writer, .{ .timeout = self.timeout });
         defer outcome.deinit(self.gpa);
         if (outcome != .failed or body.written().len != 0) return error.RevokedTokenAccepted;
         try expectMatrixError(outcome.failed, 401, "M_UNKNOWN_TOKEN");
@@ -363,7 +363,7 @@ const Account = struct {
     }
 
     fn leave(self: *Account, room_id: []const u8) !void {
-        var outcome = try matrix.rooms.leave(self.http, self.gpa, self.session, room_id, null, .{ .timeout = self.timeout });
+        var outcome = try matrix.rooms.leave(self.http, self.gpa, &self.session, room_id, null, .{ .timeout = self.timeout });
         defer outcome.deinit(self.gpa);
         if (outcome != .done) return error.RoomActionFailed;
     }

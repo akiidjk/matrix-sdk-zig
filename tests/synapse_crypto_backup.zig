@@ -211,13 +211,13 @@ const Device = struct {
             .updated => {},
         }
         defer outcome.updated.deinit(self.gpa);
-        var from = try self.gpa.dupe(u8, outcome.updated.response.batch().next_batch.bytes);
+        var from = try self.gpa.dupe(u8, outcome.updated.response.batch().next_batch);
         defer self.gpa.free(from);
 
         var seen: usize = 0;
         var readable: usize = 0;
         while (true) {
-            var answer = try matrix.messages.get(self.http, self.gpa, self.session, .{ .room_id = room_id, .from = from, .dir = .backward, .limit = 3 }, .{ .timeout = timeout });
+            var answer = try matrix.messages.get(self.http, self.gpa, &self.session, .{ .room_id = room_id, .from = from, .dir = .backward, .limit = 3 }, .{ .timeout = timeout });
             defer answer.deinit(self.gpa);
             if (answer != .received) return error.HistoryNotFetched;
             const page = answer.received.page();
@@ -237,7 +237,7 @@ const Device = struct {
                 readable += 1;
             }
             const end = page.end orelse break;
-            const next = try self.gpa.dupe(u8, end.bytes);
+            const next = try self.gpa.dupe(u8, end);
             self.gpa.free(from);
             from = next;
         }
@@ -265,7 +265,7 @@ const Device = struct {
 
     fn logout(self: *Device) !void {
         var outcome = try self.session.logout(self.http, self.gpa, .{ .timeout = timeout });
-        defer outcome.deinit();
+        defer outcome.deinit(self.gpa);
         if (outcome != .logged_out) return error.LogoutFailed;
     }
 };

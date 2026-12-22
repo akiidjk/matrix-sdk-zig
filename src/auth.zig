@@ -1149,7 +1149,7 @@ pub const LogoutOutcome = union(enum) {
     logged_out,
     failed: LogoutFailure,
 
-    pub fn deinit(self: *LogoutOutcome) void {
+    pub fn deinit(self: *LogoutOutcome, _: std.mem.Allocator) void {
         switch (self.*) {
             .logged_out => {},
             .failed => |*reason| reason.deinit(),
@@ -1475,7 +1475,7 @@ pub const AvailabilityOutcome = union(enum) {
     available: bool,
     failed: AvailabilityFailure,
 
-    pub fn deinit(self: *AvailabilityOutcome) void {
+    pub fn deinit(self: *AvailabilityOutcome, _: std.mem.Allocator) void {
         switch (self.*) {
             .available => {},
             .failed => |*reason| reason.deinit(),
@@ -1842,7 +1842,7 @@ pub const SessionRefreshOutcome = union(enum) {
     refreshed,
     failed: RefreshFailure,
 
-    pub fn deinit(self: *SessionRefreshOutcome) void {
+    pub fn deinit(self: *SessionRefreshOutcome, _: std.mem.Allocator) void {
         switch (self.*) {
             .refreshed => {},
             .failed => |*reason| reason.deinit(),
@@ -1935,12 +1935,12 @@ pub const Session = struct {
     }
 
     /// Borrows `user_id` until `deinit`.
-    pub fn userId(self: Session) UserId {
+    pub fn userId(self: *const Session) UserId {
         return UserId.parseHistorical(self.user_id) catch unreachable;
     }
 
     /// Never prints tokens. `{any}` bypasses this and prints secrets.
-    pub fn format(self: Session, w: *std.Io.Writer) std.Io.Writer.Error!void {
+    pub fn format(self: *const Session, w: *std.Io.Writer) std.Io.Writer.Error!void {
         try w.print(
             "Session{{ base_url={s}, user_id={s}, device_id={?s}, access_token=[REDACTED], refresh_token={s}, expires_in_ms={?d} }}",
             .{
@@ -1954,7 +1954,7 @@ pub const Session = struct {
     }
 
     pub fn whoami(
-        self: Session,
+        self: *const Session,
         client: *HttpClient,
         allocator: std.mem.Allocator,
         options: SessionRequestOptions,
@@ -1963,7 +1963,7 @@ pub const Session = struct {
     }
 
     fn whoamiWith(
-        self: Session,
+        self: *const Session,
         transport: anytype,
         allocator: std.mem.Allocator,
         options: SessionRequestOptions,
@@ -1976,18 +1976,18 @@ pub const Session = struct {
         });
     }
 
-    /// Calls `matrix.sync.sync` with this session's homeserver and token.
+    /// Calls `matrix.sync.sync`.
     pub fn sync(
-        self: Session,
+        self: *const Session,
         client: *HttpClient,
         allocator: std.mem.Allocator,
         options: sync_api.Options,
     ) sync_api.Error!sync_api.Outcome {
-        return sync_api.sync(client, allocator, self.base_url, self.access_token, self.scheme_policy, options);
+        return sync_api.sync(client, allocator, self, options);
     }
 
     pub fn logout(
-        self: Session,
+        self: *const Session,
         client: *HttpClient,
         allocator: std.mem.Allocator,
         options: SessionLogoutOptions,
@@ -1996,7 +1996,7 @@ pub const Session = struct {
     }
 
     fn logoutWith(
-        self: Session,
+        self: *const Session,
         transport: anytype,
         allocator: std.mem.Allocator,
         options: SessionLogoutOptions,
@@ -2009,7 +2009,7 @@ pub const Session = struct {
     }
 
     pub fn logoutAll(
-        self: Session,
+        self: *const Session,
         client: *HttpClient,
         allocator: std.mem.Allocator,
         options: SessionLogoutOptions,
@@ -2018,7 +2018,7 @@ pub const Session = struct {
     }
 
     fn logoutAllWith(
-        self: Session,
+        self: *const Session,
         transport: anytype,
         allocator: std.mem.Allocator,
         options: SessionLogoutOptions,
@@ -2878,12 +2878,12 @@ test "logout and logoutAll validate URL and token before network I/O" {
     };
     for (cases) |c| {
         var single = try logoutWith(&stub, std.testing.allocator, c.url, c.token, logout_path, .{ .scheme_policy = c.policy });
-        defer single.deinit();
+        defer single.deinit(std.testing.allocator);
         try std.testing.expect(single == .failed);
         try std.testing.expectEqual(c.expected, std.meta.activeTag(single.failed));
 
         var all = try logoutWith(&stub, std.testing.allocator, c.url, c.token, logout_all_path, .{ .scheme_policy = c.policy });
-        defer all.deinit();
+        defer all.deinit(std.testing.allocator);
         try std.testing.expect(all == .failed);
         try std.testing.expectEqual(c.expected, std.meta.activeTag(all.failed));
     }
@@ -2901,7 +2901,7 @@ test "logout and logoutAll forward POST JSON empty object, Bearer header, creden
             .max_body_bytes = 2048,
             .timeout = deadline,
         });
-        defer outcome.deinit();
+        defer outcome.deinit(std.testing.allocator);
         try std.testing.expect(outcome == .logged_out);
         try std.testing.expectEqual(@as(usize, 1), stub.post_calls);
         try std.testing.expectEqualStrings(HttpClient.json_content_type, stub.observed_content_type.?);
@@ -2921,7 +2921,7 @@ test "logout and logoutAll forward POST JSON empty object, Bearer header, creden
         var outcome = try logoutWith(&stub, std.testing.allocator, "http://127.0.0.1:8008", "synthetic_tok_access", logout_all_path, .{
             .scheme_policy = .allow_loopback_http,
         });
-        defer outcome.deinit();
+        defer outcome.deinit(std.testing.allocator);
         try std.testing.expect(outcome == .logged_out);
         try std.testing.expectEqual(@as(usize, 1), stub.post_calls);
         try std.testing.expectEqualStrings("{}", stub.sentBody());
@@ -2951,7 +2951,7 @@ test "logout classifies Matrix errors, legacy unsupported, malformed 200 bodies,
             .result = .{ .ok = .{ .status = c.status, .body = c.body } },
         };
         var outcome = try logoutWith(&stub, std.testing.allocator, "https://hs.example.org", "synthetic_tok", logout_path, .{});
-        defer outcome.deinit();
+        defer outcome.deinit(std.testing.allocator);
         try std.testing.expect(outcome == .failed);
         switch (c.expect) {
             .matrix => |m| {
@@ -2975,7 +2975,7 @@ test "logout classifies Matrix errors, legacy unsupported, malformed 200 bodies,
             .result = .{ .ok = .{ .status = 200, .body = "{\"extra\":\"1234567890\"}" } },
         };
         var outcome = try logoutWith(&stub, std.testing.allocator, "https://hs.example.org", "synthetic_tok", logout_path, .{ .max_body_bytes = 4 });
-        defer outcome.deinit();
+        defer outcome.deinit(std.testing.allocator);
         try std.testing.expect(outcome == .failed and outcome.failed == .response_too_large);
     }
 
@@ -2999,7 +2999,7 @@ test "logout classifies Matrix errors, legacy unsupported, malformed 200 bodies,
         };
         if (logoutWith(&stub, failing.allocator(), "https://hs.example.org", "synthetic_tok", logout_path, .{})) |outcome| {
             var owned = outcome;
-            owned.deinit();
+            owned.deinit(failing.allocator());
             try std.testing.expect(!failing.has_induced_failure);
             try std.testing.expectEqual(failing.allocated_bytes, failing.freed_bytes);
             try std.testing.expectEqual(failing.allocations, failing.deallocations);
@@ -3025,7 +3025,7 @@ test "authenticated requests zero temporary Authorization header buffer" {
         .result = .{ .err = error.ConnectionFailed },
     };
     var outcome = try logoutWith(&stub, fba.allocator(), "https://hs.example.org", token, logout_path, .{});
-    defer outcome.deinit();
+    defer outcome.deinit(fba.allocator());
     try std.testing.expect(outcome == .failed and outcome.failed == .transport);
     try std.testing.expect(std.mem.find(u8, &backing, token) == null);
 }
@@ -3106,7 +3106,7 @@ test "Session validates inputs, normalizes base_url, promotes LoginSession and d
         .result = .{ .ok = .{ .status = 200, .body = "{}" } },
     };
     var out = try session.logoutWith(&out_stub, allocator, .{});
-    defer out.deinit();
+    defer out.deinit(allocator);
     try std.testing.expect(out == .logged_out);
     try std.testing.expectEqualStrings("Bearer synthetic_tok_access", out_stub.authHeader());
 
@@ -3115,7 +3115,7 @@ test "Session validates inputs, normalizes base_url, promotes LoginSession and d
         .result = .{ .ok = .{ .status = 200, .body = "{}" } },
     };
     var all = try session.logoutAllWith(&all_stub, allocator, .{});
-    defer all.deinit();
+    defer all.deinit(allocator);
     try std.testing.expect(all == .logged_out);
     try std.testing.expectEqualStrings("Bearer synthetic_tok_access", all_stub.authHeader());
 }
@@ -3408,7 +3408,7 @@ test "Session.refresh rotates tokens atomically, zeroes replaced secrets and pre
         defer session.deinit(allocator);
         var stub: StubTransport = .{ .result = .{ .err = error.ConnectionFailed } };
         var outcome = try session.refreshWith(&stub, allocator, .{});
-        defer outcome.deinit();
+        defer outcome.deinit(allocator);
         try std.testing.expect(outcome == .failed and outcome.failed == .invalid_refresh_token);
         try std.testing.expectEqual(@as(usize, 0), stub.post_calls);
     }
@@ -3434,7 +3434,7 @@ test "Session.refresh rotates tokens atomically, zeroes replaced secrets and pre
             .result = .{ .ok = .{ .status = 200, .body = full_refresh_response } },
         };
         var outcome = try session.refreshWith(&stub, fba.allocator(), .{});
-        defer outcome.deinit();
+        defer outcome.deinit(fba.allocator());
         try std.testing.expect(outcome == .refreshed);
         try std.testing.expectEqualStrings("synthetic_tok_access_v2", session.access_token);
         try std.testing.expectEqualStrings("synthetic_tok_refresh_v2", session.refresh_token.?);
@@ -3460,7 +3460,7 @@ test "Session.refresh rotates tokens atomically, zeroes replaced secrets and pre
             .result = .{ .ok = .{ .status = 200, .body = minimal_refresh_response } },
         };
         var outcome = try session.refreshWith(&stub, allocator, .{});
-        defer outcome.deinit();
+        defer outcome.deinit(allocator);
         try std.testing.expect(outcome == .refreshed);
         try std.testing.expectEqualStrings("synthetic_tok_access_v2", session.access_token);
         try std.testing.expectEqualStrings("synthetic_refresh_reusable", session.refresh_token.?);
@@ -3483,7 +3483,7 @@ test "Session.refresh rotates tokens atomically, zeroes replaced secrets and pre
             .result = .{ .ok = .{ .status = 404, .body = "{\"errcode\":\"M_UNRECOGNIZED\",\"error\":\"OAuth only\"}" } },
         };
         var outcome = try session.refreshWith(&stub, allocator, .{});
-        defer outcome.deinit();
+        defer outcome.deinit(allocator);
         try std.testing.expect(outcome == .failed);
         try std.testing.expect(outcome.legacyAuthUnsupported());
         try std.testing.expectEqualStrings("synthetic_access_v1", session.access_token);
@@ -3516,7 +3516,7 @@ test "Session.refresh rotates tokens atomically, zeroes replaced secrets and pre
         if (session.refreshWith(&stub, failing.allocator(), .{})) |outcome| {
             var owned = outcome;
             try std.testing.expect(owned == .refreshed);
-            owned.deinit();
+            owned.deinit(failing.allocator());
             try std.testing.expect(!failing.has_induced_failure);
             try std.testing.expectEqualStrings("synthetic_tok_access_v2", session.access_token);
             try std.testing.expectEqualStrings("synthetic_tok_refresh_v2", session.refresh_token.?);
@@ -3626,7 +3626,7 @@ test "checkUsernameAvailable validates the URL and username before network I/O" 
     for ([_][]const u8{ "", "a\x00b", "a\rb", "a\nb", "\xff" }) |username| {
         var stub: StubTransport = .{ .result = .{ .ok = .{ .status = 200, .body = "{\"available\":true}" } } };
         var outcome = try checkUsernameAvailableWith(&stub, std.testing.allocator, "https://hs.example.org", username, .{});
-        defer outcome.deinit();
+        defer outcome.deinit(std.testing.allocator);
         try std.testing.expect(outcome == .failed and outcome.failed == .invalid_username);
         try std.testing.expectEqual(0, stub.get_calls);
     }
@@ -3636,7 +3636,7 @@ test "checkUsernameAvailable validates the URL and username before network I/O" 
     }) |case| {
         var stub: StubTransport = .{ .result = .{ .ok = .{ .status = 200, .body = "{\"available\":true}" } } };
         var outcome = try checkUsernameAvailableWith(&stub, std.testing.allocator, case.url, "alice", .{});
-        defer outcome.deinit();
+        defer outcome.deinit(std.testing.allocator);
         try std.testing.expectEqual(case.tag, std.meta.activeTag(outcome.failed));
         try std.testing.expectEqual(0, stub.get_calls);
     }
@@ -3652,7 +3652,7 @@ test "checkUsernameAvailable encodes the username and forwards GET options witho
         .max_body_bytes = 512,
         .retry = retry,
     });
-    defer outcome.deinit();
+    defer outcome.deinit(std.testing.allocator);
     try std.testing.expect(outcome.available);
     try std.testing.expectEqual(HttpClient.RedirectPolicy.none, stub.observed_redirects.?);
     try std.testing.expectEqual(retry, stub.observed_retry.?);
@@ -3676,7 +3676,7 @@ test "checkUsernameAvailable classifies responses, Matrix errors and transport f
     }) |body| {
         var stub: StubTransport = .{ .expected_url = available_url, .result = .{ .ok = .{ .status = 200, .body = body } } };
         var outcome = try checkUsernameAvailableWith(&stub, std.testing.allocator, "https://hs.example.org", "alice", .{});
-        defer outcome.deinit();
+        defer outcome.deinit(std.testing.allocator);
         try std.testing.expectEqual(Tag.invalid_response, std.meta.activeTag(outcome.failed));
     }
     for ([_]struct { status: u16, errcode: []const u8 }{
@@ -3689,14 +3689,14 @@ test "checkUsernameAvailable classifies responses, Matrix errors and transport f
         const body = try std.fmt.bufPrint(&buf, "{{\"errcode\":\"{s}\",\"error\":\"x\"}}", .{case.errcode});
         var stub: StubTransport = .{ .expected_url = available_url, .result = .{ .ok = .{ .status = case.status, .body = body } } };
         var outcome = try checkUsernameAvailableWith(&stub, std.testing.allocator, "https://hs.example.org", "alice", .{});
-        defer outcome.deinit();
+        defer outcome.deinit(std.testing.allocator);
         try std.testing.expectEqualStrings(case.errcode, outcome.failed.matrix_error.value.errcode);
         try std.testing.expectEqual(case.status == 404, outcome.legacyAuthUnsupported());
     }
     {
         var stub: StubTransport = .{ .expected_url = available_url, .result = .{ .err = error.Timeout } };
         var outcome = try checkUsernameAvailableWith(&stub, std.testing.allocator, "https://hs.example.org", "alice", .{});
-        defer outcome.deinit();
+        defer outcome.deinit(std.testing.allocator);
         try std.testing.expectEqual(TransportFailure.timeout, outcome.failed.transport);
     }
     {
@@ -3706,7 +3706,7 @@ test "checkUsernameAvailable classifies responses, Matrix errors and transport f
     {
         var stub: StubTransport = .{ .expected_url = available_url, .result = .{ .ok = .{ .status = 200, .body = "{\"available\":true}" } } };
         var outcome = try checkUsernameAvailableWith(&stub, std.testing.allocator, "https://hs.example.org", "alice", .{ .max_body_bytes = 4 });
-        defer outcome.deinit();
+        defer outcome.deinit(std.testing.allocator);
         try std.testing.expectEqual(Tag.response_too_large, std.meta.activeTag(outcome.failed));
     }
 }
@@ -3914,7 +3914,7 @@ test "checkUsernameAvailable and register clean up after every allocation failur
         fn call(allocator: std.mem.Allocator) !void {
             var stub: StubTransport = .{ .expected_url = available_url, .result = .{ .ok = .{ .status = 200, .body = "{\"available\":true}" } } };
             var outcome = try checkUsernameAvailableWith(&stub, allocator, "https://hs.example.org", "alice", .{});
-            defer outcome.deinit();
+            defer outcome.deinit(allocator);
             try std.testing.expect(outcome == .available);
         }
     }.call);

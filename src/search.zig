@@ -114,7 +114,7 @@ pub const Error = endpoint.Error;
 
 /// Requests one page. Never retries or follows redirects, and zeroes the temporary `Authorization`
 /// header buffer before freeing it. Caller owns the returned outcome and must call `deinit`.
-pub fn search(client: *HttpClient, allocator: std.mem.Allocator, session: Session, request: Request, options: Options) Error!Outcome {
+pub fn search(client: *HttpClient, allocator: std.mem.Allocator, session: *const Session, request: Request, options: Options) Error!Outcome {
     if (request.search_term.len == 0 or !std.unicode.utf8ValidateSlice(request.search_term)) return .{ .failed = .invalid_request };
     if (request.next_batch) |token| if (token.len == 0) return .{ .failed = .invalid_request };
     if (request.filter) |filter| if (!try json.isObject(allocator, filter)) return .{ .failed = .invalid_request };

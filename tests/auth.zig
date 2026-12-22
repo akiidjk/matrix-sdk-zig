@@ -1158,11 +1158,11 @@ test "Session lifecycle covers whoami, logout, logoutAll, HTTPS default and base
         try std.testing.expect(who == .failed and who.failed == .insecure_base_url);
 
         var out = try auth.logout(&client, allocator, plain_url, "synthetic_tok_access", .{});
-        defer out.deinit();
+        defer out.deinit(allocator);
         try std.testing.expect(out == .failed and out.failed == .insecure_base_url);
 
         var all = try auth.logoutAll(&client, allocator, plain_url, "synthetic_tok_access", .{});
-        defer all.deinit();
+        defer all.deinit(allocator);
         try std.testing.expect(all == .failed and all.failed == .insecure_base_url);
 
         try std.testing.expectEqual(@as(usize, 0), server.accepted.load(.acquire));
@@ -1191,7 +1191,7 @@ test "Session lifecycle covers whoami, logout, logoutAll, HTTPS default and base
     {
         server.requests.store(0, .release);
         var out = try session.logout(&client, allocator, .{});
-        defer out.deinit();
+        defer out.deinit(allocator);
         try std.testing.expectEqual(@as(usize, 1), server.requests.load(.acquire));
         try std.testing.expectEqualStrings("POST", server.lastMethod());
         try std.testing.expectEqualStrings("/Synapse/Local/_matrix/client/v3/logout", server.lastTarget());
@@ -1204,7 +1204,7 @@ test "Session lifecycle covers whoami, logout, logoutAll, HTTPS default and base
     {
         server.requests.store(0, .release);
         var all = try session.logoutAll(&client, allocator, .{});
-        defer all.deinit();
+        defer all.deinit(allocator);
         try std.testing.expectEqual(@as(usize, 1), server.requests.load(.acquire));
         try std.testing.expectEqualStrings("POST", server.lastMethod());
         try std.testing.expectEqualStrings("/Synapse/Local/_matrix/client/v3/logout/all", server.lastTarget());
@@ -1276,7 +1276,7 @@ test "whoami supports opt-in retries while whoami and logout reject redirects an
         var out = try auth.logout(&client, allocator, try server.url(&url_buf, "/redirect"), "synthetic_tok_access", .{
             .scheme_policy = .allow_loopback_http,
         });
-        defer out.deinit();
+        defer out.deinit(allocator);
         try std.testing.expect(out == .failed and out.failed == .http_status and out.failed.http_status.status == 302);
         try std.testing.expectEqual(@as(usize, 1), server.requests.load(.acquire));
     }
@@ -1286,7 +1286,7 @@ test "whoami supports opt-in retries while whoami and logout reject redirects an
         var out = try auth.logout(&client, allocator, try server.url(&url_buf, "/limited"), "synthetic_tok_access", .{
             .scheme_policy = .allow_loopback_http,
         });
-        defer out.deinit();
+        defer out.deinit(allocator);
         try std.testing.expect(out == .failed and out.failed == .matrix_error);
         try std.testing.expectEqual(@as(u16, 429), out.failed.matrix_error.value.status);
         try std.testing.expectEqual(@as(usize, 1), server.requests.load(.acquire));
@@ -1296,7 +1296,7 @@ test "whoami supports opt-in retries while whoami and logout reject redirects an
         var all = try auth.logoutAll(&client, allocator, try server.url(&url_buf, "/unrecognized"), "synthetic_tok_access", .{
             .scheme_policy = .allow_loopback_http,
         });
-        defer all.deinit();
+        defer all.deinit(allocator);
         try std.testing.expect(all.legacyAuthUnsupported());
     }
 
@@ -1304,7 +1304,7 @@ test "whoami supports opt-in retries while whoami and logout reject redirects an
         var out = try auth.logout(&client, allocator, try server.url(&url_buf, "/malformed"), "synthetic_tok_access", .{
             .scheme_policy = .allow_loopback_http,
         });
-        defer out.deinit();
+        defer out.deinit(allocator);
         try std.testing.expect(out == .failed and out.failed == .invalid_response);
     }
 }
@@ -1342,7 +1342,7 @@ test "whoami and logout enforce timeout and propagate cancellation" {
             .scheme_policy = .allow_loopback_http,
             .timeout = .{ .duration = .{ .raw = .fromMilliseconds(150), .clock = .awake } },
         });
-        defer out.deinit();
+        defer out.deinit(allocator);
         try std.testing.expect(out == .failed and out.failed == .transport);
         try std.testing.expectEqual(matrix.errors.TransportFailure.timeout, out.failed.transport);
     }
@@ -1366,7 +1366,7 @@ test "whoami and logout enforce timeout and propagate cancellation" {
     const entered = server.stall_entered.waitTimeout(io, .{ .duration = .{ .raw = .fromSeconds(2), .clock = .awake } });
     if (out_future.cancel(io)) |result| {
         var owned = result;
-        owned.deinit();
+        owned.deinit(allocator);
         try entered;
         return error.TestUnexpectedResult;
     } else |err| {
@@ -1411,7 +1411,7 @@ test "whoami and logout clean up after every allocation failure" {
         var failing = std.testing.FailingAllocator.init(allocator, .{ .fail_index = fail_index, .resize_fail_index = 0 });
         if (auth.logout(&client, failing.allocator(), url, "synthetic_tok_access", .{ .scheme_policy = .allow_loopback_http })) |outcome| {
             var owned = outcome;
-            owned.deinit();
+            owned.deinit(failing.allocator());
             try std.testing.expect(!failing.has_induced_failure);
             try std.testing.expectEqual(failing.allocated_bytes, failing.freed_bytes);
             try std.testing.expectEqual(failing.allocations, failing.deallocations);
@@ -1490,7 +1490,7 @@ test "refresh and Session.refresh rotate tokens over loopback HTTP, enforce HTTP
     {
         server.requests.store(0, .release);
         var outcome = try session.refresh(&client, allocator, .{});
-        defer outcome.deinit();
+        defer outcome.deinit(allocator);
         try std.testing.expect(outcome == .refreshed);
         try std.testing.expectEqual(@as(usize, 1), server.requests.load(.acquire));
         try std.testing.expectEqualStrings("POST", server.lastMethod());
@@ -1524,7 +1524,7 @@ test "refresh and Session.refresh rotate tokens over loopback HTTP, enforce HTTP
         });
         defer keep.deinit(allocator);
         var outcome = try keep.refresh(&client, allocator, .{});
-        defer outcome.deinit();
+        defer outcome.deinit(allocator);
         try std.testing.expect(outcome == .refreshed);
         try std.testing.expectEqualStrings("synthetic_tok_access_v3", keep.access_token);
         try std.testing.expectEqualStrings("synthetic_tok_keep", keep.refresh_token.?);
@@ -1544,7 +1544,7 @@ test "refresh and Session.refresh rotate tokens over loopback HTTP, enforce HTTP
         });
         defer intact.deinit(allocator);
         var outcome = try intact.refresh(&client, allocator, .{});
-        defer outcome.deinit();
+        defer outcome.deinit(allocator);
         try std.testing.expect(outcome.legacyAuthUnsupported());
         try std.testing.expectEqualStrings("synthetic_tok_access", intact.access_token);
         try std.testing.expectEqualStrings("synthetic_tok_refresh", intact.refresh_token.?);

@@ -50,7 +50,7 @@ fn runScenario(io: std.Io, alice: *Account, bob: *Account) !void {
 
     // Create an encrypted room inviting Bob.
     const room_id = blk: {
-        var created = try matrix.rooms.create(alice.http, gpa, alice.session, .{
+        var created = try matrix.rooms.create(alice.http, gpa, &alice.session, .{
             .preset = .private_chat,
             .invite = &.{"@bob:matrix.test"},
             .initial_state = &.{matrix.rooms.encryption_state},
@@ -63,7 +63,7 @@ fn runScenario(io: std.Io, alice: *Account, bob: *Account) !void {
 
     try bob.syncUntilMembership(io, room_id, .invite);
     {
-        var joined = try matrix.rooms.join(bob.http, gpa, bob.session, .{ .room = room_id }, .{ .timeout = timeout });
+        var joined = try matrix.rooms.join(bob.http, gpa, &bob.session, .{ .room = room_id }, .{ .timeout = timeout });
         defer joined.deinit(gpa);
         if (joined != .room_id) return error.JoinRoomFailed;
     }
@@ -254,7 +254,7 @@ fn runScenario(io: std.Io, alice: *Account, bob: *Account) !void {
 
     // --- 3. Key Rotation: Bob leaves, Alice sends message 2 (new session_id), Bob rejoins ---
     {
-        var left = try matrix.rooms.leave(bob.http, gpa, bob.session, room_id, null, .{ .timeout = timeout });
+        var left = try matrix.rooms.leave(bob.http, gpa, &bob.session, room_id, null, .{ .timeout = timeout });
         defer left.deinit(gpa);
         if (left != .done) return error.LeaveRoomFailed;
     }
@@ -291,7 +291,7 @@ fn runScenario(io: std.Io, alice: *Account, bob: *Account) !void {
 
     // Re-invite Bob and let him rejoin.
     {
-        var inv = try matrix.rooms.invite(alice.http, gpa, alice.session, .{
+        var inv = try matrix.rooms.invite(alice.http, gpa, &alice.session, .{
             .room_id = room_id,
             .user_id = "@bob:matrix.test",
         }, .{ .timeout = timeout });
@@ -300,7 +300,7 @@ fn runScenario(io: std.Io, alice: *Account, bob: *Account) !void {
     }
     try bob.syncUntilMembership(io, room_id, .invite);
     {
-        var joined = try matrix.rooms.join(bob.http, gpa, bob.session, .{ .room = room_id }, .{ .timeout = timeout });
+        var joined = try matrix.rooms.join(bob.http, gpa, &bob.session, .{ .room = room_id }, .{ .timeout = timeout });
         defer joined.deinit(gpa);
         if (joined != .room_id) return error.RejoinFailed;
     }
@@ -464,7 +464,7 @@ const Account = struct {
 
     fn refresh(self: *Account) !void {
         var outcome = try self.session.refresh(self.http, self.gpa, .{ .timeout = timeout });
-        defer outcome.deinit();
+        defer outcome.deinit(self.gpa);
         if (outcome != .refreshed) return error.RefreshFailed;
     }
 
@@ -550,7 +550,7 @@ const Account = struct {
 
     fn logout(self: *Account) !void {
         var outcome = try self.session.logout(self.http, self.gpa, .{ .timeout = timeout });
-        defer outcome.deinit();
+        defer outcome.deinit(self.gpa);
         if (outcome != .logged_out) return error.LogoutFailed;
     }
 };

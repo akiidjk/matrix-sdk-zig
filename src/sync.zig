@@ -1,11 +1,11 @@
 //! Matrix v1.19 `GET /_matrix/client/v3/sync`.
 const std = @import("std");
-const discovery = @import("discovery.zig");
 const endpoint = @import("endpoint.zig");
 const Event = @import("Event.zig");
 const HttpClient = @import("HttpClient.zig");
 const json = @import("json.zig");
 const secret = @import("secret.zig");
+const Session = @import("auth.zig").Session;
 const errors = @import("errors.zig");
 const uri = @import("uri.zig");
 
@@ -89,19 +89,25 @@ pub const Timeline = struct {
     events: []const RawEvent = &.{},
     /// The server omitted older events. `prev_batch` marks the start of `events`.
     limited: bool = false,
-    prev_batch: ?json.String = null,
+    prev_batch: ?[]const u8 = null,
+
+    pub const jsonParse = json.Strict(@This()).parse;
 };
 
 /// An omitted field is unchanged since the previous sync.
 pub const Summary = struct {
-    @"m.heroes": ?[]const json.String = null,
-    @"m.joined_member_count": ?json.Unsigned = null,
-    @"m.invited_member_count": ?json.Unsigned = null,
+    @"m.heroes": ?[]const []const u8 = null,
+    @"m.joined_member_count": ?u64 = null,
+    @"m.invited_member_count": ?u64 = null,
+
+    pub const jsonParse = json.Strict(@This()).parse;
 };
 
 pub const UnreadCounts = struct {
-    highlight_count: json.Unsigned = .{},
-    notification_count: json.Unsigned = .{},
+    highlight_count: u64 = 0,
+    notification_count: u64 = 0,
+
+    pub const jsonParse = json.Strict(@This()).parse;
 };
 
 pub const JoinedRoom = struct {
@@ -139,13 +145,15 @@ pub const Rooms = struct {
 };
 
 pub const DeviceLists = struct {
-    changed: []const json.String = &.{},
-    left: []const json.String = &.{},
+    changed: []const []const u8 = &.{},
+    left: []const []const u8 = &.{},
+
+    pub const jsonParse = json.Strict(@This()).parse;
 };
 
 pub const Batch = struct {
     /// Nonempty. The `since` token of the next request.
-    next_batch: json.String,
+    next_batch: []const u8,
     rooms: Rooms = .{},
     presence: Events = .{},
     account_data: Events = .{},
@@ -153,8 +161,10 @@ pub const Batch = struct {
     to_device: Events = .{},
     device_lists: DeviceLists = .{},
     /// A missing algorithm has no unclaimed keys.
-    device_one_time_keys_count: std.json.ArrayHashMap(json.Unsigned) = .{},
-    device_unused_fallback_key_types: ?[]const json.String = null,
+    device_one_time_keys_count: std.json.ArrayHashMap(u64) = .{},
+    device_unused_fallback_key_types: ?[]const []const u8 = null,
+
+    pub const jsonParse = json.Strict(@This()).parse;
 };
 
 pub const ParseError = error{ InvalidSyncResponse, OutOfMemory };
@@ -166,7 +176,7 @@ pub fn parseBatch(allocator: std.mem.Allocator, body: []const u8) ParseError!std
         error.OutOfMemory => return error.OutOfMemory,
         else => return error.InvalidSyncResponse,
     };
-    if (doc.value.next_batch.bytes.len == 0) {
+    if (doc.value.next_batch.len == 0) {
         doc.deinit();
         return error.InvalidSyncResponse;
     }
@@ -259,24 +269,22 @@ pub const Error = error{ Canceled, ConcurrencyUnavailable, OutOfMemory };
 pub fn sync(
     client: *HttpClient,
     allocator: std.mem.Allocator,
-    base_url: []const u8,
-    access_token: []const u8,
-    scheme_policy: discovery.SchemePolicy,
+    session: *const Session,
     options: Options,
 ) Error!Outcome {
-    const base = endpoint.url(allocator, base_url, scheme_policy, sync_path) catch |err| switch (err) {
+    const base = endpoint.url(allocator, session.base_url, session.scheme_policy, sync_path) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         error.InvalidBaseUrl => return .{ .failed = .invalid_base_url },
         error.InsecureBaseUrl => return .{ .failed = .insecure_base_url },
     };
     defer allocator.free(base);
-    if (!secret.isValidToken(access_token)) return .{ .failed = .invalid_access_token };
+    if (!secret.isValidToken(session.access_token)) return .{ .failed = .invalid_access_token };
 
     var target: std.Io.Writer.Allocating = .init(allocator);
     defer target.deinit();
     writeTarget(&target.writer, base, options) catch return error.OutOfMemory;
 
-    const auth_header = try endpoint.formatBearerHeader(allocator, access_token);
+    const auth_header = try endpoint.formatBearerHeader(allocator, session.access_token);
     defer secret.freeSecret(allocator, auth_header);
 
     var response = client.get(allocator, target.written(), .{
@@ -287,7 +295,7 @@ pub fn sync(
         } },
         .retry = options.retry,
         .headers = &.{.{ .name = "authorization", .value = auth_header }},
-        .credential_policy = endpoint.credentialPolicy(scheme_policy),
+        .credential_policy = endpoint.credentialPolicy(session.scheme_policy),
     }) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         error.Canceled => return error.Canceled,

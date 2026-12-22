@@ -60,7 +60,7 @@ fn exchange(io: std.Io, alice: *Account, bob: *Account, cache: *MediaCache) !voi
     try bob.flushCrypto(io);
 
     const room_id = room: {
-        var created = try matrix.rooms.create(alice.http, gpa, alice.session, .{
+        var created = try matrix.rooms.create(alice.http, gpa, &alice.session, .{
             .invite = &.{"@bob:matrix.test"},
             .initial_state = &.{
                 \\{"type":"m.room.encryption","state_key":"","content":{"algorithm":"m.megolm.v1.aes-sha2"}}
@@ -71,7 +71,7 @@ fn exchange(io: std.Io, alice: *Account, bob: *Account, cache: *MediaCache) !voi
         break :room created.room_id;
     };
     defer gpa.free(room_id);
-    var joined = try matrix.rooms.join(bob.http, gpa, bob.session, .{ .room = room_id }, .{ .timeout = bob.timeout });
+    var joined = try matrix.rooms.join(bob.http, gpa, &bob.session, .{ .room = room_id }, .{ .timeout = bob.timeout });
     defer joined.deinit(gpa);
     if (joined != .room_id) return error.RoomActionFailed;
     try bob.syncUntilJoined(io, room_id);
@@ -83,7 +83,7 @@ fn exchange(io: std.Io, alice: *Account, bob: *Account, cache: *MediaCache) !voi
     var uploaded = uploaded: {
         var progress: Progress = .{ .total = plaintext.len };
         var reader: std.Io.Reader = .fixed(&plaintext);
-        var outcome = try media.uploadEncrypted(alice.http, gpa, alice.session, &reader, plaintext.len, .{
+        var outcome = try media.uploadEncrypted(alice.http, gpa, &alice.session, &reader, plaintext.len, .{
             .timeout = alice.timeout,
             .progress = progress.callback(),
         });
@@ -198,12 +198,12 @@ const Account = struct {
 
     fn logout(self: *Account) !void {
         var outcome = try self.session.logout(self.http, self.gpa, .{ .timeout = self.timeout });
-        defer outcome.deinit();
+        defer outcome.deinit(self.gpa);
         if (outcome != .logged_out) return error.LogoutFailed;
     }
 
     fn leave(self: *Account, room_id: []const u8) !void {
-        var outcome = try matrix.rooms.leave(self.http, self.gpa, self.session, room_id, null, .{ .timeout = self.timeout });
+        var outcome = try matrix.rooms.leave(self.http, self.gpa, &self.session, room_id, null, .{ .timeout = self.timeout });
         defer outcome.deinit(self.gpa);
         if (outcome != .done) return error.RoomActionFailed;
     }
@@ -274,7 +274,7 @@ const Account = struct {
     fn expectCiphertext(self: *Account, file: EncryptedFile, plaintext: []const u8) !void {
         var body: std.Io.Writer.Allocating = .init(self.gpa);
         defer body.deinit();
-        var outcome = try media.download(self.http, self.gpa, self.session, file.url, &body.writer, .{ .timeout = self.timeout });
+        var outcome = try media.download(self.http, self.gpa, &self.session, file.url, &body.writer, .{ .timeout = self.timeout });
         defer outcome.deinit(self.gpa);
         if (outcome != .downloaded) return error.DownloadFailed;
         const ciphertext = body.written();
@@ -292,7 +292,7 @@ const Account = struct {
             var buffer: [4096]u8 = undefined;
             var staging = try cache.beginWrite(io, key, octet_stream, &buffer);
             defer staging.abort();
-            var outcome = try media.download(self.http, self.gpa, self.session, file.url, staging.writer(), .{ .timeout = self.timeout });
+            var outcome = try media.download(self.http, self.gpa, &self.session, file.url, staging.writer(), .{ .timeout = self.timeout });
             defer outcome.deinit(self.gpa);
             if (outcome != .downloaded) return error.DownloadFailed;
             _ = try staging.commit(file.sha256);
@@ -313,14 +313,14 @@ const Account = struct {
     fn decryptWhileDownloading(self: *Account, file: EncryptedFile, plaintext: []const u8) !void {
         var staging: std.Io.Writer.Allocating = .init(self.gpa);
         defer staging.deinit();
-        var outcome = try media.downloadEncrypted(self.http, self.gpa, self.session, file, &staging.writer, .{ .timeout = self.timeout });
+        var outcome = try media.downloadEncrypted(self.http, self.gpa, &self.session, file, &staging.writer, .{ .timeout = self.timeout });
         defer outcome.deinit(self.gpa);
         if (outcome != .downloaded) return error.DownloadFailed;
         if (!std.mem.eql(u8, staging.written(), plaintext)) return error.UnexpectedContent;
     }
 
     fn decryptInMemory(self: *Account, file: EncryptedFile, plaintext: []const u8) !void {
-        var outcome = try media.downloadEncryptedAlloc(self.http, self.gpa, self.session, file, .{ .timeout = self.timeout });
+        var outcome = try media.downloadEncryptedAlloc(self.http, self.gpa, &self.session, file, .{ .timeout = self.timeout });
         defer outcome.deinit(self.gpa);
         if (outcome != .decrypted) return error.DownloadFailed;
         if (!std.mem.eql(u8, outcome.decrypted, plaintext)) return error.UnexpectedContent;
@@ -329,10 +329,10 @@ const Account = struct {
     fn expectHashMismatch(self: *Account, file: EncryptedFile) !void {
         var staging: std.Io.Writer.Allocating = .init(self.gpa);
         defer staging.deinit();
-        var streamed = try media.downloadEncrypted(self.http, self.gpa, self.session, file, &staging.writer, .{ .timeout = self.timeout });
+        var streamed = try media.downloadEncrypted(self.http, self.gpa, &self.session, file, &staging.writer, .{ .timeout = self.timeout });
         defer streamed.deinit(self.gpa);
         if (streamed != .failed or streamed.failed != .hash_mismatch) return error.TamperingNotDetected;
-        var buffered = try media.downloadEncryptedAlloc(self.http, self.gpa, self.session, file, .{ .timeout = self.timeout });
+        var buffered = try media.downloadEncryptedAlloc(self.http, self.gpa, &self.session, file, .{ .timeout = self.timeout });
         defer buffered.deinit(self.gpa);
         if (buffered != .failed or buffered.failed != .hash_mismatch) return error.TamperingNotDetected;
     }

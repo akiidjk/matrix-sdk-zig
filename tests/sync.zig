@@ -13,27 +13,27 @@ test "parseBatch decodes every v1.19 section" {
     const doc = try sync.parseBatch(std.testing.allocator, full_body);
     defer doc.deinit();
     const batch = doc.value;
-    try std.testing.expectEqualStrings("s72595_4483_1934", batch.next_batch.bytes);
+    try std.testing.expectEqualStrings("s72595_4483_1934", batch.next_batch);
     try std.testing.expectEqual(1, batch.presence.events.len);
     try std.testing.expectEqual(1, batch.account_data.events.len);
     try std.testing.expectEqual(1, batch.to_device.events.len);
-    try std.testing.expectEqualStrings("@alice:example.com", batch.device_lists.changed[0].bytes);
-    try std.testing.expectEqualStrings("@bob:example.com", batch.device_lists.left[0].bytes);
-    try std.testing.expectEqual(20, batch.device_one_time_keys_count.map.get("signed_curve25519").?.value);
-    try std.testing.expectEqualStrings("signed_curve25519", batch.device_unused_fallback_key_types.?[0].bytes);
+    try std.testing.expectEqualStrings("@alice:example.com", batch.device_lists.changed[0]);
+    try std.testing.expectEqualStrings("@bob:example.com", batch.device_lists.left[0]);
+    try std.testing.expectEqual(20, batch.device_one_time_keys_count.map.get("signed_curve25519").?);
+    try std.testing.expectEqualStrings("signed_curve25519", batch.device_unused_fallback_key_types.?[0]);
 
     const joined = batch.rooms.join.map.get("!726s6s6q:example.com").?;
     try std.testing.expectEqual(2, joined.summary.@"m.heroes".?.len);
-    try std.testing.expectEqual(2, joined.summary.@"m.joined_member_count".?.value);
-    try std.testing.expectEqual(0, joined.summary.@"m.invited_member_count".?.value);
+    try std.testing.expectEqual(2, joined.summary.@"m.joined_member_count".?);
+    try std.testing.expectEqual(0, joined.summary.@"m.invited_member_count".?);
     try std.testing.expectEqual(1, joined.state.events.len);
     try std.testing.expect(joined.state_after == null);
     try std.testing.expect(joined.timeline.limited);
-    try std.testing.expectEqualStrings("t34-23535_0_0", joined.timeline.prev_batch.?.bytes);
+    try std.testing.expectEqualStrings("t34-23535_0_0", joined.timeline.prev_batch.?);
     try std.testing.expectEqual(1, joined.ephemeral.events.len);
     try std.testing.expectEqual(1, joined.account_data.events.len);
-    try std.testing.expectEqual(5, joined.unread_notifications.?.notification_count.value);
-    try std.testing.expectEqual(3, joined.unread_thread_notifications.map.get("$threadroot").?.highlight_count.value);
+    try std.testing.expectEqual(5, joined.unread_notifications.?.notification_count);
+    try std.testing.expectEqual(3, joined.unread_thread_notifications.map.get("$threadroot").?.highlight_count);
 
     var message = try joined.timeline.events[1].decode(std.testing.allocator);
     defer message.deinit();
@@ -85,6 +85,12 @@ test "parseBatch rejects malformed envelopes" {
         "{\"next_batch\":\"s\",\"device_one_time_keys_count\":{\"a\":-1}}",
         "{\"next_batch\":\"s\",\"device_one_time_keys_count\":{\"a\":\"1\"}}",
         "{\"next_batch\":\"s\",\"to_device\":{\"events\":[{]}}",
+        "{\"next_batch\":\"s\",\"device_lists\":{\"changed\":[[65]]}}",
+        "{\"next_batch\":\"s\",\"device_unused_fallback_key_types\":[[65]]}",
+        "{\"next_batch\":\"s\",\"rooms\":{\"join\":{\"!r\":{\"timeline\":{\"prev_batch\":[65]}}}}}",
+        "{\"next_batch\":\"s\",\"rooms\":{\"join\":{\"!r\":{\"summary\":{\"m.heroes\":[[65]]}}}}}",
+        "{\"next_batch\":\"s\",\"rooms\":{\"join\":{\"!r\":{\"summary\":{\"m.joined_member_count\":\"1\"}}}}}",
+        "{\"next_batch\":\"s\",\"rooms\":{\"join\":{\"!r\":{\"unread_notifications\":{\"highlight_count\":1.0}}}}}",
     }) |body| try std.testing.expectError(error.InvalidSyncResponse, sync.parseBatch(std.testing.allocator, body));
 }
 
@@ -134,6 +140,11 @@ fn handleSync(_: std.Io, target: []const u8, w: *std.Io.Writer, state: *TestServ
     return TestServer.replyJson(w, "200 OK", full_body);
 }
 
+/// Skips the checks of `Session.init`, to test those of `sync`.
+fn borrowed(base_url: []const u8, access_token: []const u8, scheme_policy: matrix.auth.SchemePolicy) matrix.auth.Session {
+    return .{ .base_url = @constCast(base_url), .scheme_policy = scheme_policy, .user_id = @constCast("@alice:example.org"), .access_token = @constCast(access_token) };
+}
+
 const Fixture = struct {
     server: TestServer,
     client: matrix.HttpClient,
@@ -150,7 +161,7 @@ const Fixture = struct {
 
     fn request(self: *Fixture, allocator: std.mem.Allocator, path: []const u8, options: sync.Options) !sync.Outcome {
         var buf: [128]u8 = undefined;
-        return sync.sync(&self.client, allocator, try self.server.url(&buf, path), token, .allow_loopback_http, options);
+        return sync.sync(&self.client, allocator, &borrowed(try self.server.url(&buf, path), token, .allow_loopback_http), options);
     }
 };
 
@@ -163,10 +174,10 @@ test "sync encodes its query and the outcome owns the batch" {
     var first = try fixture.request(allocator, "", .{});
     defer first.deinit(allocator);
     try std.testing.expectEqualStrings(sync_target ++ "0", fixture.server.lastTarget());
-    try std.testing.expectEqualStrings("s72595_4483_1934", first.synced.batch().next_batch.bytes);
+    try std.testing.expectEqualStrings("s72595_4483_1934", first.synced.batch().next_batch);
 
     var second = try fixture.request(allocator, "/base", .{
-        .since = first.synced.batch().next_batch.bytes,
+        .since = first.synced.batch().next_batch,
         .timeout_ms = 30_000,
         .filter = "{\"a\":\"&\"}",
         .full_state = true,
@@ -237,13 +248,13 @@ test "sync classifies failures" {
     }
 
     const before = fixture.server.requests.load(.acquire);
-    var insecure = try sync.sync(&fixture.client, allocator, "http://example.org", token, .allow_loopback_http, .{});
+    var insecure = try sync.sync(&fixture.client, allocator, &borrowed("http://example.org", token, .allow_loopback_http), .{});
     defer insecure.deinit(allocator);
     try std.testing.expect(insecure.failed == .insecure_base_url);
-    var bad_url = try sync.sync(&fixture.client, allocator, "nope", token, .https_only, .{});
+    var bad_url = try sync.sync(&fixture.client, allocator, &borrowed("nope", token, .https_only), .{});
     defer bad_url.deinit(allocator);
     try std.testing.expect(bad_url.failed == .invalid_base_url);
-    var bad_token = try sync.sync(&fixture.client, allocator, "https://example.org", "a\r\nb", .https_only, .{});
+    var bad_token = try sync.sync(&fixture.client, allocator, &borrowed("https://example.org", "a\r\nb", .https_only), .{});
     defer bad_token.deinit(allocator);
     try std.testing.expect(bad_token.failed == .invalid_access_token);
     try std.testing.expectEqual(before, fixture.server.requests.load(.acquire));
@@ -279,7 +290,8 @@ test "a long poll honors its deadline and cancellation" {
     var buf: [128]u8 = undefined;
     const url = try fixture.server.url(&buf, "/stall");
     const options: sync.Options = .{ .timeout_ms = 30_000 };
-    var future = try io.concurrent(sync.sync, .{ &fixture.client, allocator, url, token, .allow_loopback_http, options });
+    const session = borrowed(url, token, .allow_loopback_http);
+    var future = try io.concurrent(sync.sync, .{ &fixture.client, allocator, &session, options });
     try fixture.server.expectCanceledAfterStall(&future, allocator);
     try fixture.server.releaseStall();
 }

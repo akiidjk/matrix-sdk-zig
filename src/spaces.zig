@@ -200,7 +200,7 @@ pub const HierarchyError = error{ Canceled, ConcurrencyUnavailable, OutOfMemory 
 pub fn hierarchy(
     client: *HttpClient,
     allocator: std.mem.Allocator,
-    session: Session,
+    session: *const Session,
     request: HierarchyRequest,
     options: HierarchyOptions,
 ) HierarchyError!HierarchyOutcome {

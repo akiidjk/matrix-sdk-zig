@@ -1,5 +1,6 @@
 const std = @import("std");
 const HttpClient = @This();
+const retry = @import("retry.zig");
 pub const RetryPolicy = @import("RetryPolicy.zig");
 
 const max_redirect_location_bytes: usize = 8192;
@@ -567,7 +568,7 @@ fn execute(
 ) TransferError!StreamResponse {
     const io = self.client.io;
     const policy = spec.retry;
-    const operation: RetryPolicy.Operation = .{ .method = spec.method, .repeatable_body = spec.method.safe() };
+    const operation: retry.Operation = .{ .method = spec.method, .repeatable_body = spec.method.safe() };
     if (policy.max_retries == 0 or !operation.isRetryable()) {
         try checkCanceled(io, canceled);
         return self.executeAttempt(allocator, spec, canceled);
@@ -582,7 +583,7 @@ fn execute(
             try checkCanceled(io, canceled);
             const retryable = switch (err) {
                 error.WriteFailed, error.ReadFailed, error.UnexpectedEndOfStream => false,
-                else => |e| policy.shouldRetryError(operation, e),
+                else => |e| retry.shouldRetryError(policy, operation, e),
             };
             if (retries_used >= policy.max_retries or !retryable) return err;
             const delay_ms = policy.backoffDelayMs(retries_used, nextRandomU64(io));
@@ -590,10 +591,11 @@ fn execute(
             retries_used += 1;
             continue;
         };
-        if (retries_used >= policy.max_retries or !RetryPolicy.isRetryableStatus(response.status)) return response;
+        if (retries_used >= policy.max_retries or !retry.isRetryableStatus(response.status)) return response;
 
         const now_epoch_ms = std.Io.Clock.real.now(io).toMilliseconds();
-        const decision = policy.decideResponse(
+        const decision = retry.decideResponse(
+            policy,
             allocator,
             operation,
             retries_used,

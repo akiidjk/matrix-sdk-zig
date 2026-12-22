@@ -158,13 +158,13 @@ test "search sends only the set fields and the page token" {
     try fixture.init();
     defer fixture.deinit();
 
-    var first = try search.search(&fixture.client, gpa, fixture.session, .{ .search_term = "tea" }, .{});
+    var first = try search.search(&fixture.client, gpa, &fixture.session, .{ .search_term = "tea" }, .{});
     defer first.deinit(gpa);
     try std.testing.expectEqualStrings(path, fixture.server.lastTarget());
     try std.testing.expectEqualStrings("{\"search_categories\":{\"room_events\":{\"search_term\":\"tea\"}}}", fixture.server.lastBody());
     try std.testing.expectEqualStrings("application/json", fixture.server.lastHeader("content-type").?);
 
-    var second = try search.search(&fixture.client, gpa, fixture.session, .{
+    var second = try search.search(&fixture.client, gpa, &fixture.session, .{
         .search_term = "tea",
         .keys = &.{ .@"content.body", .@"content.name", .@"content.topic" },
         .filter = "{\"limit\":1}",
@@ -195,7 +195,7 @@ test "search refuses invalid requests before connecting" {
         .{ .search_term = "a", .filter = "{" },
         .{ .search_term = "a", .next_batch = "" },
     }) |invalid| {
-        var outcome = try search.search(&fixture.client, gpa, fixture.session, invalid, .{});
+        var outcome = try search.search(&fixture.client, gpa, &fixture.session, invalid, .{});
         defer outcome.deinit(gpa);
         try std.testing.expect(outcome.failed == .invalid_request);
     }
@@ -216,7 +216,7 @@ test "search classifies failures after one attempt" {
         .{ .path = "", .options = .{ .max_body_bytes = 100 }, .expected = .response_too_large },
     }, 1..) |case, count| {
         try fixture.usePath(case.path);
-        var outcome = try search.search(&fixture.client, gpa, fixture.session, .{ .search_term = "a" }, case.options);
+        var outcome = try search.search(&fixture.client, gpa, &fixture.session, .{ .search_term = "a" }, case.options);
         defer outcome.deinit(gpa);
         try std.testing.expectEqual(case.expected, std.meta.activeTag(outcome.failed));
         try std.testing.expectEqual(count, fixture.server.requests.load(.acquire));
@@ -228,14 +228,14 @@ test "search honors its deadline and cancellation" {
     try fixture.init();
     defer fixture.deinit();
     try fixture.usePath("/stall");
-    var outcome = try search.search(&fixture.client, gpa, fixture.session, .{ .search_term = "a" }, .{
+    var outcome = try search.search(&fixture.client, gpa, &fixture.session, .{ .search_term = "a" }, .{
         .timeout = .{ .duration = .{ .raw = .fromMilliseconds(150), .clock = .awake } },
     });
     defer outcome.deinit(gpa);
     try std.testing.expectEqual(.timeout, outcome.failed.transport);
     try fixture.server.releaseStall();
 
-    var future = try std.testing.io.concurrent(search.search, .{ &fixture.client, gpa, fixture.session, search.Request{ .search_term = "a" }, search.Options{} });
+    var future = try std.testing.io.concurrent(search.search, .{ &fixture.client, gpa, &fixture.session, search.Request{ .search_term = "a" }, search.Options{} });
     try fixture.server.expectCanceledAfterStall(&future, gpa);
     try fixture.server.releaseStall();
 }
@@ -248,7 +248,7 @@ test "search cleans up after every allocation failure" {
         try fixture.usePath(prefix);
         try oom.sweep(struct {
             fn run(allocator: std.mem.Allocator, target: *Fixture) !void {
-                var outcome = try search.search(&target.client, allocator, target.session, .{ .search_term = "a", .filter = "{}" }, .{});
+                var outcome = try search.search(&target.client, allocator, &target.session, .{ .search_term = "a", .filter = "{}" }, .{});
                 outcome.deinit(allocator);
             }
         }.run, .{&fixture});
