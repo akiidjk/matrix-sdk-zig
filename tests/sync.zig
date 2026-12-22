@@ -1,5 +1,6 @@
 const std = @import("std");
 const matrix = @import("matrix");
+const oom = @import("support/oom.zig");
 const sync = matrix.sync;
 
 const full_body = @embedFile("fixtures/sync_response.json");
@@ -105,7 +106,7 @@ test "a redacted message keeps its envelope" {
 }
 
 test "batch and event decoding clean up after every allocation failure" {
-    try std.testing.checkAllAllocationFailures(std.testing.allocator, struct {
+    try oom.sweep(struct {
         fn run(allocator: std.mem.Allocator) !void {
             const doc = try sync.parseBatch(allocator, full_body);
             defer doc.deinit();
