@@ -25,6 +25,9 @@ Additions:
 
 Fixes:
 
+- Security: a room that was seen encrypted stays encrypted. A homeserver could send an invite and a join for a known room, which replaced its state, and then deny the encryption, so `SyncClient.sendText`, `sendMedia` and `sendCall` sent plaintext. `SyncStore` now keeps `m.room.encryption` when stripped state replaces the state of a room.
+- Security: `matrix_crypto.Client` no longer sends a verification event as plaintext to a room whose keys it holds when the homeserver denies the encryption. It fails with `not_encrypted`. Add `matrix_crypto.Machine.hasRoomKeys`.
+- Security: `matrix_sqlite.Store.open` limits an existing database and its journals to their owner on POSIX. It refuses a symlink with `error.CannotOpen`; pass the path of the file instead.
 - Failures of `sync`, `SyncClient.next`, `messages`, `auth`, `oauth` and `discovery` keep the HTTP `Retry-After` header, which was dropped.
 - A response with a mismatched bracket in a list of events, such as `{"next_batch":"s","to_device":{"events":[1}}`, is an `invalid_response`. It aborted the process in `sync`, `messages`, `search` and `spaces.hierarchy`, so a hostile or broken homeserver could stop the application.
 - `matrix.push_rules.roomContext` no longer keeps every decoded member event of a room without a member count in its summary. For 10,000 members it held 55 MB.

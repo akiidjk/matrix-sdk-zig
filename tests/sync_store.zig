@@ -133,6 +133,38 @@ test "stripped state never mixes with real room state" {
     try expectName(&store, "preview");
 }
 
+test "a room stays encrypted when stripped state replaces its state" {
+    const encryption = "{\"type\":\"m.room.encryption\",\"state_key\":\"\",\"event_id\":\"$e\",\"content\":{\"algorithm\":\"m.megolm.v1.aes-sha2\",\"rotation_period_msgs\":7}}";
+    var store = SyncStore.init(std.testing.allocator);
+    defer store.deinit();
+    var saved: Saved = .{ .arena = .init(std.testing.allocator) };
+    defer saved.arena.deinit();
+    // A homeserver can send any of these, although the user never left the room.
+    for (comptime [_][]const u8{
+        joined("s1", "{\"state\":{\"events\":[" ++ encryption ++ "," ++ name("$n", "real") ++ "]}}"),
+        "{\"next_batch\":\"s2\",\"rooms\":{\"invite\":{\"!r\":{\"invite_state\":{\"events\":[]}}}}}",
+        "{\"next_batch\":\"s3\",\"rooms\":{\"knock\":{\"!r\":{\"knock_state\":{\"events\":[]}}}}}",
+        joined("s4", "{\"state\":{\"events\":[]}}"),
+        "{\"next_batch\":\"s5\",\"rooms\":{\"leave\":{\"!r\":{}}}}",
+        joined("s6", "{\"state_after\":{\"events\":[]}}"),
+    }) |body| {
+        var applied = try apply(&store, store.next_batch, body);
+        defer applied.deinit();
+        try saved.save(applied.changes);
+        var loaded = try saved.load(std.testing.allocator);
+        defer loaded.deinit();
+        try expectSameStore(&store, &loaded);
+        try std.testing.expectEqualStrings(encryption, store.room("!r").?.stateEvent("m.room.encryption", "").?.bytes);
+    }
+    try std.testing.expect(store.room("!r").?.stateEvent("m.room.name", "") == null);
+
+    // A newer event still replaces the kept one.
+    const newer = "{\"type\":\"m.room.encryption\",\"state_key\":\"\",\"event_id\":\"$f\",\"content\":{\"algorithm\":\"m.megolm.v1.aes-sha2\"}}";
+    try step(&store, "s6", "{\"next_batch\":\"s7\",\"rooms\":{\"invite\":{\"!r\":{\"invite_state\":{\"events\":[]}}}}}");
+    try step(&store, "s7", joined("s8", "{\"state\":{\"events\":[" ++ newer ++ "]}}"));
+    try std.testing.expectEqualStrings(newer, store.room("!r").?.stateEvent("m.room.encryption", "").?.bytes);
+}
+
 test "unreadable events are counted and unreadable content still replaces state" {
     var store = SyncStore.init(std.testing.allocator);
     defer store.deinit();
