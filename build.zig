@@ -23,7 +23,7 @@ pub fn build(b: *std.Build) void {
     consumer.addImport("expected", metadata);
     const check = b.step("check", "Check formatting and compile tests and examples");
     const fmt = b.addFmt(.{
-        .paths = &.{ b.path("src"), b.path("sqlite"), b.path("crypto"), b.path("tests"), b.path("examples"), b.path("build.zig"), b.path("build.zig.zon") },
+        .paths = &.{ b.path("src"), b.path("sqlite"), b.path("crypto"), b.path("tests"), b.path("examples"), b.path("bench"), b.path("build.zig"), b.path("build.zig.zon") },
         .check = true,
     });
     check.dependOn(&fmt.step);
@@ -57,6 +57,8 @@ pub fn build(b: *std.Build) void {
     const sqlite_enabled = b.option(bool, "sqlite", "Provide the matrix_sqlite module (default: only in this repository)") orelse
         b.isRoot();
     var sqlite_module: ?*std.Build.Module = null;
+    const bench = b.step("bench", "Measure offline costs (use -Doptimize=ReleaseSafe, and -Dcrypto=true for crypto)");
+    var run_core_bench: ?*std.Build.Step = null;
     // A null dependency makes the build runner fetch it and start over.
     if (sqlite_enabled) if (b.lazyDependency("sqlite", .{})) |sqlite| {
         const matrix_sqlite = b.addModule("matrix_sqlite", .{
@@ -107,6 +109,18 @@ pub fn build(b: *std.Build) void {
         test_step.dependOn(&run_crash.step);
         test_sqlite.dependOn(&run_crash.step);
 
+        const core_bench = b.addExecutable(.{ .name = "bench", .root_module = b.createModule(.{
+            .root_source_file = b.path("bench/main.zig"),
+            .target = target,
+            .optimize = optimize,
+            .imports = both,
+        }) });
+        check.dependOn(&core_bench.step);
+        const run_bench = b.addRunArtifact(core_bench);
+        run_bench.has_side_effects = true;
+        bench.dependOn(&run_bench.step);
+        run_core_bench = &run_bench.step;
+
         const probe_module = b.createModule(.{
             .root_source_file = b.path("tests/synapse.zig"),
             .target = target,
@@ -142,7 +156,7 @@ pub fn build(b: *std.Build) void {
     };
 
     if (b.option(bool, "crypto", "Provide the optional matrix_crypto module") orelse false) {
-        addCrypto(b, target, optimize, use_llvm, matrix, sqlite_module, check, test_step);
+        addCrypto(b, target, optimize, use_llvm, matrix, sqlite_module, check, test_step, bench, run_core_bench);
     }
 
     const examples = b.step("examples", "Compile SDK examples");
@@ -208,6 +222,8 @@ fn addCrypto(
     sqlite_module: ?*std.Build.Module,
     check: *std.Build.Step,
     test_step: *std.Build.Step,
+    bench: *std.Build.Step,
+    run_core_bench: ?*std.Build.Step,
 ) void {
     const test_crypto = b.step("test-crypto", "Run the offline crypto ABI and client tests");
     const spec = crypto_ffi.resolveTarget(b.graph.host.result, target.result) orelse {
@@ -306,6 +322,19 @@ fn addCrypto(
         test_crypto.dependOn(&run_client.step);
         test_step.dependOn(&run_client.step);
     }
+
+    const crypto_bench = b.addExecutable(.{ .name = "bench-crypto", .root_module = b.createModule(.{
+        .root_source_file = b.path("bench/crypto.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{.{ .name = "matrix_crypto", .module = matrix_crypto }},
+    }) });
+    check.dependOn(&crypto_bench.step);
+    const run_bench = b.addRunFile(test_files.addCopyFile(crypto_bench.getEmittedBin(), b.fmt("bench-crypto{s}", .{exe_ext})));
+    run_bench.has_side_effects = true;
+    // Never at the same time, which would disturb both.
+    if (run_core_bench) |step| run_bench.step.dependOn(step);
+    bench.dependOn(&run_bench.step);
 
     if (sqlite_module) |sqlite| {
         const replay_sqlite_tests = b.addTest(.{ .use_llvm = use_llvm, .root_module = b.createModule(.{
