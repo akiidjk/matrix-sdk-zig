@@ -4,7 +4,7 @@ A general-purpose Zig SDK for the [Matrix Client-Server API](https://spec.matrix
 
 **Prerelease.** Every API is experimental and can change before 1.0, and no version has received a [security audit](SECURITY.md). Milestones M0 to M11 of the [roadmap](docs/roadmap.md) are implemented:
 
-- `matrix`: discovery, login, OAuth 2.0 protocol steps, sync, rooms, messages, media, relations, Spaces, the room directory, permissions, search, push rules and call signaling.
+- `matrix`: discovery, login, OAuth 2.0 protocol steps, sync, rooms, messages, media, relations, Spaces, the room directory, permissions, search, push rules, notification history and call signaling.
 - `matrix_sqlite` (optional): saves an account and its outbox, and resumes them after a restart.
 - `matrix_crypto` (optional): end-to-end encryption, device verification and key backup, built on the Matrix Rust SDK.
 
@@ -245,7 +245,7 @@ defer found.deinit(allocator);
 
 ## Search, push rules and calls
 
-`matrix.search` pages through the server's results, which exclude encrypted messages. `matrix.push_rules` edits rules and evaluates events locally. `matrix.calls` encodes call signaling, and the application provides WebRTC.
+`matrix.search` pages through the server's results, which exclude encrypted messages. `matrix.push_rules` edits rules and evaluates events locally. `matrix.notifications` pages through past notifications. `matrix.calls` encodes call signaling, and the application provides WebRTC.
 
 ```zig
 var found = try matrix.search.search(&http, allocator, &session, .{ .search_term = "release", .order_by = .recent }, .{});

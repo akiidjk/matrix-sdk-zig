@@ -26,6 +26,8 @@ A timeline redaction in a sync batch strips the matching current state event aft
 
 `push_rules` decodes the `m.push_rules` account data, sends the push rule requests and decides locally which rule matches an event. `evaluate` is pure: the caller passes a context, which `roomContext` can build from a `SyncStore` room. The result is for display. The server keeps its own unread counts and contacts push gateways. A rule write reaches the store with the next sync. Encrypted events must be decrypted before evaluation.
 
+`notifications.list` asks the homeserver for the events that the user was notified about. Events stay undecoded. For encrypted rooms the server cannot evaluate content, so highlights can be missing.
+
 `calls` decodes and encodes legacy `m.call.*` signaling and requests TURN credentials. `SyncClient.sendCall` follows the plaintext rules of `sendText`. For an encrypted room, serialize the content with `calls.toJsonAlloc` and pass it to `matrix_crypto.Client.sendEncryptedEvent`. The application owns WebRTC, the call state and timers: `isExpired` and `keepsOwnCall` cover invite expiry and glare. SDP, ICE candidates and TURN credentials are redacted from `{f}` formatting only, so do not print these values with `{any}`.
 
 ## Optional crypto

@@ -12,7 +12,7 @@ Run `zig build test-sqlite` for the optional `matrix_sqlite` module. Builds of t
 
 `zig build test` exercises [search](../tests/search.zig), [push rules](../tests/push_rules.zig) and [call signaling](../tests/calls.zig), with the plaintext refusal of `sendCall` in [send tests](../tests/send.zig). `zig build ci -Dcrypto=true` also sends call events through an encrypted room offline. Add `-Dfuzz-filter="fuzz glob"` to the fuzz command to target push rule pattern matching. Search, ruleset and call parsers have fuzz tests too.
 
-The [advanced probe](../tests/synapse_advanced.zig) in `zig build test-integration` uses two accounts. It pages through search results, manages push rules, exchanges call events, requests TURN credentials and compares local push evaluation with the unread and highlight counts of Synapse in v11 and v12 rooms. The disposable homeserver advertises synthetic TURN addresses and a synthetic shared secret; no TURN server runs. The unconfigured TURN response, encrypted calls, non-ASCII matching and rules the probe does not trigger are covered offline only or not at all.
+The [advanced probe](../tests/synapse_advanced.zig) in `zig build test-integration` uses two accounts. It pages through search results, manages push rules, exchanges call events, requests TURN credentials and compares local push evaluation with the unread and highlight counts of Synapse in v11 and v12 rooms, where a mention must also appear in `/notifications`. The disposable homeserver advertises synthetic TURN addresses and a synthetic shared secret; no TURN server runs. The unconfigured TURN response, encrypted calls, non-ASCII matching and rules the probe does not trigger are covered offline only or not at all.
 
 ## Communities
 

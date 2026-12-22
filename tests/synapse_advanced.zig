@@ -1,6 +1,7 @@
 //! Takes alice and bob through search, push rules, call signaling and TURN credentials on the
 //! disposable Synapse started by `infra/synapse/check.sh`. Push rules are evaluated locally for every
-//! event and compared with the unread counts of Synapse, in room versions 11 and 12.
+//! event and compared with the unread counts of Synapse, in room versions 11 and 12. A mention must
+//! also appear in the notification history of Synapse.
 //! Every SDK call allocates from one arena, which is freed at the end of its scenario.
 const std = @import("std");
 const matrix = @import("matrix");
@@ -309,7 +310,9 @@ fn expectSyncedOrder(run: Run, expected: []const []const u8) !void {
 fn notifications(run: Run, version: []const u8) !void {
     const room = try run.pair(version);
     try run.expectCounted(room, try run.sendText(room, "synthetic plain", .text), ".m.rule.room_one_to_one");
-    try run.expectCounted(room, try run.sendContent(room, "{\"msgtype\":\"m.text\",\"body\":\"synthetic\",\"m.mentions\":{\"user_ids\":[\"" ++ bob_id ++ "\"]}}"), ".m.rule.is_user_mention");
+    const mention = try run.sendContent(room, "{\"msgtype\":\"m.text\",\"body\":\"synthetic\",\"m.mentions\":{\"user_ids\":[\"" ++ bob_id ++ "\"]}}");
+    try run.expectCounted(room, mention, ".m.rule.is_user_mention");
+    if (accounts.is_synapse) for ([_]bool{ false, true }) |only_highlight| try expectNotified(run, room, mention, only_highlight);
     // In version 12 alice is a creator, whom the power levels do not list.
     try run.expectCounted(room, try run.sendContent(room, "{\"msgtype\":\"m.text\",\"body\":\"synthetic\",\"m.mentions\":{\"room\":true}}"), ".m.rule.is_room_mention");
     try run.expectCounted(room, try run.sendText(room, "synthetic notice", .notice), ".m.rule.suppress_notices");
@@ -333,6 +336,21 @@ fn notifications(run: Run, version: []const u8) !void {
     } else return error.PushRulesNotSynced;
     try run.expectCounted(muted, try run.sendText(muted, "synthetic muted", .text), muted);
     try run.remove(.{ .kind = .room, .rule_id = muted });
+}
+
+/// Requires `event_id` as an unread highlight in the newest page of bob's notifications.
+fn expectNotified(run: Run, room: []const u8, event_id: []const u8, only_highlight: bool) !void {
+    const out = try matrix.notifications.list(run.bob.http, run.a, &run.bob.session, .{ .limit = 50, .only_highlight = only_highlight }, .{ .timeout = timeout });
+    if (out != .page) return error.NotificationsNotListed;
+    try std.testing.expectEqual(0, out.page.malformed_notifications);
+    for (out.page.notifications) |entry| {
+        const found = try entry.event.eventIdAlloc(run.a) orelse return error.InvalidEvent;
+        if (!std.mem.eql(u8, found, event_id)) continue;
+        try std.testing.expectEqualStrings(room, entry.room_id.bytes);
+        try std.testing.expect(entry.actions.notify() and entry.actions.highlight() and !entry.read and entry.ts != 0);
+        return;
+    }
+    return error.MentionNotListed;
 }
 
 /// A full call, then a rejected one, between two users through sync.
