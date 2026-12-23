@@ -67,12 +67,23 @@ jobs:
         with:
           version: '0.17.1'
 
+      - name: Take the release notes from the changelog
+        run: |
+          set -euo pipefail
+          VERSION="$(sed -n 's/^[[:space:]]*\.version[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p' build.zig.zon)"
+          # Labels such as "Fixes:" become headings, and relative links point to the tag.
+          awk -v heading="## [v$VERSION]" '/^## /{p = index($0, heading) == 1; next} p' CHANGELOG.md |
+            sed -E -e 's/^([A-Z].*):$/### \1/' \
+              -e "s#\]\(([^):]+)\)#](https://github.com/$GITHUB_REPOSITORY/blob/v$VERSION/\1)#g" > "$RUNNER_TEMP/notes.md"
+          grep -q '[^[:space:]]' "$RUNNER_TEMP/notes.md" || { echo "CHANGELOG.md has no notes for v$VERSION" >&2; exit 1; }
+          cat "$RUNNER_TEMP/notes.md" >> "$GITHUB_STEP_SUMMARY"
+
       - name: Run GoReleaser
         uses: goreleaser/goreleaser-action@e435ccd777264be153ace6237001ef4d979d3a7a # v6.4.0
         with:
           distribution: goreleaser
           version: '~> v2'
-          args: ${{ startsWith(github.ref, 'refs/tags/v') && 'release --clean' || 'release --snapshot --clean' }}
+          args: ${{ startsWith(github.ref, 'refs/tags/v') && 'release --clean' || 'release --snapshot --clean' }} --release-notes=${{ runner.temp }}/notes.md
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
