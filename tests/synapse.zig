@@ -1211,8 +1211,9 @@ test "synapse probe requires 403 M_FORBIDDEN from disabled registration" {
     }) |case| {
         try std.testing.expectError(case.err, probeHomeserver(allocator, io, try server.url(&url_buf, case.path), test_password, .{}));
     }
+    // Registration is the last step, and the deadline covers the whole probe.
     try std.testing.expectError(error.Timeout, probeHomeserver(allocator, io, try server.url(&url_buf, "/stall"), test_password, .{
-        .timeout = .{ .duration = .{ .raw = .fromMilliseconds(500), .clock = .awake } },
+        .timeout = .{ .duration = .{ .raw = .fromSeconds(3), .clock = .awake } },
     }));
     try server.releaseStall();
 }

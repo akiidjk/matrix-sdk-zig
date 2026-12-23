@@ -1,287 +1,112 @@
-# matrix-sdk-zig
+<div align="center">
 
-A general-purpose Zig SDK for the [Matrix Client-Server API](https://spec.matrix.org/latest/client-server-api/). Apache-2.0.
+<img src="docs/logo.svg" alt="" width="220">
 
-**Prerelease.** Every API is experimental and can change before 1.0, and no version has received a [security audit](SECURITY.md). Milestones M0 to M11 of the [roadmap](docs/roadmap.md) are implemented:
+<h1>Matrix Zig SDK</h1>
 
-- `matrix`: discovery, login, OAuth 2.0 protocol steps, sync, rooms, messages, media, relations, Spaces, the room directory, permissions, search, push rules, notification history and call signaling.
-- `matrix_sqlite` (optional): saves an account and its outbox, and resumes them after a restart.
-- `matrix_crypto` (optional): end-to-end encryption, device verification and key backup, built on the Matrix Rust SDK.
+<em>Build Matrix clients in Zig, from small bots to full desktop apps.</em>
 
-[Feature status](docs/features.md) lists the evidence and the gaps. [Zatrix](https://github.com/akiidjk/zatrix) is the first desktop consumer.
+<p>
+  <a href="https://github.com/akiidjk/matrix-sdk-zig/releases"><img alt="Release" src="https://img.shields.io/github/v/release/akiidjk/matrix-sdk-zig?style=flat-square&labelColor=1C1C1F&color=F7A41D&logo=github&logoColor=white"></a>
+  <a href="https://github.com/akiidjk/matrix-sdk-zig/actions/workflows/ci.yml"><img alt="CI" src="https://img.shields.io/github/actions/workflow/status/akiidjk/matrix-sdk-zig/ci.yml?branch=main&label=CI&style=flat-square&labelColor=1C1C1F&color=F7A41D&logo=githubactions&logoColor=white"></a>
+  <a href="https://ziglang.org/download/"><img alt="Zig 0.17" src="https://img.shields.io/badge/Zig-0.17-F7A41D?style=flat-square&labelColor=1C1C1F&color=F7A41D&logo=zig&logoColor=F7A41D"></a>
+  <a href="https://spec.matrix.org/v1.19/"><img alt="Matrix v1.19" src="https://img.shields.io/badge/Matrix-v1.19-F7A41D?style=flat-square&labelColor=1C1C1F&color=F7A41D&logo=matrix&logoColor=white"></a>
+  <a href="LICENSE"><img alt="License: Apache-2.0" src="https://img.shields.io/badge/License-Apache--2.0-F7A41D?style=flat-square&labelColor=1C1C1F&color=F7A41D"></a>
+</p>
 
-## Build
+[Quick start](#quick-start) · [Guide](docs/guide.md) · [Features](docs/features.md) · [Changelog](CHANGELOG.md) · [Contributing](CONTRIBUTING.md)
 
-Use Zig 0.17.1 or the supported minimum 0.17.0. Offline checks use loopback sockets and require no external server, Rust toolchain or credentials.
+</div>
+
+---
+
+## Why this SDK
+
+- **Pay for what you use.** The core is pure Zig. SQLite and encryption are opt-in, and nothing of them is downloaded or compiled until you enable them.
+- **End-to-end encryption.** Built on the [Matrix Rust SDK](https://github.com/matrix-org/matrix-rust-sdk). An encrypted send never falls back to plaintext.
+- **Built for bad days.** Timeouts, cancellation and size limits are part of every request. Saved sync batches survive crashes and power loss.
+- **Explicit by design.** You pass the allocator and the `std.Io`. Failures are typed values that you can `switch` over.
+
+## Modules
+
+| Module | What it does | Enable with |
+| --- | --- | --- |
+| `matrix` | Login, sync, rooms, messages, media, threads, Spaces, search, push rules, call signaling | Always on |
+| `matrix_sqlite` | Saves an account and its outbox, and resumes them after a restart | `.sqlite = true` |
+| `matrix_crypto` | End-to-end encryption, device verification, key backup | `.crypto = true` and [rustup](https://rustup.rs) |
+
+## Quick start
+
+Add the SDK to a project that uses Zig 0.17:
 
 ```sh
-zig build test
-zig build ci
-zig build ci -Doptimize=ReleaseSafe
-zig build test-integration  # optional locally on Linux, needs Docker Compose, sh and OpenSSL
+zig fetch --save https://github.com/akiidjk/matrix-sdk-zig/archive/refs/tags/v1.0.0.tar.gz
 ```
 
-Add a [released version](https://github.com/akiidjk/matrix-sdk-zig/releases) to your project:
-
-```sh
-zig fetch --save https://github.com/akiidjk/matrix-sdk-zig/archive/refs/tags/v0.5.0-rc.1.tar.gz
-```
-
-The package is named `matrix_sdk`. In a consumer's build function, given a dependency of that name and a root module called `app`, expose the public module with
+Import it in `build.zig`:
 
 ```zig
 const sdk = b.dependency("matrix_sdk", .{ .target = target, .optimize = optimize });
-app.addImport("matrix", sdk.module("matrix"));
+exe.root_module.addImport("matrix", sdk.module("matrix"));
 ```
 
-## Examples
-
-Compile all examples or run them individually:
-
-```sh
-zig build examples
-zig build example-event
-zig build example-discover -- matrix.org
-zig build example-sync -- https://matrix.example.org @alice:example.org sync.db < access-token-file
-```
-
-- [examples/event.zig](examples/event.zig) runs completely offline on synthetic JSON to show `parseJson` ownership, typed `Event` handling and malformed item isolation without printing message bodies.
-- [examples/discover.zig](examples/discover.zig) accepts a Matrix server name (for example `matrix.org`), runs HTTPS homeserver discovery with a finite deadline, and prints the normalized homeserver URL and sanitized versions. Pass only the server name. Avoid entering a full Matrix user ID because `zig build` can repeat the command and its arguments on failure.
-- [examples/sync.zig](examples/sync.zig) follows an account, saves it to a SQLite database and prints event counts. It reads the access token from stdin. Run it again with the same database to resume.
-
-## Sync
+Then follow an account and count its new events:
 
 ```zig
-var client = matrix.SyncClient.init(allocator, &http, &session);
-defer client.deinit();
-while (running) {
-    var outcome = try client.next(.{});
-    defer outcome.deinit(allocator);
-    switch (outcome) {
-        .updated => |update| for (update.changes.rooms) |room| {
-            // room.timeline holds new events. client.store.room(room.room_id) holds current state.
-        },
-        .failed => {}, // Check the reason and wait before the next call.
+const std = @import("std");
+const matrix = @import("matrix");
+
+pub fn main(init: std.process.Init) !void {
+    const gpa = init.gpa;
+
+    var http = matrix.HttpClient.init(gpa, init.io);
+    defer http.deinit();
+
+    var session = try matrix.auth.Session.init(gpa, .{
+        .base_url = "https://matrix.example.org",
+        .user_id = "@alice:example.org",
+        .access_token = init.environ_map.get("MATRIX_TOKEN") orelse return error.MissingToken,
+    });
+    defer session.deinit(gpa);
+
+    var client = matrix.SyncClient.init(gpa, &http, &session);
+    defer client.deinit();
+
+    while (true) {
+        var outcome = try client.next(.{});
+        defer outcome.deinit(gpa);
+        switch (outcome) {
+            .updated => |update| for (update.changes.rooms) |room| {
+                std.log.info("{s}: {d} new events", .{ room.room_id, room.timeline.len });
+            },
+            .failed => |reason| {
+                std.log.err("sync failed: {t}", .{reason});
+                return error.SyncFailed;
+            },
+        }
     }
 }
 ```
 
-Handle `update.response.batch().to_device` before calling `next` again, because the next request makes the server delete those messages. State is kept in memory, so without storage a restart begins with a new initial sync.
+The [guide](docs/guide.md) continues with storage, sending, encryption and media. The [examples](examples) are complete programs, and [Zatrix](https://github.com/akiidjk/zatrix) is a desktop client built on the SDK.
 
-## Storage
+## Status
 
-The optional `matrix_sqlite` module saves each batch to a SQLite database. Enable it in your `build.zig`. Without the option your build neither downloads nor compiles SQLite.
+The public API is stable and follows [SemVer](docs/features.md#compatibility). [Feature status](docs/features.md) lists what is tested and what is missing.
 
-```zig
-const sdk = b.dependency("matrix_sdk", .{ .target = target, .optimize = optimize, .sqlite = true });
-exe.root_module.addImport("matrix", sdk.module("matrix"));
-exe.root_module.addImport("matrix_sqlite", sdk.module("matrix_sqlite"));
+> [!IMPORTANT]
+> No independent party has [audited the security](SECURITY.md) of the SDK. The `matrix_sqlite` database holds message bodies and is **not encrypted**.
+
+## Development
+
+```sh
+zig build test              # Offline: no server, Rust or credentials
+zig build ci                # What every change must pass
+zig build test-integration  # Real Synapse, needs Docker Compose and OpenSSL
 ```
 
-```zig
-var db = try Store.open(io, allocator, path, .{ .user_id = user_id, .device_id = device_id });
-defer db.close();
-client.store = try db.load(allocator); // Right after SyncClient.init.
+Read [Contributing](CONTRIBUTING.md) first. [Architecture](ARCHITECTURE.md), [protocol coverage](docs/protocol-support.md), [tests](docs/testing.md) and the [roadmap](docs/roadmap.md) go deeper.
 
-// For every updated outcome, before the next call:
-try db.save(allocator, update.changes);
-```
+## License
 
-`save` is one transaction, so an interrupted process resumes from the last saved batch. If it fails, retry it or stop, but do not call `next`. Saved to-device messages stay in `db.toDevice` until `db.deleteToDevice`. Read history with `db.timeline`.
-
-`db.gaps` lists ranges that sync skipped. Fetch each one backward and save it, until `fillGap` reports `closed`:
-
-```zig
-var outcome = try matrix.messages.get(&http, allocator, &session, .{
-    .room_id = room_id,
-    .from = gap.to orelse return, // The server gave no token, so this gap cannot be fetched.
-    .to = gap.from,
-    .dir = .backward,
-}, .{});
-defer outcome.deinit(allocator);
-if (outcome == .received) _ = try db.fillGap(allocator, room_id, gap, outcome.received.page().*);
-```
-
-The database contains message bodies and is **not encrypted**. New files are readable only by their owner on Linux and macOS. It never contains access tokens. See [ADR 2](docs/adr/002-storage.md).
-
-## Rooms
-
-`matrix.rooms` creates, joins and leaves rooms, invites users, and sends typing notifications, receipts and read markers. Each call makes one attempt.
-
-```zig
-var created = try matrix.rooms.create(&http, allocator, &session, .{ .name = "Plans", .invite = &.{"@bob:example.org"} }, .{});
-defer created.deinit(allocator);
-```
-
-## Send text
-
-```zig
-const transaction_id = matrix.send.newTransactionId(io);
-var outcome = try client.sendText(allocator, .{ // A SyncClient.
-    .room_id = room_id,
-    .transaction_id = &transaction_id,
-    .body = "Hello",
-}, .{});
-defer outcome.deinit(allocator);
-switch (outcome) {
-    .sent => |sent| std.log.info("sent {s}", .{sent.event_id}),
-    .failed => |reason| std.log.err("not confirmed: {t}", .{reason}),
-}
-```
-
-Rooms that `client.store` lists as encrypted or not joined are refused before any request. For other rooms each call first asks the server whether the room is encrypted, and sends nothing if the answer is yes or unclear (`encryption_check`). A room that becomes encrypted between that answer and the send still receives plaintext. `timeout` covers both requests, 30 seconds by default.
-
-After a timeout or connection failure of the send itself (`transport`) the message may have been sent. Repeat the call with the same transaction ID and content, and the server returns the original event ID. How long it remembers transaction IDs depends on the server.
-
-You may call `sendText` from another thread while `next` runs, with a thread-safe allocator. Do not call `Session.refresh` during either, and read `client.store` only when `next` is not running.
-
-Use `matrix.Outbox` to keep unsent messages and retry them. `matrix_sqlite.Store` persists it.
-
-## Encryption
-
-The optional `matrix_crypto` module needs [rustup](https://rustup.rs) and builds natively only. The first build downloads the pinned Rust toolchain and crates.
-
-```zig
-const sdk = b.dependency("matrix_sdk", .{ .target = target, .optimize = optimize, .sqlite = true, .crypto = true });
-exe.root_module.addImport("matrix_crypto", sdk.module("matrix_crypto"));
-// Ship the shared library with the application. This is the Linux file name.
-b.getInstallStep().dependOn(&b.addInstallLibFile(sdk.namedLazyPath("matrix_crypto_library"), "libmatrix_crypto.so").step);
-```
-
-Open one crypto store per device. It is separate from the `matrix_sqlite` database, and the caller supplies its passphrase.
-
-```zig
-const machine = try matrix_crypto.Machine.openSqlite(crypto_path, passphrase, session.user_id, session.device_id.?);
-defer machine.deinit() catch {};
-var crypto = matrix_crypto.Client.init(allocator, machine);
-defer crypto.deinit();
-```
-
-Pass every sync update to `replay.applyUpdate` instead of calling `db.save`. It stores the received keys, saves the batch and then sends the pending key requests. This order prevents key loss after a crash.
-
-```zig
-var result = try matrix_crypto.replay.applyUpdate(&crypto, io, allocator, &update, &db, Store.save, .{ .http = &http, .session = &session });
-defer result.deinit(allocator);
-switch (result) {
-    .committed => {}, // Check `flush`: the key requests can fail after the batch is saved.
-    .commit_failed => |failure| return failure.err, // Do not call `next` before the batch is saved.
-}
-```
-
-Send to an encrypted room, and decrypt an `m.room.encrypted` event from a timeline:
-
-```zig
-var sent = try crypto.sendEncryptedText(io, allocator, &http, &session, .{
-    .room_id = room_id,
-    .transaction_id = &transaction_id,
-    .body = "Hello",
-}, .{});
-defer sent.deinit(allocator);
-
-var decrypted = try crypto.decryptRoomEvent(io, allocator, room_id, raw_event);
-defer decrypted.deinit(allocator);
-// Warn the user unless `decrypted.sender_trust` is `.verified`: decryption does not require a verified device.
-```
-
-An encrypted send never falls back to plaintext. A verification event goes to a room as plaintext only if the server says that the room is not encrypted and the crypto store holds no keys of it. `matrix_crypto.verification` and `matrix_crypto.backup` cover device verification and key recovery. The client queues the requests of trust changes and verification steps in memory. `flushOutgoingRequests`, which `replay.applyUpdate` calls, sends them, and so does `sendQueuedRequests`.
-
-## Media
-
-`matrix.media` streams uploads and authenticated downloads.
-
-```zig
-var uploaded = try matrix.media.upload(&http, allocator, &session, reader, size, .{ .content_type = "image/png" });
-defer uploaded.deinit(allocator);
-if (uploaded != .uploaded) return error.UploadFailed;
-
-var sent = try client.sendMedia(allocator, .{
-    .room_id = room_id,
-    .transaction_id = &transaction_id,
-    .content = .{
-        .msgtype = .image,
-        .body = "photo.png",
-        .source = .{ .plain = try matrix.MxcUri.parse(uploaded.uploaded) },
-        .info = .{ .mimetype = "image/png", .size = size },
-    },
-}, .{});
-defer sent.deinit(allocator);
-
-var downloaded = try matrix.media.download(&http, allocator, &session, uploaded.uploaded, writer, .{});
-defer downloaded.deinit(allocator);
-```
-
-In encrypted rooms use `media.uploadEncrypted` with `matrix_crypto.Client.sendEncryptedMedia`. If `media.downloadEncrypted` fails, discard everything it wrote, because it checks the hash at the end.
-
-## Relations
-
-`RelationView` resolves edits, reactions, replies, threads and redactions among the decoded events of one room. It borrows from the events, so keep them alive.
-
-```zig
-var view = try matrix.RelationView.init(allocator, events); // []const std.json.Value
-defer view.deinit();
-const content = view.content(event_id); // Includes the newest valid edit. Null after a redaction.
-const likes = view.reactionCount(event_id, "👍");
-const thread_events = view.threadCount(event_id);
-```
-
-## Spaces
-
-`spaces.walk` lists the rooms below a joined Space from local state. `spaces.hierarchy` asks the server, which can also describe rooms you have not joined.
-
-```zig
-var tree = try matrix.spaces.walk(allocator, &client.store, space_id, .{});
-defer tree.deinit();
-for (tree.nodes) |node| std.log.info("depth {d}, {t}", .{ node.depth, node.expansion });
-```
-
-## Room directory
-
-`matrix.directory` manages room aliases and publishes rooms. `publicRooms` pages through the published list of a server.
-
-```zig
-var found = try matrix.directory.publicRooms(&http, allocator, &session, .{ .search_term = "zig" }, .{});
-defer found.deinit(allocator);
-```
-
-## Search, push rules and calls
-
-`matrix.search` pages through the server's results, which exclude encrypted messages. `matrix.push_rules` edits rules and evaluates events locally. `matrix.notifications` pages through past notifications. `matrix.calls` encodes call signaling, and the application provides WebRTC.
-
-```zig
-var found = try matrix.search.search(&http, allocator, &session, .{ .search_term = "release", .order_by = .recent }, .{});
-defer found.deinit(allocator);
-```
-
-## HTTP retries
-
-GET requests make one attempt unless you enable retries. Pass `.retry = matrix.RetryPolicy.default` to allow up to three additional attempts per GET, including during discovery.
-
-```zig
-var client = matrix.HttpClient.init(allocator, io);
-defer client.deinit();
-var response = try client.get(allocator, url, .{ .retry = matrix.RetryPolicy.default });
-defer response.deinit(allocator);
-```
-
-All attempts and waits share the request deadline. A server delay above the policy cap returns the original response. A wait that cannot fit within the remaining time returns `error.Timeout`.
-
-## Protocol
-
-```zig
-const matrix = @import("matrix");
-
-const user = try matrix.UserId.parse("@alice:example.org");
-const server = user.server.bytes;
-```
-
-All identifiers borrow the original bytes. Use `UserId.parse` for newly issued identifiers and `UserId.parseHistorical` when reading existing users. Both preserve case. Identifiers serialize as JSON strings.
-
-```zig
-const doc = try matrix.parseJson(allocator, input);
-defer doc.deinit();
-const event = try matrix.Event.fromValue(doc.value);
-```
-
-The document owns the data. Keep it alive while using events and errors. For an array, decode each item independently. Unknown event types retain their JSON fields. For error responses use `matrix.MatrixError.fromValue(status, doc.value)`. Bound the input size before decoding. The decoder rejects duplicate keys and nesting above 128 containers and preserves numeric tokens in `std.json.Value.number_string`.
-
-[Architecture](ARCHITECTURE.md) · [Roadmap](docs/roadmap.md) · [Features](docs/features.md) · [Protocol coverage](docs/protocol-support.md) · [Tests](docs/testing.md) · [Contributing](CONTRIBUTING.md) · [Security](SECURITY.md) · [License](LICENSE)
+[Apache-2.0](LICENSE)

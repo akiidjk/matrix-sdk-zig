@@ -1,0 +1,26 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="8 8 240 240" role="img" aria-labelledby="title">
+  <title id="title">matrix-sdk-zig logo</title>
+  <defs>
+    <linearGradient id="badge-bg-b" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#1E2633"/>
+      <stop offset="100%" stop-color="#131821"/>
+    </linearGradient>
+    <linearGradient id="rim-b" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#FFB933"/>
+      <stop offset="50%" stop-color="#F7A41D"/>
+      <stop offset="100%" stop-color="#DE7B07"/>
+    </linearGradient>
+    <linearGradient id="z-base-b" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#FFB72E"/>
+      <stop offset="55%" stop-color="#F7A41D"/>
+      <stop offset="100%" stop-color="#DC7706"/>
+    </linearGradient>
+  </defs>
+  <rect x="16" y="16" width="224" height="224" rx="40" fill="url(#badge-bg-b)" stroke="url(#rim-b)" stroke-width="8"/>
+  <path d="M40 38 H66 V48 H50 V208 H66 V218 H40 Z" fill="#EDF2F8"/>
+  <path d="M216 38 H190 V48 H206 V208 H190 V218 H216 Z" fill="#EDF2F8"/>
+  <path d="M79 60 H97 V69 C101 62 108 58 116 58 C125 58 131 62 135 69 C140 62 147 58 156 58 C169 58 177 67 177 82 V120 H159 V85 C159 78 155 74 149 74 C142 74 137 79 137 86 V120 H119 V85 C119 78 115 74 109 74 C102 74 97 79 97 86 V120 H79 Z" fill="#EDF2F8"/>
+  <path d="M87 132 H177 V150 L117 182 H177 L169 200 H79 V182 L139 150 H79 Z" fill="url(#z-base-b)"/>
+  <path d="M87 132 H177 V150 H79 Z" fill="#FFC54F" opacity="0.52"/>
+  <path d="M79 182 H177 L169 200 H79 Z" fill="#C46603" opacity="0.26"/>
+</svg>

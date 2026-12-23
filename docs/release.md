@@ -10,7 +10,7 @@
 
 ## Step-by-Step Release
 
-1. **Choose the version** following SemVer (e.g. `0.2.0` or `0.2.0-rc.1`). Pre-release tags (containing `-`) are automatically marked as GitHub pre-releases.
+1. **Choose the version** following SemVer (e.g. `1.1.0` or `1.1.0-rc.1`). Pre-release tags (containing `-`) are automatically marked as GitHub pre-releases.
 2. **Update version metadata**:
    - Set `.version = "<VERSION>"` in `build.zig.zon`.
    - Move `Unreleased` notes under `## [v<VERSION>] - YYYY-MM-DD` in `CHANGELOG.md`.
