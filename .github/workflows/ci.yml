@@ -2,7 +2,7 @@ name: CI
 on:
   push:
     branches: [main]
-    paths: &code
+    paths:
       - 'src/**'
       - 'sqlite/**'
       - 'crypto/**'
@@ -13,13 +13,37 @@ on:
       - 'build.zig.zon'
       - '.github/workflows/ci.yml'
   pull_request:
-    paths: *code
   workflow_call:
 permissions:
   contents: read
 
 jobs:
+  # A pull request that changes only documentation skips the other jobs. Everything else runs them.
+  changes:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      code: ${{ steps.detect.outputs.code }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          fetch-depth: 2 # The merge commit of the pull request and its parents.
+          persist-credentials: false
+      - id: detect
+        run: |
+          set -euo pipefail
+          code=true
+          if [ "$GITHUB_EVENT_NAME" = pull_request ]; then
+            # Without --no-renames, moving a source file into docs/ would show only the new path.
+            files="$(git diff --name-only --no-renames HEAD^1 HEAD)"
+            other="$(grep -vE '^([^/]+\.md|docs/.*|\.github/([^/]+\.md|ISSUE_TEMPLATE/.*))$' <<< "$files" || [ $? -eq 1 ])"
+            if [ -n "$files" ] && [ -z "$other" ]; then code=false; fi
+          fi
+          echo "code=$code" | tee -a "$GITHUB_OUTPUT"
+
   verify:
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
     strategy:
       fail-fast: false
       matrix:
@@ -47,6 +71,8 @@ jobs:
         run: zig build test-unit -Doptimize=ReleaseFast
 
   crypto:
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
     strategy:
       fail-fast: false
       matrix:
@@ -87,3 +113,21 @@ jobs:
       - if: matrix.os == 'ubuntu-latest'
         name: Run crypto integration tests
         run: zig build test-integration-crypto -Dcrypto=true
+
+  # The only check that main requires. It always runs, because a check that never reports blocks a merge.
+  passed:
+    name: CI passed
+    needs: [changes, verify, crypto]
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - env:
+          RESULT: code=${{ needs.changes.outputs.code }} changes=${{ needs.changes.result }} verify=${{ needs.verify.result }} crypto=${{ needs.crypto.result }}
+        run: |
+          echo "$RESULT"
+          case "$RESULT" in
+            "code=true changes=success verify=success crypto=success") ;;
+            "code=false changes=success verify=skipped crypto=skipped") ;;
+            *) exit 1 ;;
+          esac
