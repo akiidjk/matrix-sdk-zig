@@ -126,13 +126,18 @@ fn reconcile(io: std.Io, alice: *Account, bob: *Account) !void {
     try io.sleep(.fromMilliseconds(5), .awake);
     const forged = try room.send(bob, "m.room.message", try room.edit(root, "forged"));
     try io.sleep(.fromMilliseconds(5), .awake);
-    const edit2 = try room.send(alice, "m.room.message", try room.edit(root, "edit two"));
+    const edit2 = try room.sendEvent(alice, "m.room.message", try room.edit(root, "edit two"));
     try sync.syncUntil(alice, room_id, &.{edit2});
+    {
+        var edited = try sync.view(gpa);
+        defer edited.deinit();
+        try std.testing.expectEqualStrings("edit two", try body(&edited, root));
+    }
 
     const alice_up = try room.send(alice, "m.reaction", try room.reaction(root, thumbs_up));
     const bob_up = try room.send(bob, "m.reaction", try room.reaction(root, thumbs_up));
     const bob_party = try room.send(bob, "m.reaction", try room.reaction(root, party));
-    const alice_party = try room.send(alice, "m.reaction", try room.reaction(root, party));
+    const alice_party = try room.sendEvent(alice, "m.reaction", try room.reaction(root, party));
     // Synapse refuses a second annotation with the same sender and key, so none reaches the view.
     try room.expectDuplicateRefused(bob, try room.reaction(root, thumbs_up));
     try sync.syncUntil(alice, room_id, &.{alice_party});
@@ -295,8 +300,36 @@ const Room = struct {
         return self.put(sender, "send/{s}/{s}", .{ event_type, &matrix.send.newTransactionId(self.io) }, content);
     }
 
+    fn sendEvent(self: Room, sender: *Account, event_type: []const u8, content: []const u8) ![]const u8 {
+        var outcome = try sender.syncer.sendEvent(sender.gpa, .{
+            .room_id = self.id,
+            .transaction_id = &matrix.send.newTransactionId(self.io),
+            .event_type = event_type,
+            .content_json = content,
+        }, .{ .timeout = timeout });
+        defer outcome.deinit(sender.gpa);
+        if (outcome != .sent) return error.SendFailed;
+        return self.scratch.dupe(u8, outcome.sent.event_id);
+    }
+
+    /// Redacts twice with one transaction ID, which must give one redaction.
     fn redact(self: Room, sender: *Account, target: []const u8) ![]const u8 {
-        return self.put(sender, "redact/{s}/{s}", .{ target, &matrix.send.newTransactionId(self.io) }, "{}");
+        const redaction: matrix.rooms.RedactRequest = .{
+            .room_id = self.id,
+            .event_id = target,
+            .transaction_id = &matrix.send.newTransactionId(self.io),
+            .reason = "synthetic",
+        };
+        var first: []const u8 = "";
+        for (0..2) |attempt| {
+            var outcome = try matrix.rooms.redact(sender.http, sender.gpa, &sender.session, redaction, .{ .timeout = timeout });
+            defer outcome.deinit(sender.gpa);
+            if (outcome != .sent) return error.RedactFailed;
+            if (attempt == 0) {
+                first = try self.scratch.dupe(u8, outcome.sent.event_id);
+            } else if (!std.mem.eql(u8, first, outcome.sent.event_id)) return error.RedactionRepeated;
+        }
+        return first;
     }
 
     fn expectDuplicateRefused(self: Room, sender: *Account, content: []const u8) !void {

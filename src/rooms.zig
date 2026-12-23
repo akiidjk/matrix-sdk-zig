@@ -1,5 +1,5 @@
-//! Matrix v1.19 room creation, membership, moderation, member and state access, typing, receipts,
-//! read markers and filter upload.
+//! Matrix v1.19 room creation, membership, moderation, member and state access, redaction, typing,
+//! receipts, read markers and filter upload.
 //!
 //! Every function sends one authenticated request, without retries or redirects. It validates its
 //! input before connecting and zeroes the temporary `Authorization` header buffer before freeing it.
@@ -418,7 +418,34 @@ pub fn putState(client: *HttpClient, allocator: std.mem.Allocator, session: *con
         return .{ .failed = .invalid_request };
     const path = try statePath(allocator, request.room_id, request.event_type, request.state_key);
     defer allocator.free(path);
-    var result = try send(client, allocator, session, .put, path, request.content, options);
+    return requestEventId(client, allocator, session, path, request.content, options);
+}
+
+pub const RedactRequest = struct {
+    room_id: []const u8,
+    /// The event to redact.
+    event_id: []const u8,
+    /// Nonempty UTF-8 without NUL, and not `.` or `..`. See `send.newTransactionId`.
+    transaction_id: []const u8,
+    /// UTF-8. Redactions are never encrypted, so the server can read it, also in an encrypted room.
+    reason: ?[]const u8 = null,
+};
+
+/// `PUT /_matrix/client/v3/rooms/{roomId}/redact/{eventId}/{txnId}`. Repeating it with the same
+/// device and transaction ID is idempotent: the server returns the first event ID.
+pub fn redact(client: *HttpClient, allocator: std.mem.Allocator, session: *const Session, request: RedactRequest, options: Options) Error!EventOutcome {
+    const txn = request.transaction_id;
+    if (!isRoomId(request.room_id) or !isEventId(request.event_id) or txn.len == 0 or !uri.isSegment(txn) or !isText(request.reason))
+        return .{ .failed = .invalid_request };
+    const path = try std.fmt.allocPrint(allocator, rooms_path ++ "{f}/redact/{f}/{f}", .{ uri.escaped(request.room_id), uri.escaped(request.event_id), uri.escaped(txn) });
+    defer allocator.free(path);
+    const body = try stringify(allocator, .{ .reason = request.reason });
+    defer allocator.free(body);
+    return requestEventId(client, allocator, session, path, body, options);
+}
+
+fn requestEventId(client: *HttpClient, allocator: std.mem.Allocator, session: *const Session, path: []const u8, body: []const u8, options: Options) Error!EventOutcome {
+    var result = try send(client, allocator, session, .put, path, body, options);
     const response = switch (result) {
         .ok => |*response| response,
         .failed => |reason| return .{ .failed = reason },

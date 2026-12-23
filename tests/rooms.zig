@@ -105,6 +105,7 @@ const Call = enum {
     members,
     get_state,
     put_state,
+    redact,
     get_account_data,
     set_account_data,
 
@@ -127,6 +128,7 @@ const Call = enum {
             .members => failure(allocator, try rooms.members(http, allocator, &session, .{ .room_id = room_id }, options)),
             .get_state => failure(allocator, try rooms.getState(http, allocator, &session, .{ .room_id = room_id, .event_type = "m.room.topic" }, options)),
             .put_state => failure(allocator, try rooms.putState(http, allocator, &session, .{ .room_id = room_id, .event_type = "m.room.topic", .content = "{}" }, options)),
+            .redact => failure(allocator, try rooms.redact(http, allocator, &session, .{ .room_id = room_id, .event_id = "$e", .transaction_id = "t" }, options)),
             .get_account_data => failure(allocator, try account_data.get(http, allocator, &session, "m.direct", .{ .max_body_bytes = options.max_body_bytes, .timeout = options.timeout })),
             .set_account_data => failure(allocator, try account_data.set(http, allocator, &session, "m.direct", "{}", .{ .max_body_bytes = options.max_body_bytes, .timeout = options.timeout })),
         };
@@ -381,6 +383,27 @@ test "state is read and written under an encoded type and state key" {
     try fixture.expectRequest("PUT", room_path ++ "/state/m.space.child/%21c%3Ax", " {\"via\":[\"x\"],\"order\":1.0}");
 }
 
+test "redact puts an encoded path and an optional reason" {
+    const allocator = std.testing.allocator;
+    var fixture: Fixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const http = &fixture.client;
+    const path = room_path ++ "/redact/%24e%2Fv%3Ax/txn%201%2F%3F%23";
+    var request: rooms.RedactRequest = .{ .room_id = room_id, .event_id = "$e/v:x", .transaction_id = "txn 1/?#" };
+
+    var plain = try rooms.redact(http, allocator, &fixture.session, request, .{});
+    defer plain.deinit(allocator);
+    try std.testing.expectEqualStrings("$new:example.org", plain.sent.event_id);
+    try fixture.expectRequest("PUT", path, "{}");
+
+    request.reason = "a \"b\"";
+    var reasoned = try rooms.redact(http, allocator, &fixture.session, request, .{});
+    defer reasoned.deinit(allocator);
+    try std.testing.expectEqualStrings("$new:example.org", reasoned.sent.event_id);
+    try fixture.expectRequest("PUT", path, "{\"reason\":\"a \\\"b\\\"\"}");
+}
+
 test "account data is read and written for the session's user" {
     const allocator = std.testing.allocator;
     var fixture: Fixture = undefined;
@@ -460,7 +483,7 @@ test "every endpoint classifies failures after one attempt" {
         try std.testing.expectEqualStrings("M_UNKNOWN_TOKEN", reason.matrix_error.value.errcode);
         requests += 1;
     }
-    for ([_]Call{ .create, .join, .knock, .filter, .members, .put_state }) |call| for ([_][]const u8{ "/wrong-type", "/wrong-id", "/long" }) |path| {
+    for ([_]Call{ .create, .join, .knock, .filter, .members, .put_state, .redact }) |call| for ([_][]const u8{ "/wrong-type", "/wrong-id", "/long" }) |path| {
         try fixture.usePath(path);
         var reason = (try call.run(&fixture, fixture.session, allocator, .{})).?;
         defer reason.deinit();
@@ -552,6 +575,17 @@ test "invalid requests and sessions are refused before connecting" {
         .{ .room_id = room_id, .event_type = "t", .state_key = "..", .content = "{}" },
         .{ .room_id = room_id, .event_type = "t", .state_key = "a\x00", .content = "{}" },
     }) |invalid| try expectRefused(allocator, rooms.putState(http, allocator, &session, invalid, .{}));
+    for ([_]rooms.RedactRequest{
+        .{ .room_id = "", .event_id = "$e", .transaction_id = "t" },
+        .{ .room_id = room_id, .event_id = "", .transaction_id = "t" },
+        .{ .room_id = room_id, .event_id = "e", .transaction_id = "t" },
+        .{ .room_id = room_id, .event_id = "$e", .transaction_id = "" },
+        .{ .room_id = room_id, .event_id = "$e", .transaction_id = "." },
+        .{ .room_id = room_id, .event_id = "$e", .transaction_id = ".." },
+        .{ .room_id = room_id, .event_id = "$e", .transaction_id = "a\x00" },
+        .{ .room_id = room_id, .event_id = "$e", .transaction_id = "\xff" },
+        .{ .room_id = room_id, .event_id = "$e", .transaction_id = "t", .reason = "\xff" },
+    }) |invalid| try expectRefused(allocator, rooms.redact(http, allocator, &session, invalid, .{}));
     try expectRefused(allocator, rooms.leave(http, allocator, &session, "#a:x", null, .{}));
     try expectRefused(allocator, rooms.leave(http, allocator, &session, room_id, "\xff", .{}));
     try expectRefused(allocator, rooms.invite(http, allocator, &session, .{ .room_id = "r", .user_id = "@b:x" }, .{}));
@@ -613,6 +647,9 @@ test "requests honor their deadline and cancellation" {
     var written = try std.testing.io.concurrent(rooms.putState, .{ &fixture.client, allocator, &fixture.session, rooms.PutStateRequest{ .room_id = room_id, .event_type = "t", .content = "{}" }, rooms.Options{} });
     try fixture.server.expectCanceledAfterStall(&written, allocator);
     try fixture.server.releaseStall();
+    var redacted = try std.testing.io.concurrent(rooms.redact, .{ &fixture.client, allocator, &fixture.session, rooms.RedactRequest{ .room_id = room_id, .event_id = "$e", .transaction_id = "t" }, rooms.Options{} });
+    try fixture.server.expectCanceledAfterStall(&redacted, allocator);
+    try fixture.server.releaseStall();
 }
 
 test "requests clean up after every allocation failure" {
@@ -649,6 +686,8 @@ test "requests clean up after every allocation failure" {
             read.deinit(allocator);
             var written = try rooms.putState(&target.client, allocator, &target.session, .{ .room_id = room_id, .event_type = "t", .state_key = "k", .content = "{}" }, .{});
             written.deinit(allocator);
+            var redacted = try rooms.redact(&target.client, allocator, &target.session, .{ .room_id = room_id, .event_id = "$e", .transaction_id = "t", .reason = "r" }, .{});
+            redacted.deinit(allocator);
             var stored = try account_data.set(&target.client, allocator, &target.session, "t", "{}", .{});
             stored.deinit(allocator);
             var loaded = try account_data.get(&target.client, allocator, &target.session, "t", .{});

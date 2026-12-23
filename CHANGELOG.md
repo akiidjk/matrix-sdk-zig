@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+Additions:
+
+- Add `SyncClient.sendEvent` and `matrix.send.sendEvent` to send an unencrypted message event of any type, such as a reaction, an edit, a reply or a thread message. It refuses encrypted rooms like `sendText`.
+- Add `matrix.rooms.redact` to redact an event.
+
 ## [v1.0.0] - 2026-12-23
 
 First stable release. The public API follows [SemVer](docs/features.md#compatibility) from here on. No independent party has audited the security of the SDK.

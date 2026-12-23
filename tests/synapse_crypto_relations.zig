@@ -101,16 +101,15 @@ fn exchange(io: std.Io, alice: *Account, bob: *Account) !void {
         events[index] = decrypted[index].event;
     }
 
-    // Redactions are never encrypted: alice redacts the edit with a plain request.
-    const redact_path = try std.fmt.allocPrint(arena, "rooms/{f}/redact/{f}/{s}", .{
-        std.fmt.alt(std.Uri.Component{ .raw = room_id }, .formatPath),
-        std.fmt.alt(std.Uri.Component{ .raw = edit_id }, .formatPath),
-        &matrix.send.newTransactionId(io),
-    });
-    const redacted_call = try alice.call(.PUT, redact_path, "{}");
-    const redaction_id = try gpa.dupe(u8, redacted_call.value.object.get("event_id").?.string);
-    defer gpa.free(redaction_id);
-    redacted_call.deinit();
+    // Redactions are never encrypted.
+    var redacted = try matrix.rooms.redact(alice.http, gpa, &alice.session, .{
+        .room_id = room_id,
+        .event_id = edit_id,
+        .transaction_id = &matrix.send.newTransactionId(io),
+    }, .{ .timeout = timeout });
+    defer redacted.deinit(gpa);
+    if (redacted != .sent) return error.RedactFailed;
+    const redaction_id = redacted.sent.event_id;
     const redaction_raw = (try bob.syncUntilEvents(io, arena, room_id, &.{redaction_id}))[0];
     events[5] = (try matrix.parseJson(arena, redaction_raw)).value;
     if (!std.mem.eql(u8, events[5].object.get("type").?.string, "m.room.redaction")) return error.RedactionEncrypted;
