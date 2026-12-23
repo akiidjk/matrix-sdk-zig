@@ -119,6 +119,14 @@ test "get encodes its query and the outcome owns the page" {
     defer first.deinit(allocator);
     try std.testing.expectEqualStrings(path ++ "?dir=b&from=t1", fixture.server.lastTarget());
 
+    // The `from` of a gap that goes back to the start of the room.
+    var unbounded = request;
+    unbounded.to = "";
+    var whole = try messages.get(&fixture.client, allocator, &fixture.session, unbounded, .{});
+    defer whole.deinit(allocator);
+    try std.testing.expect(whole == .received);
+    try std.testing.expectEqualStrings(path ++ "?dir=b&from=t1", fixture.server.lastTarget());
+
     try fixture.usePath("/base");
     var second = try messages.get(&fixture.client, allocator, &fixture.session, .{
         .room_id = request.room_id,
@@ -189,11 +197,10 @@ test "get refuses invalid requests and sessions before connecting" {
     try fixture.init();
     defer fixture.deinit();
 
-    var cases: [4]messages.Request = @splat(request);
+    var cases: [3]messages.Request = @splat(request);
     cases[0].room_id = "#alias:example.org";
     cases[1].from = "";
-    cases[2].to = "";
-    cases[3].filter = "";
+    cases[2].filter = "";
     for (cases) |invalid| {
         var outcome = try messages.get(&fixture.client, allocator, &fixture.session, invalid, .{});
         defer outcome.deinit(allocator);

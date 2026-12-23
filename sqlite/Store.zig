@@ -581,6 +581,7 @@ pub fn timeline(self: *Store, allocator: std.mem.Allocator, room_id: []const u8,
 /// Missing events before the first timeline event whose position is at least `position`.
 /// Fetch them with `matrix.messages.get`, backward from `to` to `from`, and save them with `fillGap`.
 /// Without `to`, the server did not say where the gap ends, so it cannot be fetched.
+/// `from` is empty when the history goes back to the start of the room.
 pub const Gap = struct { position: i64, from: []const u8, to: ?[]const u8 };
 
 /// Gaps of a room, oldest first.

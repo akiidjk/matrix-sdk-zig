@@ -347,7 +347,8 @@ fn probeSync(
         if (room.membership != .join or room.stateEvent("m.room.name", "") == null) return error.UnexpectedRoomState;
         const joined = update.updated.response.batch().rooms.join.map.get(room_id) orelse return error.UnexpectedRoomState;
         if (joined.state_after == null) return error.UnexpectedRoomState;
-        if (update.updated.changes.rooms[0].gap != null) return error.UnexpectedGap;
+        // A new room can only miss history from before the client knew it.
+        if (update.updated.changes.rooms[0].gap) |gap| if (gap.from.len != 0) return error.UnexpectedGap;
         break :blk room_id;
     };
     defer allocator.free(room_id);

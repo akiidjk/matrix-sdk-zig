@@ -1,5 +1,5 @@
 //! Runs a room through its whole life on the disposable Synapse started by `infra/synapse/check.sh`:
-//! creation, membership, a gap recovered into SQLite, typing, receipts and read markers.
+//! creation, membership, gaps recovered into SQLite, typing, receipts and read markers.
 const std = @import("std");
 const matrix = @import("matrix");
 const accounts = @import("accounts");
@@ -186,13 +186,34 @@ fn isListed(account: *Account, room_id: []const u8, search_term: []const u8) !bo
 /// Pages through the gap, then requires everything after `before` to be exactly `sent`, in order.
 fn recoverGap(account: *Account, db: *Store, room_id: []const u8, before: []const u8, sent: []const []const u8) !void {
     const gpa = account.gpa;
+    // The room was new to this device, so the first gap holds its history before the first window.
+    var earlier = blk: {
+        var gaps = try db.gaps(gpa, room_id);
+        defer gaps.deinit();
+        if (gaps.items.len != 2 or gaps.items[0].from.len != 0) return error.UnexpectedGaps;
+        var outcome = try matrix.messages.get(account.http, gpa, &account.session, .{
+            .room_id = room_id,
+            .from = gaps.items[0].to orelse return error.MissingToken,
+            .dir = .backward,
+            .limit = 100,
+        }, .{ .timeout = timeout, .retry = .default });
+        errdefer outcome.deinit(gpa);
+        if (outcome != .received) return error.MessagesFailed;
+        break :blk outcome;
+    };
+    defer earlier.deinit(gpa);
+    const older = earlier.received.page().chunk;
+    // More history than one page below, ending where the room starts.
+    if (older.len <= 4) return error.HistoryTooShort;
+
     var pages: usize = 0;
     while (true) : (pages += 1) {
         var gaps = try db.gaps(gpa, room_id);
         defer gaps.deinit();
         if (gaps.items.len == 0) break;
-        if (gaps.items.len != 1 or pages == 10) return error.UnexpectedGaps;
-        const gap = gaps.items[0];
+        if (pages == 20) return error.UnexpectedGaps;
+        // Newest first, so the messages that sync skipped come back before the earlier history.
+        const gap = gaps.items[gaps.items.len - 1];
         var outcome = try matrix.messages.get(account.http, gpa, &account.session, .{
             .room_id = room_id,
             .from = gap.to orelse return error.MissingToken,
@@ -208,11 +229,21 @@ fn recoverGap(account: *Account, db: *Store, room_id: []const u8, before: []cons
 
     var events = try db.timeline(gpa, room_id, null, 100);
     defer events.deinit();
-    if (events.items.len != sent.len + 2) return error.UnexpectedEventCount;
+    if (events.items.len != older.len + 2 + sent.len) return error.UnexpectedEventCount;
     for (sent, 1..) |id, age| {
         if (!std.mem.eql(u8, id, events.items[sent.len - age].event_id)) return error.WrongOrder;
     }
     if (!std.mem.eql(u8, before, events.items[sent.len].event_id)) return error.WrongOrder;
+    // Both are newest first, and `timeline` holds each event ID once.
+    for (older, events.items[sent.len + 2 ..]) |raw, saved| {
+        const id = try raw.eventIdAlloc(gpa) orelse return error.WrongOrder;
+        defer gpa.free(id);
+        if (!std.mem.eql(u8, id, saved.event_id)) return error.WrongOrder;
+    }
+    const Header = struct { type: []const u8 };
+    const start = try std.json.parseFromSlice(Header, gpa, older[older.len - 1].bytes, .{ .ignore_unknown_fields = true });
+    defer start.deinit();
+    if (!std.mem.eql(u8, start.value.type, "m.room.create")) return error.HistoryIncomplete;
 }
 
 fn syncAndSave(account: *Account, db: *Store, filter: []const u8) !void {

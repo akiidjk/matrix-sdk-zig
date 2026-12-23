@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+Fixes:
+
+- A room seen for the first time with a truncated timeline now has a gap for its earlier history, such as after signing in on a new device or accepting an invite. `Gap.from` is empty for it, and `messages.get` treats an empty `to` as none, so existing gap filling works unchanged. Callers that fill every gap eagerly now download the whole visible history of each room.
+- Rooms saved by an older version get no such gap. 1.0 and 1.1 can open a database that holds one, but their `messages.get` refuses the empty `to` with `invalid_request`, so they cannot fill it.
+
 ## [v1.1.0] - 2026-12-23
 
 Additions:

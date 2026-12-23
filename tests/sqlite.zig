@@ -667,6 +667,11 @@ fn limited(comptime next_batch: []const u8, comptime room_id: []const u8, compti
         "\",\"events\":[" ++ events ++ "]}}}}}";
 }
 
+/// The first batch of a room without a gap for its earlier history.
+fn unlimited(comptime room_id: []const u8, comptime events: []const u8) []const u8 {
+    return "{\"next_batch\":\"s1\",\"rooms\":{\"join\":{\"" ++ room_id ++ "\":{\"timeline\":{\"events\":[" ++ events ++ "]}}}}}";
+}
+
 /// Fills the gap at `index` of the room with a `/messages` response body.
 fn fill(db: *Store, gpa: std.mem.Allocator, room_id: []const u8, index: usize, body: []const u8) !Store.Filled {
     var gaps = try db.gaps(allocator, room_id);
@@ -736,6 +741,40 @@ test "fillGap restores chronological order over several pages" {
     var events = try db.timeline(allocator, "!r", null, 10);
     defer events.deinit();
     try std.testing.expectEqualStrings(batches.message("$m3"), events.items[4].event.bytes);
+}
+
+test "fillGap recovers the history before the first sync of a room" {
+    var database = try Database.init();
+    defer database.deinit();
+    try database.fill(&.{comptime limited("s1", "!r", "p0", batches.message("$m5"))});
+    {
+        var db = try database.open();
+        defer db.close();
+        try expectGaps(&db, "!r", &.{.{ "", "p0" }});
+        // Overlaps the event of the first window.
+        const filled = try fill(&db, allocator, "!r", 0, comptime "{\"start\":\"p0\",\"end\":\"p1\",\"chunk\":[" ++ batches.message("$m5") ++ "," ++ batches.message("$m4") ++ "]}");
+        try std.testing.expectEqualDeep(Store.Filled{ .saved = 1 }, filled);
+        try expectGaps(&db, "!r", &.{.{ "", "p1" }});
+    }
+    var db = try database.open();
+    defer db.close();
+    try std.testing.expectError(error.NoProgress, fill(&db, allocator, "!r", 0, "{\"start\":\"p1\",\"end\":\"p1\",\"chunk\":[]}"));
+    try std.testing.expect(!(try fill(&db, allocator, "!r", 0, "{\"start\":\"p1\",\"end\":\"p2\",\"chunk\":[]}")).closed);
+    // A failed last page rolls back, so the start of the history stays reachable.
+    try oom.sweep(struct {
+        fn run(failing: std.mem.Allocator, target: *Store) !void {
+            const body = comptime "{\"start\":\"p2\",\"chunk\":[" ++ batches.message("$m3") ++ "," ++ batches.message("$m2") ++ "]}";
+            if (fill(target, failing, "!r", 0, body)) |filled| {
+                try std.testing.expectEqualDeep(Store.Filled{ .saved = 2, .closed = true }, filled);
+            } else |err| {
+                try expectGaps(target, "!r", &.{.{ "", "p2" }});
+                try expectTimeline(target, "!r", &.{ "$m4", "$m5" });
+                return err;
+            }
+        }
+    }.run, .{&db});
+    try expectGaps(&db, "!r", &.{});
+    try expectTimeline(&db, "!r", &.{ "$m2", "$m3", "$m4", "$m5" });
 }
 
 test "fillGap closes the gap when no older page can follow" {
@@ -926,7 +965,7 @@ const own_messages = "{\"start\":\"p1\",\"end\":\"p2\",\"chunk\":[" ++ batches.m
 test "fillGap removes outbox entries whose message was in the gap" {
     var database = try Database.init();
     defer database.deinit();
-    try database.fill(&.{ limited("s1", "!a:example.org", "p0", ""), limited("s2", "!a:example.org", "p1", "") });
+    try database.fill(&.{ unlimited("!a:example.org", ""), limited("s2", "!a:example.org", "p1", "") });
     var db = try database.open();
     defer db.close();
     for (messages) |message| _ = try db.enqueueOutbox(message);
@@ -938,7 +977,7 @@ test "fillGap removes outbox entries whose message was in the gap" {
 test "a discarded duplicate does not remove outbox entries" {
     var database = try Database.init();
     defer database.deinit();
-    try database.fill(&.{ limited("s1", "!a:example.org", "p0", batches.message("$old")), limited("s2", "!a:example.org", "p1", "") });
+    try database.fill(&.{ unlimited("!a:example.org", batches.message("$old")), limited("s2", "!a:example.org", "p1", "") });
     var db = try database.open();
     defer db.close();
     for (messages) |message| _ = try db.enqueueOutbox(message);
@@ -954,7 +993,7 @@ test "a discarded duplicate does not remove outbox entries" {
 test "a failed fillGap changes nothing and can be repeated" {
     var database = try Database.init();
     defer database.deinit();
-    try database.fill(&.{ limited("s1", "!a:example.org", "p0", batches.message("$old")), limited("s2", "!a:example.org", "p1", "") });
+    try database.fill(&.{ unlimited("!a:example.org", batches.message("$old")), limited("s2", "!a:example.org", "p1", "") });
     var db = try database.open();
     defer db.close();
     for (messages) |message| _ = try db.enqueueOutbox(message);
