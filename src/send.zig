@@ -38,6 +38,17 @@ pub const MediaMessage = struct {
 };
 
 /// Slices are borrowed for the duration of the call.
+pub const EventMessage = struct {
+    room_id: []const u8,
+    /// As in `TextMessage`.
+    transaction_id: []const u8,
+    /// Nonempty UTF-8 without NUL, and not `.` or `..`. Neither `m.room.encrypted` nor `m.room.redaction`.
+    event_type: []const u8,
+    /// A JSON object, sent unchanged.
+    content_json: []const u8,
+};
+
+/// Slices are borrowed for the duration of the call.
 pub const CallMessage = struct {
     room_id: []const u8,
     /// As in `TextMessage`.
@@ -66,7 +77,7 @@ pub const Failure = union(enum) {
     not_joined,
     /// The server did not say whether the room is encrypted.
     encryption_check: CheckFailure,
-    /// The room ID, transaction ID, body or media content failed local validation.
+    /// The room ID, transaction ID, event type or content failed local validation.
     invalid_request,
     invalid_base_url,
     insecure_base_url,
@@ -202,6 +213,31 @@ pub fn sendCall(
         inline else => |_, tag| "/send/m.call." ++ @tagName(tag) ++ "/",
     };
     return sendContent(client, allocator, path, message.room_id, message.transaction_id, content, options);
+}
+
+/// Sends one unencrypted message event of any type, such as `m.reaction` or an `m.replace` edit. Has
+/// the contract of `sendText`, including its refusal of encrypted rooms: there, use
+/// `matrix_crypto.Client.sendEncryptedEvent`. Redact with `rooms.redact`.
+///
+/// Never put the keys of encrypted media, such as a `file` or `thumbnail_file` object, in
+/// `content_json`: the SDK cannot detect them here, and the server would read them.
+pub fn sendEvent(
+    client: *SyncClient,
+    allocator: std.mem.Allocator,
+    message: EventMessage,
+    options: Options,
+) Error!Outcome {
+    if (!isValid(.{ .room_id = message.room_id, .transaction_id = message.transaction_id, .body = "" }) or
+        !isMessageType(message.event_type) or !try json.isObject(allocator, message.content_json))
+        return .{ .failed = .invalid_request };
+    const path = try std.fmt.allocPrint(allocator, "/send/{f}/", .{uri.escaped(message.event_type)});
+    defer allocator.free(path);
+    return sendContent(client, allocator, path, message.room_id, message.transaction_id, message.content_json, options);
+}
+
+fn isMessageType(event_type: []const u8) bool {
+    if (std.mem.eql(u8, event_type, "m.room.encrypted") or std.mem.eql(u8, event_type, "m.room.redaction")) return false;
+    return event_type.len != 0 and uri.isSegment(event_type);
 }
 
 fn hasKeys(content: media_events.MediaContent) bool {

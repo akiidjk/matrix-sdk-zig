@@ -641,3 +641,96 @@ test "sendCall cleans up after every allocation failure" {
         try std.testing.expect(std.meta.isError(result));
     }
 }
+
+const reaction: send.EventMessage = .{
+    .room_id = message.room_id,
+    .transaction_id = message.transaction_id,
+    .event_type = "m.reaction",
+    .content_json = " {\"m.relates_to\":{\"rel_type\":\"m.annotation\",\"event_id\":\"$e\",\"key\":\"+\"}, \"n\":1.0}",
+};
+
+fn expectEventFailure(fixture: *Fixture, event: send.EventMessage, expected: std.meta.Tag(send.Failure)) !void {
+    var outcome = try fixture.client.sendEvent(std.testing.allocator, event, .{});
+    defer outcome.deinit(std.testing.allocator);
+    try std.testing.expect(outcome == .failed);
+    try std.testing.expectEqual(expected, std.meta.activeTag(outcome.failed));
+}
+
+test "sendEvent checks the room and puts the content unchanged under its encoded type" {
+    const allocator = std.testing.allocator;
+    var fixture: Fixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    var event = reaction;
+    event.event_type = "org.example/a b?#";
+    var outcome = try fixture.client.sendEvent(allocator, event, .{});
+    defer outcome.deinit(allocator);
+    try std.testing.expectEqualStrings("$sent", outcome.sent.event_id);
+    try std.testing.expectEqualStrings(room_path ++ "/send/org.example%2Fa%20b%3F%23/txn%201%2F%3F%23", fixture.server.lastTarget());
+    try std.testing.expectEqualStrings(reaction.content_json, fixture.server.lastBody());
+    try std.testing.expectEqualStrings("application/json", fixture.server.lastHeader("content-type").?);
+    try fixture.expectCounts(2, 1);
+}
+
+test "sendEvent refuses invalid events before connecting" {
+    var fixture: Fixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+
+    var cases: [14]send.EventMessage = @splat(reaction);
+    cases[0].room_id = "#alias:example.org";
+    cases[1].transaction_id = "";
+    cases[2].transaction_id = "..";
+    cases[3].event_type = "";
+    cases[4].event_type = ".";
+    cases[5].event_type = "..";
+    cases[6].event_type = "a\x00";
+    cases[7].event_type = "\xff";
+    cases[8].event_type = "m.room.encrypted";
+    cases[9].event_type = "m.room.redaction";
+    cases[10].content_json = "";
+    cases[11].content_json = "[]";
+    cases[12].content_json = "{} {}";
+    cases[13].content_json = "{\"a\":\"\xff\"}";
+    for (cases) |event| try expectEventFailure(&fixture, event, .invalid_request);
+    try std.testing.expectEqual(0, fixture.server.accepted.load(.acquire));
+}
+
+test "sendEvent has the refusals and failures of sendText" {
+    var fixture: Fixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    var other = reaction;
+    other.room_id = "!other:example.org";
+    try expectEventFailure(&fixture, other, .not_joined);
+    try std.testing.expectEqual(0, fixture.server.accepted.load(.acquire));
+
+    try fixture.usePath("/check-encrypted");
+    try expectEventFailure(&fixture, reaction, .encrypted_room);
+    try fixture.usePath("/forbidden");
+    try expectEventFailure(&fixture, reaction, .matrix_error);
+    try fixture.expectCounts(3, 1);
+
+    try step(&fixture.client.store, null, comptime batch("s1", "join", message.room_id, "{\"timeline\":{\"events\":[" ++ encryption ++ "]}}"));
+    try fixture.usePath("");
+    try expectEventFailure(&fixture, reaction, .encrypted_room);
+    try fixture.expectCounts(3, 1);
+}
+
+test "sendEvent cleans up after every allocation failure" {
+    var fixture: Fixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    var fail_index: usize = 0;
+    while (true) : (fail_index += 1) {
+        var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = fail_index, .resize_fail_index = 0 });
+        const result = fixture.client.sendEvent(failing.allocator(), reaction, .{});
+        if (result) |outcome| {
+            var owned = outcome;
+            owned.deinit(failing.allocator());
+        } else |err| try std.testing.expectEqual(error.OutOfMemory, err);
+        try std.testing.expectEqual(failing.allocated_bytes, failing.freed_bytes);
+        if (!failing.has_induced_failure) break;
+        try std.testing.expect(std.meta.isError(result));
+    }
+}
