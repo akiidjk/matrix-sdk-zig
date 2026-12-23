@@ -2,7 +2,7 @@
 
 1. Read the issue and inspect the relevant code and tests. For Matrix behavior, check the [stable specification](https://spec.matrix.org/latest/client-server-api/), accepted decisions, conformance tests, upstream implementations and known issues in that order. Record the applicable version.
 2. Reproduce the failure through a public boundary. Check the reason, implement, run targeted tests and simplify. Infrastructure, documentation and exploratory prototypes may use direct verification instead.
-3. Run the required checks, inspect the diff for scope, compatibility, cleanup and disclosure risks, and update relevant contracts and feature status. Report actual results and blockers. A blocked required check leaves work incomplete.
+3. Run the required checks, inspect the diff for scope, compatibility, cleanup and disclosure risks, and update relevant contracts and feature status. Report actual results and blockers. A blocked required check leaves work incomplete. `main` requires the `CI passed` check. A pull request that changes only documentation skips the test jobs. Any other file runs all of them.
 
 Agents may implement, test, fix related defects, refactor locally and update docs within scope. Reuse prior approvals. Seek approval for new dependencies, major architecture or public compatibility changes, license changes, destructive actions and publication. Split independent work by file ownership only when useful. Keep coordination proportional to the task.
 
