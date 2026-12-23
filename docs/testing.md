@@ -76,6 +76,8 @@ Run `zig build soak -Dcrypto=true -Doptimize=ReleaseSafe` on Linux with Docker C
 
 The [probe](../tests/synapse_soak.zig) fails when a message is lost, repeated, out of order or undecryptable, when an attachment changes, when an outage lasts longer than 150 seconds, or when memory leaks. Runs of an hour or more also compare the last quarter with the first: the Zig heap may grow by 256 KiB, resident memory by 64 MiB and open files by 16. A row every two minutes shows these values, the size of the account database, the mean commit time and the mean send time, which includes outages. The database grows because the store keeps the whole timeline.
 
+An 8 hour run passed on 2026-12-23 on one Linux x86_64 machine, with 50,656 messages and 23 outages. The Zig heap and the open files stayed level, and a commit took about 5 ms from start to end. Resident memory went from 31 to 45 MB in the first 100 minutes and to 52 MB at the end, where it still grew by about 0.5 MB an hour. The database grew by about 1 KiB per message.
+
 A failed run keeps its databases and `outages.log` in `.zig-cache/soak`. The computer must stay awake. The test does not cover power loss, a killed client, more than one room, or servers other than Synapse.
 
 ## Public discovery
