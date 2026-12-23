@@ -1062,9 +1062,12 @@ test "synapse probe enforces bounded timeout across versions, login flows and wh
     );
     try server.releaseStall();
 
+    // The deadline covers the whole probe, and a slow machine needs a while to get as far as the logout.
     try std.testing.expectError(
         error.Timeout,
-        probeHomeserver(allocator, io, try server.url(&url_buf, "/stall-logout"), test_password, short_timeout),
+        probeHomeserver(allocator, io, try server.url(&url_buf, "/stall-logout"), test_password, .{
+            .timeout = .{ .duration = .{ .raw = .fromSeconds(3), .clock = .awake } },
+        }),
     );
     try server.releaseStall();
 }

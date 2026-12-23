@@ -175,10 +175,11 @@ pub fn open(io: std.Io, allocator: std.mem.Allocator, path: []const u8, account:
         defer connection.rollback();
         try checkVersion(connection, migrations.len);
     }
+    // These keep a commit across power loss. The next sync request deletes messages on the server,
+    // so losing a commit would lose them. Without `fullfsync`, macOS leaves it in the cache of the drive.
+    try connection.exec("PRAGMA synchronous = FULL; PRAGMA fullfsync = ON");
     try enableWal(io, connection);
-    // FULL keeps a commit across power loss. The next sync request deletes messages on the server,
-    // so losing a commit would lose them.
-    try connection.exec("PRAGMA synchronous = FULL; PRAGMA foreign_keys = ON; PRAGMA trusted_schema = OFF");
+    try connection.exec("PRAGMA foreign_keys = ON; PRAGMA trusted_schema = OFF");
     try migrate(connection, &migrations);
     try bindAccount(connection, account);
     return .{ .connection = connection };
