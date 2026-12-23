@@ -69,8 +69,9 @@ pub const Room = struct {
 };
 
 /// Events the server omitted between two batches. Fetch them with `messages.get`,
-/// backward from `to` to `from`.
+/// backward from `to` to `from`. A room seen for the first time has one for its earlier history.
 pub const Gap = struct {
+    /// Empty when the history goes back to the start of the room.
     from: []const u8,
     /// Null when the server sent no `prev_batch`.
     to: ?[]const u8,
@@ -385,12 +386,19 @@ const Stage = struct {
         staged.account_data = try self.own(room_data.items);
         staged.change.account_data = room_data.items;
 
-        if (timeline.limited and known != null and !known.?.isStripped()) {
-            // Copied because the commit frees the token.
-            if (self.store.next_batch) |from| staged.change.gap = .{
-                .from = try self.arena.dupe(u8, from),
-                .to = timeline.prev_batch,
-            };
+        if (timeline.limited) {
+            // Stripped state alone means no event of the room was seen. A room invited again keeps
+            // its event IDs, and paging it from the start would save old events out of order.
+            const first_seen = if (known) |it| it.isStripped() and it.recent_event_ids.items.len == 0 else true;
+            if (first_seen) {
+                if (timeline.prev_batch) |to| staged.change.gap = .{ .from = "", .to = to };
+            } else if (!known.?.isStripped()) {
+                // Copied because the commit frees the token.
+                if (self.store.next_batch) |from| staged.change.gap = .{
+                    .from = try self.arena.dupe(u8, from),
+                    .to = timeline.prev_batch,
+                };
+            }
         }
 
         var state_writes = try self.keyed(source.events, .state);

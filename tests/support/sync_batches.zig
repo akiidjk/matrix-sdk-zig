@@ -54,7 +54,7 @@ pub fn redaction(comptime id: []const u8, comptime target: []const u8) []const u
 pub const space = joined("s1", "{\"state\":{\"events\":[" ++ create("11") ++ "," ++ child("$c1") ++ "]}}");
 
 pub const initial = joined("s1", "{\"summary\":{\"m.heroes\":[\"@b:x\"],\"m.joined_member_count\":2},\"state\":{\"events\":[" ++ name("$n1", "one") ++
-    "]},\"timeline\":{\"limited\":true,\"prev_batch\":\"p0\",\"events\":[" ++ message("$m1") ++ "]},\"unread_notifications\":{\"notification_count\":3}," ++
+    "]},\"timeline\":{\"prev_batch\":\"p0\",\"events\":[" ++ message("$m1") ++ "]},\"unread_notifications\":{\"notification_count\":3}," ++
     "\"account_data\":{\"events\":[{\"type\":\"m.tag\",\"content\":{}}]}}");
 
 fn expectSameEvents(expected: SyncStore.EventMap, actual: SyncStore.EventMap) !void {

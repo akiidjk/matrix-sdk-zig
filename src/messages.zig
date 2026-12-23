@@ -26,7 +26,7 @@ pub const Request = struct {
     /// Nonempty `prev_batch` or `next_batch` token of a sync, or `end` of the previous page.
     from: []const u8,
     dir: Direction,
-    /// Nonempty token at which to stop.
+    /// Token at which to stop. Null or empty, as `from` of a `SyncStore.Gap` can be, means none.
     to: ?[]const u8 = null,
     /// The server returns at most 10 events when null. It can also return fewer than asked.
     limit: ?u32 = null,
@@ -92,7 +92,7 @@ pub const Response = struct {
 };
 
 pub const Failure = union(enum) {
-    /// The room ID is invalid, or a token or the filter is empty. Nothing was sent.
+    /// The room ID is invalid, or `from` or the filter is empty. Nothing was sent.
     invalid_request,
     invalid_base_url,
     insecure_base_url,
@@ -183,7 +183,7 @@ pub fn get(
 
 fn isValid(request: Request) bool {
     _ = identifiers.RoomId.parse(request.room_id) catch return false;
-    for ([_]?[]const u8{ request.from, request.to, request.filter }) |optional| {
+    for ([_]?[]const u8{ request.from, request.filter }) |optional| {
         if (optional) |value| if (value.len == 0) return false;
     }
     return true;
@@ -195,7 +195,7 @@ fn writePath(w: *std.Io.Writer, request: Request) std.Io.Writer.Error!void {
         .forward => "f",
     };
     try w.print("/_matrix/client/v3/rooms/{f}/messages?dir={s}&from={f}", .{ uri.escaped(request.room_id), dir, uri.escaped(request.from) });
-    if (request.to) |to| try w.print("&to={f}", .{uri.escaped(to)});
+    if (request.to) |to| if (to.len != 0) try w.print("&to={f}", .{uri.escaped(to)});
     if (request.limit) |limit| try w.print("&limit={d}", .{limit});
     if (request.filter) |filter| try w.print("&filter={f}", .{uri.escaped(filter)});
 }

@@ -59,7 +59,7 @@ try db.save(allocator, update.changes);
 
 `save` is one transaction, so an interrupted process resumes from the last saved batch. If it fails, retry it or stop, but do not call `next`. Saved to-device messages stay in `db.toDevice` until `db.deleteToDevice`. Read history with `db.timeline`.
 
-`db.gaps` lists ranges that sync skipped. Fetch each one backward and save it, until `fillGap` reports `closed`:
+`db.gaps` lists ranges that sync skipped, including the history before the first sync of a room. Fetch a gap backward and save it, until `fillGap` reports `closed`:
 
 ```zig
 var outcome = try matrix.messages.get(&http, allocator, &session, .{

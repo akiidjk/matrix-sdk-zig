@@ -166,9 +166,9 @@ pub fn verify(io: std.Io, allocator: std.mem.Allocator, path: []const u8) !u64 {
     }
     var gaps = try db.gaps(allocator, "!r");
     defer gaps.deinit();
-    // The first batch creates the room, so it has no gap.
-    if (gaps.items.len != n - 1) return error.PartialBatch;
-    for (gaps.items, 1..) |gap, batch| try expect(try std.fmt.bufPrint(&buf, "{d}", .{batch}), gap.from);
+    // The first batch creates the room, so its gap goes back to the start of the room.
+    if (gaps.items.len != n) return error.PartialBatch;
+    for (gaps.items, 0..) |gap, batch| try expect(if (batch == 0) "" else try std.fmt.bufPrint(&buf, "{d}", .{batch}), gap.from);
     return n;
 }
 

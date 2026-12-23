@@ -37,6 +37,49 @@ test "an initial batch creates rooms without reporting a gap" {
     try std.testing.expectEqual(1, applied.changes.rooms[0].timeline.len);
 }
 
+test "a room seen first with a limited timeline reports a gap back to its start" {
+    var store = SyncStore.init(std.testing.allocator);
+    defer store.deinit();
+    const truncated = "{\"timeline\":{\"limited\":true,\"prev_batch\":\"p0\",\"events\":[" ++ comptime message("$m5") ++ "]}}";
+    {
+        var applied = try apply(&store, null, comptime joined("s1", truncated));
+        defer applied.deinit();
+        const gap = applied.changes.rooms[0].gap.?;
+        try std.testing.expectEqualStrings("", gap.from);
+        try std.testing.expectEqualStrings("p0", gap.to.?);
+    }
+    // A room that appears in a later batch has history from before the checkpoint too.
+    var applied = try apply(&store, "s1", "{\"next_batch\":\"s2\",\"rooms\":{\"join\":{\"!new\":" ++ truncated ++ "}}}");
+    defer applied.deinit();
+    const gap = applied.changes.rooms[0].gap.?;
+    try std.testing.expectEqualStrings("", gap.from);
+    try std.testing.expectEqualStrings("p0", gap.to.?);
+}
+
+test "a room seen first without a token or a limit reports no gap" {
+    for ([_][]const u8{
+        comptime joined("s1", "{\"timeline\":{\"limited\":true,\"events\":[]}}"),
+        comptime joined("s1", "{\"timeline\":{\"prev_batch\":\"p0\",\"events\":[]}}"),
+    }) |body| {
+        var store = SyncStore.init(std.testing.allocator);
+        defer store.deinit();
+        var applied = try apply(&store, null, body);
+        defer applied.deinit();
+        try std.testing.expect(applied.changes.rooms[0].gap == null);
+    }
+}
+
+test "a room invited again after its history was seen reports no gap" {
+    var store = SyncStore.init(std.testing.allocator);
+    defer store.deinit();
+    try step(&store, null, initial);
+    try step(&store, "s1", "{\"next_batch\":\"s2\",\"rooms\":{\"invite\":{\"!r\":{\"invite_state\":{\"events\":[]}}}}}");
+    var applied = try apply(&store, "s2", comptime joined("s3", "{\"timeline\":{\"limited\":true,\"prev_batch\":\"p\",\"events\":[]}}"));
+    defer applied.deinit();
+    // Paging back to the start would save unseen old events after the ones already seen.
+    try std.testing.expect(applied.changes.rooms[0].gap == null);
+}
+
 test "incremental state comes from state then timeline" {
     var store = SyncStore.init(std.testing.allocator);
     defer store.deinit();
@@ -120,8 +163,9 @@ test "stripped state never mixes with real room state" {
 
     var applied = try apply(&store, "s1", joined("s2", "{\"timeline\":{\"limited\":true,\"prev_batch\":\"p\",\"events\":[]},\"state\":{\"events\":[" ++ name("$n", "real") ++ "]}}"));
     defer applied.deinit();
-    // The room history starts here, so nothing was missed.
-    try std.testing.expect(applied.changes.rooms[0].gap == null);
+    // Only a preview was known, so the whole history before the join is still missing.
+    try std.testing.expectEqualStrings("", applied.changes.rooms[0].gap.?.from);
+    try std.testing.expectEqualStrings("p", applied.changes.rooms[0].gap.?.to.?);
     try expectName(&store, "real");
     try std.testing.expect(store.room("!r").?.stateEvent("m.room.topic", "") == null);
 
