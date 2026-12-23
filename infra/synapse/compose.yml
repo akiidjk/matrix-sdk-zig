@@ -1,6 +1,9 @@
 services:
   database:
     image: postgres:18.6@sha256:e3d24f6906d0760bf4da0dae872415391ededefad23fd471c47dc53b0ddf3c42
+    logging: &logging
+      driver: json-file
+      options: {max-size: 10m, max-file: "3"}
     environment:
       POSTGRES_USER: synapse
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set a disposable database password}
@@ -14,6 +17,7 @@ services:
       retries: 30
   synapse:
     image: matrixdotorg/synapse:v1.167.0@sha256:e2fe2a5087ace65923dee10611996212f56219bccc56888e3585b95426dd0044
+    logging: *logging
     depends_on:
       database:
         condition: service_healthy
@@ -41,7 +45,7 @@ services:
         chown 991:991 /data /data/homeserver.yaml
         exec gosu 991:991 python -m synapse.app.homeserver -c /data/homeserver.yaml
     ports:
-      - "127.0.0.1::8008"
+      - "127.0.0.1:${SYNAPSE_PORT:-}:8008"
     healthcheck:
       test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8008/_matrix/client/versions"]
       interval: 2s
