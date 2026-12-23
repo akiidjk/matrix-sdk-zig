@@ -43,7 +43,7 @@ fn handle(io: std.Io, target: []const u8, w: *std.Io.Writer, state: *TestServer)
     if (std.mem.startsWith(u8, target, "/long-id")) return TestServer.replyJson(w, "200 OK", "{\"event_id\":\"$" ++ @as([200]u8, @splat('x')) ++ "\"}");
     if (std.mem.startsWith(u8, target, "/drop")) return false;
     if (std.mem.startsWith(u8, target, "/redirect")) return redirect(w);
-    if (std.mem.startsWith(u8, target, "/slow")) try io.sleep(.fromMilliseconds(300), .awake);
+    if (std.mem.startsWith(u8, target, "/slow")) try io.sleep(.fromMilliseconds(600), .awake);
     if (std.mem.startsWith(u8, target, "/stall")) {
         state.stall();
         return false;
@@ -65,7 +65,7 @@ fn handleCheck(io: std.Io, target: []const u8, w: *std.Io.Writer, state: *TestSe
     if (std.mem.startsWith(u8, target, "/check-gateway")) return TestServer.replyJson(w, "502 Bad Gateway", "oops");
     if (std.mem.startsWith(u8, target, "/check-redirect")) return redirect(w);
     if (std.mem.startsWith(u8, target, "/check-drop")) return false;
-    if (std.mem.startsWith(u8, target, "/slow")) try io.sleep(.fromMilliseconds(100), .awake);
+    if (std.mem.startsWith(u8, target, "/slow")) try io.sleep(.fromMilliseconds(400), .awake);
     if (std.mem.startsWith(u8, target, "/check-stall")) state.stall();
     return TestServer.replyJson(w, "404 Not Found", not_found);
 }
@@ -377,10 +377,10 @@ test "the check and the send share one deadline" {
     var fixture: Fixture = undefined;
     try fixture.init();
     defer fixture.deinit();
-    // The check takes 100 ms and the send 300 ms, so each alone would fit.
+    // The check takes 400 ms and the send 600 ms, so each alone would fit. A busy machine can run the timer late.
     try fixture.usePath("/slow");
     var outcome = try fixture.client.sendText(allocator, message, .{
-        .timeout = .{ .duration = .{ .raw = .fromMilliseconds(350), .clock = .awake } },
+        .timeout = .{ .duration = .{ .raw = .fromMilliseconds(700), .clock = .awake } },
     });
     defer outcome.deinit(allocator);
     try std.testing.expectEqual(.timeout, outcome.failed.transport);

@@ -1,6 +1,6 @@
 # Release Procedure
 
-`matrix-sdk-zig` is a Zig library package consumed via `build.zig.zon` / `zig fetch`. Releases are automated with GoReleaser and GitHub Actions (`.github/workflows/release.yml`), publishing the source tarball, `checksums.txt`, changelog, and `zig fetch --save` snippet.
+`matrix-sdk-zig` is a Zig library package consumed via `build.zig.zon` / `zig fetch`. Releases are automated with GoReleaser and GitHub Actions (`.github/workflows/release.yml`), publishing the source tarball, `checksums.txt`, changelog, and `zig fetch --save` snippet. The release notes are the section of that version in `CHANGELOG.md`.
 
 ## Prerequisites
 
