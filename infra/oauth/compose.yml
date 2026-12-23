@@ -1,0 +1,19 @@
+# Extends infra/synapse/compose.yml with Matrix Authentication Service, which then owns every login.
+services:
+  synapse:
+    environment:
+      MAS_SECRET: ${MAS_SECRET:?Set a disposable shared secret}
+  mas:
+    image: ghcr.io/element-hq/matrix-authentication-service:1.31.1@sha256:35d46757d2f2848c648c497ad0ad1a3bbb34e21034d6fd49a8e75046e63c6255
+    # Reads a configuration that only the caller can read.
+    user: ${MAS_USER:?Set the user and group of the caller}
+    depends_on:
+      database:
+        condition: service_healthy
+    environment:
+      MAS_CONFIG: /config/generated.yaml:/config/overrides.yaml
+    volumes:
+      - ${MAS_CONFIG_DIR:?Set the directory of the configuration}:/config:ro
+    command: [server]
+    ports:
+      - "127.0.0.1:${MAS_PORT:?Set the port of the public URL}:8080"

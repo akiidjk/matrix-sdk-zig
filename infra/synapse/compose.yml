@@ -38,6 +38,12 @@ services:
         config["database"]["args"]["password"] = os.environ["POSTGRES_PASSWORD"]
         config["registration_shared_secret"] = secrets.token_hex(32)
         config["macaroon_secret_key"] = secrets.token_hex(32)
+        # Set by infra/oauth/compose.yml.
+        if "MAS_SECRET" in os.environ:
+            config["matrix_authentication_service"] = {
+                "enabled": True, "endpoint": "http://mas:8080/", "secret": os.environ["MAS_SECRET"],
+            }
+            config["password_config"] = {"enabled": False}
         with open("/data/homeserver.yaml", "x") as output:
             yaml.safe_dump(config, output)
         PY
