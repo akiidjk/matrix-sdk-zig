@@ -975,7 +975,6 @@ test "synapse probe requires password login for alice and 403 M_FORBIDDEN for a 
 
 test "synapse probe enforces bounded timeout across versions, login flows and whoami" {
     const io = std.testing.io;
-    const allocator = std.testing.allocator;
 
     const handler = struct {
         fn handle(_: std.Io, target: []const u8, w: *std.Io.Writer, state: *TestServer) !bool {
@@ -1027,49 +1026,31 @@ test "synapse probe enforces bounded timeout across versions, login flows and wh
     try server.start(io, handler);
     defer server.deinit();
 
-    var url_buf: [128]u8 = undefined;
-    const short_timeout: ProbeOptions = .{
-        .timeout = .{ .duration = .{ .raw = .fromMilliseconds(500), .clock = .awake } },
-    };
-
-    try std.testing.expectError(
-        error.Timeout,
-        probeHomeserver(allocator, io, try server.url(&url_buf, "/stall-versions"), test_password, short_timeout),
-    );
-    try server.releaseStall();
-
-    try std.testing.expectError(
-        error.Timeout,
-        probeHomeserver(allocator, io, try server.url(&url_buf, "/stall-metadata"), test_password, short_timeout),
-    );
-    try server.releaseStall();
-
-    try std.testing.expectError(
-        error.Timeout,
-        probeHomeserver(allocator, io, try server.url(&url_buf, "/stall-login"), test_password, short_timeout),
-    );
-    try server.releaseStall();
-
-    try std.testing.expectError(
-        error.Timeout,
-        probeHomeserver(allocator, io, try server.url(&url_buf, "/stall-refresh"), test_password, short_timeout),
-    );
-    try server.releaseStall();
-
-    try std.testing.expectError(
-        error.Timeout,
-        probeHomeserver(allocator, io, try server.url(&url_buf, "/stall-whoami"), test_password, short_timeout),
-    );
-    try server.releaseStall();
-
+    for ([_][]const u8{ "/stall-versions", "/stall-metadata", "/stall-login", "/stall-refresh", "/stall-whoami" }) |path| {
+        try expectStallTimeout(&server, path, 500);
+    }
     // The deadline covers the whole probe, and a slow machine needs a while to get as far as the logout.
-    try std.testing.expectError(
-        error.Timeout,
-        probeHomeserver(allocator, io, try server.url(&url_buf, "/stall-logout"), test_password, .{
-            .timeout = .{ .duration = .{ .raw = .fromSeconds(3), .clock = .awake } },
-        }),
-    );
-    try server.releaseStall();
+    try expectStallTimeout(&server, "/stall-logout", 3000);
+}
+
+/// The probe has one deadline for all its requests, so a slow machine can spend it before the request
+/// that stalls. Retries with a longer one until the timeout comes from the stalled endpoint.
+fn expectStallTimeout(server: *TestServer, path: []const u8, first_ms: u32) !void {
+    const io = std.testing.io;
+    var url_buf: [128]u8 = undefined;
+    const url = try server.url(&url_buf, path);
+    var ms = first_ms;
+    while (ms <= 16_000) : (ms *= 2) {
+        try std.testing.expectError(error.Timeout, probeHomeserver(std.testing.allocator, io, url, test_password, .{
+            .timeout = .{ .duration = .{ .raw = .fromMilliseconds(ms), .clock = .awake } },
+        }));
+        server.stall_entered.waitTimeout(io, .{ .duration = .{ .raw = .fromSeconds(2), .clock = .awake } }) catch |err| switch (err) {
+            error.Timeout => continue,
+            error.Canceled => return err,
+        };
+        return server.releaseStall();
+    }
+    return error.StallNeverReached;
 }
 
 test "synapse probe verifies refresh, authenticated whoami, logout and post-logout token revocation" {
