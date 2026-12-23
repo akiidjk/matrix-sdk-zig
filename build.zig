@@ -147,6 +147,18 @@ pub fn build(b: *std.Build) void {
             integration.addArtifactArg(exe);
         }
         b.step("test-integration", "Check disposable Synapse and PostgreSQL").dependOn(&integration.step);
+
+        const oauth_exe = b.addExecutable(.{ .name = "synapse-oauth", .root_module = b.createModule(.{
+            .root_source_file = b.path("tests/synapse_oauth.zig"),
+            .target = target,
+            .optimize = optimize,
+            .imports = both,
+        }) });
+        check.dependOn(&oauth_exe.step);
+        const oauth = b.addSystemCommand(&.{"sh"});
+        oauth.addFileArg(b.path("infra/oauth/check.sh"));
+        oauth.addArtifactArg(oauth_exe);
+        b.step("test-oauth", "Sign in at a disposable Matrix Authentication Service").dependOn(&oauth.step);
     };
 
     const live_step = b.step("test-live", "Run the Synapse probes against a real server with two disposable accounts");
