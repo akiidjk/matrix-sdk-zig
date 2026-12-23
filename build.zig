@@ -109,6 +109,17 @@ pub fn build(b: *std.Build) void {
         test_step.dependOn(&run_crash.step);
         test_sqlite.dependOn(&run_crash.step);
 
+        const power_loss = b.addTest(.{ .use_llvm = use_llvm, .root_module = b.createModule(.{
+            .root_source_file = b.path("tests/sqlite_power_loss.zig"),
+            .target = target,
+            .optimize = optimize,
+            .imports = both,
+        }) });
+        check.dependOn(&power_loss.step);
+        const run_power_loss = b.addRunArtifact(power_loss);
+        test_step.dependOn(&run_power_loss.step);
+        test_sqlite.dependOn(&run_power_loss.step);
+
         const core_bench = b.addExecutable(.{ .name = "bench", .root_module = b.createModule(.{
             .root_source_file = b.path("bench/main.zig"),
             .target = target,

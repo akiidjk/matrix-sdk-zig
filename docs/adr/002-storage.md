@@ -9,3 +9,7 @@ The separate `matrix_sqlite` module implements this for SQLite. Applications opt
 The dependency is the official amalgamation, SQLite 3.55.0, in the public domain, fetched from sqlite.org and pinned by package hash. It has no transitive dependencies and needs libc. Zig 0.17.1 compiles it for Linux, macOS and Windows. The bindings are handwritten for the few functions in use. To remove SQLite, delete the `sqlite` directory and its build option. The core does not change.
 
 The database is not encrypted. On POSIX `open` limits it and its journals to their owner and refuses a symlink. The caller supplies a private directory. The database must never hold access tokens, which belong to the caller's secret store. Decide encryption at rest before storing decrypted messages in M7.
+
+For 1.0 the database stays unencrypted. Encrypted events are stored as ciphertext and their keys are in the crypto store, which has a passphrase. Encrypting this file needs another SQLite build and a key from the application, and can become an option later without breaking the API.
+
+A saved batch survives power loss, also on macOS, where `Store` asks SQLite for a full flush. The crypto store of `matrix-sdk-crypto` has no such option there. The next `Store.save` on the same drive flushes it too, and it always follows the received keys. After sending a message, its keys can be lost until then.

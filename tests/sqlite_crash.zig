@@ -1,13 +1,13 @@
 //! Kills a process that saves batches and outbox entries without pause, then checks that the database
-//! reopens at a complete checkpoint with an intact outbox. This covers process death, not power loss.
+//! reopens at a complete checkpoint with an intact outbox. `sqlite_power_loss.zig` covers power loss.
 const std = @import("std");
 const matrix = @import("matrix");
 const Store = @import("matrix_sqlite").Store;
 
-const account: Store.Account = .{ .user_id = "@alice:example.org", .device_id = "SYNTHDEV" };
+pub const account: Store.Account = .{ .user_id = "@alice:example.org", .device_id = "SYNTHDEV" };
 const events_per_batch = 50;
 /// Takes about as long as saving a batch, so kills land in both.
-const entries_per_round = 4;
+pub const entries_per_round = 4;
 const rounds = 12;
 
 /// Without arguments beyond its own path this is the parent. The child also receives a database path.
@@ -35,22 +35,27 @@ fn child(io: std.Io, allocator: std.mem.Allocator, path: []const u8) !void {
     if (entries > 0) settleOutbox(&db, entries) catch |err| if (err != error.InvalidTransition) return err;
     const stdout = std.Io.File.stdout();
     while (true) {
-        for (0..entries_per_round) |_| {
-            entries += 1;
-            var buf: [2][32]u8 = undefined;
-            const position = try db.enqueueOutbox(outboxMessage(&buf, entries));
-            if (position != entries) return error.UnexpectedPosition;
-            try settleOutbox(&db, entries);
-        }
-        const body = try writeBatch(allocator, try checkpoint(store) + 1);
-        defer allocator.free(body);
-        const doc = try matrix.sync.parseBatch(allocator, body);
-        defer doc.deinit();
-        var changes = try store.apply(store.next_batch, &doc.value);
-        defer changes.deinit();
-        try db.save(allocator, changes);
+        try saveRound(allocator, &db, &store, &entries);
         try stdout.writeStreamingAll(io, ".");
     }
+}
+
+/// Settles outbox entries, starting after `entries`, and saves the next batch.
+pub fn saveRound(allocator: std.mem.Allocator, db: *Store, store: *matrix.SyncStore, entries: *u64) !void {
+    for (0..entries_per_round) |_| {
+        entries.* += 1;
+        var buf: [2][32]u8 = undefined;
+        const position = try db.enqueueOutbox(outboxMessage(&buf, entries.*));
+        if (position != entries.*) return error.UnexpectedPosition;
+        try settleOutbox(db, entries.*);
+    }
+    const body = try writeBatch(allocator, try checkpoint(store.*) + 1);
+    defer allocator.free(body);
+    const doc = try matrix.sync.parseBatch(allocator, body);
+    defer doc.deinit();
+    var changes = try store.apply(store.next_batch, &doc.value);
+    defer changes.deinit();
+    try db.save(allocator, changes);
 }
 
 /// Entry `n` has position `n`.
@@ -129,15 +134,15 @@ fn parent(io: std.Io, allocator: std.mem.Allocator, self_path: []const u8) !void
     }
 }
 
-/// Returns the checkpoint after checking that every table agrees with it.
-fn verify(io: std.Io, allocator: std.mem.Allocator, path: []const u8) !u64 {
+/// Returns the checkpoint after checking that every table agrees with it. 0 means nothing was saved.
+pub fn verify(io: std.Io, allocator: std.mem.Allocator, path: []const u8) !u64 {
     var db = try Store.open(io, allocator, path, account);
     defer db.close();
     var store = try db.load(allocator);
     defer store.deinit();
     const n = try checkpoint(store);
 
-    const room = store.room("!r") orelse return error.PartialBatch;
+    const room = store.room("!r") orelse return if (store.next_batch == null) 0 else error.PartialBatch;
     if (room.notification_count != n) return error.PartialBatch;
     var buf: [64]u8 = undefined;
     const global = try std.fmt.bufPrint(&buf, "{{\"type\":\"n\",\"content\":{{\"n\":{d}}}}}", .{n});
@@ -168,7 +173,7 @@ fn verify(io: std.Io, allocator: std.mem.Allocator, path: []const u8) !u64 {
 }
 
 /// Returns the number of settled entries after checking every entry. Only the last one can be pending.
-fn verifyOutbox(io: std.Io, allocator: std.mem.Allocator, path: []const u8) !u64 {
+pub fn verifyOutbox(io: std.Io, allocator: std.mem.Allocator, path: []const u8) !u64 {
     var db = try Store.open(io, allocator, path, account);
     defer db.close();
     var queue = try db.loadOutbox(allocator);
