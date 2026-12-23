@@ -40,7 +40,7 @@
 Add the SDK to a project that uses Zig 0.17:
 
 ```sh
-zig fetch --save https://github.com/akiidjk/matrix-sdk-zig/archive/refs/tags/v1.0.0.tar.gz
+zig fetch --save https://github.com/akiidjk/matrix-sdk-zig/archive/refs/tags/v1.1.0.tar.gz
 ```
 
 Import it in `build.zig`:
