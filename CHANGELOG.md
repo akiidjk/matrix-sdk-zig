@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## [v1.1.0] - 2026-12-23
+
 Additions:
 
 - Add `SyncClient.sendEvent` and `matrix.send.sendEvent` to send an unencrypted message event of any type, such as a reaction, an edit, a reply or a thread message. It refuses encrypted rooms like `sendText`.
