@@ -1,6 +1,8 @@
 # Security
 
-This project is pre-release. No version has received a security audit. Use synthetic data for testing.
+Version 1.0 had two internal security reviews. No independent party has audited the SDK. The encryption itself comes from the Matrix Rust SDK. Take this into account before you trust it with sensitive conversations.
+
+Security fixes go to the latest 1.x release only.
 
 Report vulnerabilities via [GitHub private reporting](https://github.com/akiidjk/matrix-sdk-zig/security/advisories/new) instead of a public issue. Include affected revision, impact and a minimal sanitized reproduction.
 

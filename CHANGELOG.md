@@ -2,7 +2,11 @@
 
 ## Unreleased
 
-Breaking changes from the 1.0 API review:
+## [v1.0.0] - 2026-12-23
+
+First stable release. The public API follows [SemVer](docs/features.md#compatibility) from here on. No independent party has audited the security of the SDK.
+
+Breaking changes since v0.5.0-rc.1:
 
 - Add `matrix.errors` with the only definitions of `MatrixHttpError`, `HttpStatus` and `TransportFailure`. Replace the names of `auth`, `oauth`, `discovery`, `send` and `matrix_crypto.endpoints` with it.
 - Every `http_status` failure is now an `errors.HttpStatus`. Replace `status` with `status.status` in `auth`, `oauth`, `discovery`, `sync` and `messages`. Call `deinit` on a `discovery.PromptReason` or `discovery.ErrorReason` that you take out of its outcome.
@@ -32,8 +36,8 @@ Fixes:
 - Security: `matrix_crypto.Client` no longer sends a verification event as plaintext to a room whose keys it holds when the homeserver denies the encryption. It fails with `not_encrypted`. Add `matrix_crypto.Machine.hasRoomKeys`.
 - Security: `matrix_sqlite.Store.open` limits an existing database and its journals to their owner on POSIX. It refuses a symlink with `error.CannotOpen`; pass the path of the file instead.
 - Security: a response can no longer take a hundred times its size in memory. A homeserver could fill a `sync`, `search`, `spaces`, `directory` or other JSON response with tiny entries: 4 MiB took 400 MiB. A decoded response now gets 16 MiB plus 16 times its size, at most 144 MiB, and is an `invalid_response` beyond that. `matrix.parseJson` fails with `error.ValueTooLong`.
-- `matrix_sqlite.Store` keeps a saved batch across power loss on macOS too. SQLite left it in the cache of the drive, although the server had already deleted the to-device messages. A save takes longer there.
 - Security: `matrix_crypto.Client.processSyncChanges` refuses more than 65,536 to-device events with `error.InvalidArgument`. The crypto backend aborts the process when it runs out of memory, which 8 MiB of tiny events could cause on a device with little memory.
+- `matrix_sqlite.Store` keeps a saved batch across power loss on macOS too. SQLite left it in the cache of the drive, although the server had already deleted the to-device messages. A save takes longer there.
 - Failures of `sync`, `SyncClient.next`, `messages`, `auth`, `oauth` and `discovery` keep the HTTP `Retry-After` header, which was dropped.
 - A response with a mismatched bracket in a list of events, such as `{"next_batch":"s","to_device":{"events":[1}}`, is an `invalid_response`. It aborted the process in `sync`, `messages`, `search` and `spaces.hierarchy`, so a hostile or broken homeserver could stop the application.
 - `matrix.push_rules.roomContext` no longer keeps every decoded member event of a room without a member count in its summary. For 10,000 members it held 55 MB.

@@ -2,7 +2,7 @@
 
 A general-purpose Zig SDK for the [Matrix Client-Server API](https://spec.matrix.org/latest/client-server-api/). Apache-2.0.
 
-**Prerelease.** Every API is experimental and can change before 1.0, and no version has received a [security audit](SECURITY.md). Milestones M0 to M11 of the [roadmap](docs/roadmap.md) are implemented:
+The public API is stable and follows [SemVer](docs/features.md#compatibility). No independent party has [audited its security](SECURITY.md). The SDK has three modules:
 
 - `matrix`: discovery, login, OAuth 2.0 protocol steps, sync, rooms, messages, media, relations, Spaces, the room directory, permissions, search, push rules, notification history and call signaling.
 - `matrix_sqlite` (optional): saves an account and its outbox, and resumes them after a restart.
@@ -24,7 +24,7 @@ zig build test-integration  # optional locally on Linux, needs Docker Compose, s
 Add a [released version](https://github.com/akiidjk/matrix-sdk-zig/releases) to your project:
 
 ```sh
-zig fetch --save https://github.com/akiidjk/matrix-sdk-zig/archive/refs/tags/v0.5.0-rc.1.tar.gz
+zig fetch --save https://github.com/akiidjk/matrix-sdk-zig/archive/refs/tags/v1.0.0.tar.gz
 ```
 
 The package is named `matrix_sdk`. In a consumer's build function, given a dependency of that name and a root module called `app`, expose the public module with
