@@ -368,7 +368,7 @@ test "load cleans up after every allocation failure" {
     defer db.close();
     for (messages) |message| _ = try db.enqueueOutbox(message);
     try db.markOutboxSent("t1", "$event");
-    try std.testing.checkAllAllocationFailures(allocator, struct {
+    const loadAll = struct {
         fn run(failing: std.mem.Allocator, target: *Store) !void {
             var store = try target.load(failing);
             store.deinit();
@@ -379,7 +379,22 @@ test "load cleans up after every allocation failure" {
             var entries = try target.outbox(failing);
             entries.deinit();
         }
-    }.run, .{&db});
+    }.run;
+    // Manual sweep: `checkAllAllocationFailures` trips NondeterministicMemoryUsage on Zig 0.17.0
+    // when JSON parsing uses arenas.
+    var fail_index: usize = 0;
+    while (true) : (fail_index += 1) {
+        var failing = std.testing.FailingAllocator.init(allocator, .{ .fail_index = fail_index, .resize_fail_index = 0 });
+        const result = loadAll(failing.allocator(), &db);
+        try std.testing.expectEqual(failing.allocated_bytes, failing.freed_bytes);
+        try std.testing.expectEqual(failing.allocations, failing.deallocations);
+        if (result) |_| {
+            try std.testing.expect(!failing.has_induced_failure);
+            break;
+        } else |err| try std.testing.expectEqual(error.OutOfMemory, err);
+        try std.testing.expect(failing.has_induced_failure);
+    }
+    try std.testing.expect(fail_index > 0);
 }
 
 const messages = [_]matrix.send.TextMessage{
