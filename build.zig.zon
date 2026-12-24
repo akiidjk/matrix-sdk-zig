@@ -1,6 +1,6 @@
 .{
     .name = .matrix_sdk,
-    .version = "1.1.1",
+    .version = "1.2.0",
     .dependencies = .{
         .sqlite = .{
             .url = "https://sqlite.org/2026/sqlite-amalgamation-3550000.zip",

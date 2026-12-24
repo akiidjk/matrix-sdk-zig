@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## [v1.2.0] - 2026-12-24
+
 Additions:
 
 - Send HTML with `formatted_body` and notify users with `mentions`, two optional fields of `matrix.send.TextMessage`. `sendText`, `sendEncryptedText`, `matrix.Outbox` and the outbox of `matrix_sqlite.Store` support both. Add `matrix.send.Mentions` and `matrix.send.textContentAlloc`.
