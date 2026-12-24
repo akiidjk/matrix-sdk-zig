@@ -223,7 +223,7 @@ defer found.deinit(allocator);
 
 ## Profiles
 
-`matrix.profile` reads the profile of any user and changes your own. Upload an avatar with `matrix.media.upload` first. Servers older than Matrix v1.16 support only the display name and avatar.
+`matrix.profile` reads the profile of any user and changes your own. Upload an avatar with `matrix.media.upload` first. On servers older than Matrix v1.16, only the display name and avatar can be set, and nothing can be deleted.
 
 ```zig
 var changed = try matrix.profile.set(&http, allocator, &session, .{ .display_name = "Alice" }, .{});

@@ -115,12 +115,16 @@ fn expectFailure(expected: std.meta.Tag(profile.Failure), outcome: anytype) !voi
     try std.testing.expectEqual(expected, std.meta.activeTag(owned.failed));
 }
 
+test "isKey follows the namespaced identifier grammar" {
+    for ([_][]const u8{ "displayname", "avatar_url", "m.tz", "org.a-b", "com.my-company.1st_field" }) |good| try std.testing.expect(profile.isKey(good));
+}
+
 test "profile refuses invalid input before connecting" {
     var f: Fixture = undefined;
     try f.init();
     defer f.deinit();
     for ([_][]const u8{ "", "alice:x", "@alice", "@\xff:x" }) |bad| try expectFailure(.invalid_request, try profile.get(&f.client, gpa, &f.session, bad, .{}));
-    for ([_][]const u8{ "", "name", "Org.example", "org.", ".org", "org..a", "org.1a", "org.a-b", "org.a/b", "org.é", "a." ++ @as([254]u8, @splat('b')) }) |bad| {
+    for ([_][]const u8{ "", "name", "Org.example", "org.", ".org", "org..a", "1.org", "org.a/b", "org.é", "a." ++ @as([254]u8, @splat('b')) }) |bad| {
         try std.testing.expect(!profile.isKey(bad));
         try expectFailure(.invalid_request, try profile.delete(&f.client, gpa, &f.session, bad, .{}));
         try expectFailure(.invalid_request, try profile.set(&f.client, gpa, &f.session, .{ .custom = .{ .key = bad, .value = "1" } }, .{}));
@@ -132,6 +136,7 @@ test "profile refuses invalid input before connecting" {
         .{ .custom = .{ .key = "org.example", .value = "1}" } },
         // Its own field says what it holds.
         .{ .custom = .{ .key = "displayname", .value = "1" } },
+        .{ .custom = .{ .key = "m.tz", .value = "1" } },
     }) |bad| try expectFailure(.invalid_request, try profile.set(&f.client, gpa, &f.session, bad, .{}));
     try std.testing.expectEqual(0, f.server.accepted.load(.acquire));
 }

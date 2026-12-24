@@ -33,7 +33,7 @@ pub const Profile = struct {
     avatar_url: ?MxcUri,
     /// `m.tz`, which should be an IANA name such as `Europe/Rome`, but can be anything.
     time_zone: ?[]const u8,
-    /// The whole profile, an object that also has the custom fields.
+    /// The whole profile, an object that also has the custom fields. Numbers are `.number_string`.
     raw: std.json.Value,
 
     pub fn deinit(self: *Profile) void {
@@ -65,7 +65,7 @@ pub const Field = union(enum) {
     time_zone: []const u8,
     /// Needs a server with Matrix v1.16.
     custom: struct {
-        /// Such as `org.example.field`. See `isKey`.
+        /// Such as `org.example.field`. See `isKey`. The fields above are refused here.
         key: []const u8,
         /// Any JSON value, sent unchanged.
         value: []const u8,
@@ -111,7 +111,7 @@ pub fn set(client: *HttpClient, allocator: std.mem.Allocator, session: *const Se
     const valid = switch (field) {
         .avatar_url => true,
         .display_name, .time_zone => |text| std.unicode.utf8ValidateSlice(text),
-        .custom => |custom| isCustomKey(custom.key) and try isJson(allocator, custom.value),
+        .custom => |custom| isKey(custom.key) and !hasOwnField(custom.key) and try isJson(allocator, custom.value),
     };
     if (!valid) return .{ .failed = .invalid_request };
     return change(client, allocator, session, .put, field.key(), Body{ .field = field }, options);
@@ -125,20 +125,18 @@ pub fn delete(client: *HttpClient, allocator: std.mem.Allocator, session: *const
 }
 
 /// Whether a profile can have a field with this name: `displayname`, `avatar_url`, `m.tz` or a custom
-/// one with lowercase words apart from each other by dots, at most 255 bytes long.
+/// one in the common namespaced identifier grammar, such as `org.example.my-field`.
 pub fn isKey(key: []const u8) bool {
-    return std.mem.eql(u8, key, "displayname") or std.mem.eql(u8, key, "avatar_url") or isCustomKey(key);
+    if (std.mem.eql(u8, key, "displayname") or std.mem.eql(u8, key, "avatar_url")) return true;
+    if (key.len == 0 or key.len > 255 or !std.ascii.isLower(key[0])) return false;
+    for (key) |ch| if (!std.ascii.isLower(ch) and !std.ascii.isDigit(ch) and std.mem.findScalar(u8, "-_.", ch) == null) return false;
+    // A name without a namespace belongs to the specification.
+    return key[key.len - 1] != '.' and std.mem.findScalar(u8, key, '.') != null and std.mem.find(u8, key, "..") == null;
 }
 
-fn isCustomKey(key: []const u8) bool {
-    if (key.len > 255) return false;
-    var count: usize = 0;
-    var parts = std.mem.splitScalar(u8, key, '.');
-    while (parts.next()) |part| : (count += 1) {
-        if (part.len == 0 or !std.ascii.isLower(part[0])) return false;
-        for (part) |ch| if (!std.ascii.isLower(ch) and !std.ascii.isDigit(ch) and ch != '_') return false;
-    }
-    return count > 1;
+fn hasOwnField(key: []const u8) bool {
+    for ([_][]const u8{ "displayname", "avatar_url", "m.tz" }) |known| if (std.mem.eql(u8, key, known)) return true;
+    return false;
 }
 
 fn isJson(allocator: std.mem.Allocator, bytes: []const u8) error{OutOfMemory}!bool {
