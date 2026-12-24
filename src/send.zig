@@ -11,6 +11,7 @@ const secret = @import("secret.zig");
 const SyncClient = @import("SyncClient.zig");
 const errors = @import("errors.zig");
 const uri = @import("uri.zig");
+const UserId = @import("UserId.zig");
 
 pub const default_max_body_bytes: usize = 64 * 1024;
 
@@ -26,6 +27,33 @@ pub const TextMessage = struct {
     msgtype: MessageType = .text,
     /// UTF-8.
     body: []const u8,
+    /// UTF-8 HTML, sent as `org.matrix.custom.html`. The SDK does not check or escape it. `body`
+    /// must still hold the plain text, for clients that show no HTML.
+    formatted_body: ?[]const u8 = null,
+    /// Null sends no `m.mentions`, so servers search `body` for names instead. An empty value
+    /// says that the message mentions nobody.
+    mentions: ?Mentions = null,
+};
+
+/// The users to notify, as `m.mentions`. Slices are borrowed for the duration of the call.
+pub const Mentions = struct {
+    /// Each passes `UserId.parseHistorical`.
+    user_ids: []const []const u8 = &.{},
+    /// Mentions the whole room, if the sender has the power level for it.
+    room: bool = false,
+
+    pub fn jsonStringify(self: Mentions, w: *std.json.Stringify) std.json.Stringify.Error!void {
+        try w.beginObject();
+        if (self.user_ids.len != 0) {
+            try w.objectField("user_ids");
+            try w.write(self.user_ids);
+        }
+        if (self.room) {
+            try w.objectField("room");
+            try w.write(true);
+        }
+        try w.endObject();
+    }
 };
 
 /// Slices are borrowed for the duration of the call.
@@ -163,12 +191,23 @@ pub fn sendText(
     options: Options,
 ) Error!Outcome {
     if (!isValid(message)) return .{ .failed = .invalid_request };
-    const msgtype = switch (message.msgtype) {
-        inline else => |kind| "m." ++ @tagName(kind),
-    };
-    const content = try std.json.Stringify.valueAlloc(allocator, .{ .msgtype = msgtype, .body = message.body }, .{});
+    const content = try textContentAlloc(allocator, message);
     defer allocator.free(content);
     return sendContent(client, allocator, message_path, message.room_id, message.transaction_id, content, options);
+}
+
+/// Encodes the JSON content of the `m.room.message` event. Does not validate `message`.
+/// Caller owns the returned bytes.
+pub fn textContentAlloc(allocator: std.mem.Allocator, message: TextMessage) error{OutOfMemory}![]u8 {
+    return std.json.Stringify.valueAlloc(allocator, .{
+        .msgtype = switch (message.msgtype) {
+            inline else => |kind| "m." ++ @tagName(kind),
+        },
+        .body = message.body,
+        .format = if (message.formatted_body == null) null else @as(?[]const u8, "org.matrix.custom.html"),
+        .formatted_body = message.formatted_body,
+        .@"m.mentions" = message.mentions,
+    }, .{ .emit_null_optional_fields = false });
 }
 
 /// Sends one unencrypted media message, such as `m.image`, that refers to media uploaded with
@@ -350,6 +389,10 @@ pub fn isValid(message: TextMessage) bool {
     if (id.len == 0 or std.mem.findScalar(u8, id, 0) != null or !std.unicode.utf8ValidateSlice(id)) return false;
     // Proxies remove dot segments, even percent-encoded ones, which would change the endpoint.
     if (std.mem.eql(u8, id, ".") or std.mem.eql(u8, id, "..")) return false;
+    if (message.formatted_body) |html| if (!std.unicode.utf8ValidateSlice(html)) return false;
+    if (message.mentions) |mentions| for (mentions.user_ids) |user| {
+        _ = UserId.parseHistorical(user) catch return false;
+    };
     return std.unicode.utf8ValidateSlice(message.body);
 }
 

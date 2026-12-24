@@ -383,10 +383,10 @@ test "load cleans up after every allocation failure" {
 }
 
 const messages = [_]matrix.send.TextMessage{
-    .{ .room_id = "!a:example.org", .transaction_id = "t1", .msgtype = .text, .body = "héllo \u{1F600}" },
+    .{ .room_id = "!a:example.org", .transaction_id = "t1", .msgtype = .text, .body = "héllo \u{1F600}", .formatted_body = "<b>héllo</b>", .mentions = .{ .user_ids = &.{ "@a\"b:example.org", "@c:example.org" }, .room = true } },
     .{ .room_id = "!b:example.org", .transaction_id = "\u{e9}/ ?", .msgtype = .notice, .body = "nul \x00, \r\n and \u{feff}" },
     .{ .room_id = "!a:example.org", .transaction_id = "t3", .msgtype = .emote, .body = "" },
-    .{ .room_id = "!a:example.org", .transaction_id = "t4", .body = "'; DROP TABLE outbox; --" },
+    .{ .room_id = "!a:example.org", .transaction_id = "t4", .body = "'; DROP TABLE outbox; --", .mentions = .{} },
 };
 
 fn messageEntry(index: usize, status: matrix.Outbox.Status, event_id: ?[]const u8) matrix.Outbox.Entry {
@@ -397,6 +397,8 @@ fn messageEntry(index: usize, status: matrix.Outbox.Status, event_id: ?[]const u
         .transaction_id = message.transaction_id,
         .msgtype = message.msgtype,
         .body = message.body,
+        .formatted_body = message.formatted_body,
+        .mentions = message.mentions,
         .status = status,
         .event_id = event_id,
     };

@@ -1033,9 +1033,14 @@ test "CryptoOutbox and replay clean up on every allocation failure including ret
                 .transaction_id = "oom-1",
                 .msgtype = .emote,
                 .body = "hello \"oom\"",
+                .formatted_body = "<b>hello</b>",
+                .mentions = .{ .room = true },
             };
             const json = try CryptoOutbox.encodeMessageContent(alloc, msg);
-            alloc.free(json);
+            defer alloc.free(json);
+            try std.testing.expectEqualStrings(
+                \\{"msgtype":"m.emote","body":"hello \"oom\"","format":"org.matrix.custom.html","formatted_body":"<b>hello</b>","m.mentions":{"room":true}}
+            , json);
 
             var outbox = matrix.Outbox.init(alloc);
             defer outbox.deinit();

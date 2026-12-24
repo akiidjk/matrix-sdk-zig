@@ -99,6 +99,14 @@ switch (outcome) {
 }
 ```
 
+Set `formatted_body` to send HTML as well. Escape user text yourself, and keep `body` readable as plain text. Set `mentions` to notify users:
+
+```zig
+.body = "Hello Bob",
+.formatted_body = "<strong>Hello</strong> <a href=\"https://matrix.to/#/@bob:example.org\">Bob</a>",
+.mentions = .{ .user_ids = &.{"@bob:example.org"} },
+```
+
 Rooms that `client.store` lists as encrypted or not joined are refused before any request. For other rooms each call first asks the server whether the room is encrypted, and sends nothing if the answer is yes or unclear (`encryption_check`). A room that becomes encrypted between that answer and the send still receives plaintext. `timeout` covers both requests, 30 seconds by default.
 
 After a timeout or connection failure of the send itself (`transport`) the message may have been sent. Repeat the call with the same transaction ID and content, and the server returns the original event ID. How long it remembers transaction IDs depends on the server.

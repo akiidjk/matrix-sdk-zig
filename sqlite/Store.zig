@@ -141,6 +141,10 @@ const migrations = [_][]const u8{
     \\DROP TABLE ranked;
     \\CREATE INDEX gap_position ON gap (position);
     ,
+    // `mentions` is the JSON object of `m.mentions`.
+    \\ALTER TABLE outbox ADD COLUMN formatted_body BLOB;
+    \\ALTER TABLE outbox ADD COLUMN mentions BLOB;
+    ,
 };
 
 /// Opens or creates the database at `path` for `account`. The content is not encrypted and never
@@ -729,13 +733,18 @@ pub fn enqueueOutbox(self: *Store, message: matrix.send.TextMessage) OutboxEnque
     const msgtype: MessageTypeCode = switch (message.msgtype) {
         inline else => |tag| @field(MessageTypeCode, @tagName(tag)),
     };
+    // The C allocator, which SQLite uses too, because this function takes none.
+    const allocator = std.heap.c_allocator;
+    const mentions: ?[]u8 = if (message.mentions) |value| try std.json.Stringify.valueAlloc(allocator, value, .{}) else null;
+    defer if (mentions) |json| allocator.free(json);
     const connection = self.connection;
     try connection.exec("BEGIN IMMEDIATE");
     // Also after a duplicate, which would otherwise use up a position.
     errdefer connection.rollback();
     const position = blk: {
         var insert = try connection.prepare(
-            \\INSERT INTO outbox (transaction_id, room_id, msgtype, body, status) VALUES (?, ?, ?, ?, ?)
+            \\INSERT INTO outbox (transaction_id, room_id, msgtype, body, status, formatted_body, mentions)
+            \\VALUES (?, ?, ?, ?, ?, ?, ?)
             \\ON CONFLICT (transaction_id) DO NOTHING RETURNING id
         );
         defer insert.deinit();
@@ -745,6 +754,8 @@ pub fn enqueueOutbox(self: *Store, message: matrix.send.TextMessage) OutboxEnque
             .{ .int = @backingInt(msgtype) },
             .{ .blob = message.body },
             .{ .int = @backingInt(OutboxStatusCode.pending) },
+            .optional(message.formatted_body),
+            .optional(mentions),
         });
         if (!try insert.step()) return error.DuplicateTransactionId;
         const id = try insert.int(0);
@@ -795,7 +806,7 @@ pub fn deleteOutbox(self: *Store, transaction_id: []const u8) Connection.Error!b
     return deleted;
 }
 
-const select_outbox = "SELECT id, room_id, transaction_id, msgtype, body, status, event_id FROM outbox ";
+const select_outbox = "SELECT id, room_id, transaction_id, msgtype, body, status, event_id, formatted_body, mentions FROM outbox ";
 
 /// All saved entries, oldest first.
 pub fn outbox(self: *Store, allocator: std.mem.Allocator) Connection.Error!List(matrix.Outbox.Entry) {
@@ -818,19 +829,21 @@ fn listOutbox(connection: Connection, allocator: std.mem.Allocator, sql: []const
     try select.bind(values);
     return collect(matrix.Outbox.Entry, allocator, select, struct {
         fn read(arena: std.mem.Allocator, row: Connection.Statement) Connection.Error!matrix.Outbox.Entry {
-            var entry = try readOutboxEntry(row);
+            var entry = try readOutboxEntry(arena, row);
             if (!matrix.Outbox.isValidEntry(entry)) return error.Corrupt;
             entry.room_id = try arena.dupe(u8, entry.room_id);
             entry.transaction_id = try arena.dupe(u8, entry.transaction_id);
             entry.body = try arena.dupe(u8, entry.body);
+            if (entry.formatted_body) |html| entry.formatted_body = try arena.dupe(u8, html);
             if (entry.event_id) |id| entry.event_id = try arena.dupe(u8, id);
             return entry;
         }
     }.read);
 }
 
-/// Borrows from the row of a `select_outbox` query. The entry is not validated.
-fn readOutboxEntry(row: Connection.Statement) Connection.Error!matrix.Outbox.Entry {
+/// Borrows from the row of a `select_outbox` query, except for the mentions, which `arena` owns.
+/// The entry is not validated.
+fn readOutboxEntry(arena: std.mem.Allocator, row: Connection.Statement) Connection.Error!matrix.Outbox.Entry {
     const msgtype = std.enums.fromInt(MessageTypeCode, try row.int(3)) orelse return error.Corrupt;
     const status = std.enums.fromInt(OutboxStatusCode, try row.int(5)) orelse return error.Corrupt;
     return .{
@@ -845,6 +858,14 @@ fn readOutboxEntry(row: Connection.Statement) Connection.Error!matrix.Outbox.Ent
             inline else => |tag| @field(matrix.Outbox.Status, @tagName(tag)),
         },
         .event_id = try row.optionalBlob(6),
+        .formatted_body = try row.optionalBlob(7),
+        .mentions = if (try row.optionalBlob(8)) |json|
+            std.json.parseFromSliceLeaky(matrix.send.Mentions, arena, json, .{ .allocate = .alloc_always }) catch |err| return switch (err) {
+                error.OutOfMemory => error.OutOfMemory,
+                else => error.Corrupt,
+            }
+        else
+            null,
     };
 }
 
@@ -860,7 +881,9 @@ pub fn loadOutbox(self: *Store, allocator: std.mem.Allocator) Connection.Error!m
     errdefer loaded.deinit();
     var select = try connection.prepare(select_outbox ++ "ORDER BY id");
     defer select.deinit();
-    while (try select.step()) loaded.restore(try readOutboxEntry(select)) catch |err| return switch (err) {
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    while (try select.step()) : (_ = arena.reset(.retain_capacity)) loaded.restore(try readOutboxEntry(arena.allocator(), select)) catch |err| return switch (err) {
         error.OutOfMemory => error.OutOfMemory,
         error.InvalidEntry, error.DuplicateTransactionId, error.DuplicatePosition => error.Corrupt,
     };
@@ -937,6 +960,8 @@ test "version 2 adds the outbox and keeps the sync state" {
     defer events.deinit();
     try std.testing.expectEqual(1, events.items.len);
 
+    // The outbox functions need the columns of version 4.
+    try migrate(store.connection, &migrations);
     try std.testing.expectEqual(1, try store.enqueueOutbox(.{ .room_id = "!r", .transaction_id = "t", .body = "b" }));
     try store.markOutboxSent("t", "$2");
     var outbox_entries = try store.outbox(allocator);
@@ -945,6 +970,30 @@ test "version 2 adds the outbox and keeps the sync state" {
 
     // An SDK that knows only version 1 refuses the file.
     try std.testing.expectError(error.NewerVersion, migrate(store.connection, version_1));
+}
+
+test "version 4 keeps queued messages and saves formatted ones" {
+    const allocator = std.testing.allocator;
+    var store: Store = .{ .connection = try Connection.open(":memory:", .{}) };
+    defer store.close();
+    try migrate(store.connection, migrations[0..3]);
+    try store.connection.exec("INSERT INTO outbox (transaction_id, room_id, msgtype, body, status) VALUES (CAST('t' AS BLOB), CAST('!r' AS BLOB), 0, CAST('b' AS BLOB), 0)");
+    try migrate(store.connection, &migrations);
+    try std.testing.expectEqual(4, try queryInt(store.connection, "PRAGMA user_version"));
+    _ = try store.enqueueOutbox(.{ .room_id = "!r", .transaction_id = "u", .body = "b", .formatted_body = "<i>b</i>", .mentions = .{ .room = true } });
+    var entries = try store.outbox(allocator);
+    defer entries.deinit();
+    try std.testing.expect(entries.items[0].formatted_body == null and entries.items[0].mentions == null);
+    try std.testing.expectEqualStrings("<i>b</i>", entries.items[1].formatted_body.?);
+    try std.testing.expect(entries.items[1].mentions.?.room);
+
+    // A mention that is no list of user IDs was not written by the SDK.
+    for ([_][]const u8{ "X''", "CAST('[]' AS BLOB)", "CAST('{\"user_ids\":[\"x\"]}' AS BLOB)" }) |damaged| {
+        var buf: [128]u8 = undefined;
+        try store.connection.exec(try std.fmt.bufPrintSentinel(&buf, "UPDATE outbox SET mentions = {s} WHERE id = 1", .{damaged}, 0));
+        try std.testing.expectError(error.Corrupt, store.outbox(allocator));
+        try std.testing.expectError(error.Corrupt, store.loadOutbox(allocator));
+    }
 }
 
 test "version 3 makes room in every gap and keeps the order" {
@@ -961,7 +1010,7 @@ test "version 3 makes room in every gap and keeps the order" {
         \\INSERT INTO gap (room, position, from_token, to_token) VALUES
         \\  (1, 3, CAST('a' AS BLOB), CAST('b' AS BLOB)), (1, 3, CAST('c' AS BLOB), NULL), (1, 4, CAST('d' AS BLOB), CAST('e' AS BLOB));
     );
-    try migrate(store.connection, &migrations);
+    try migrate(store.connection, migrations[0..3]);
     try std.testing.expectEqual(3, try queryInt(store.connection, "PRAGMA user_version"));
 
     var gap_list = try store.gaps(allocator, "!r");
@@ -1010,7 +1059,7 @@ test "version 3 accepts sparse positions and keeps every row" {
         \\  (1, 1, CAST('$1' AS BLOB), X'31', 5), (1 << 31, 1, CAST('$2' AS BLOB), X'32', 7), (9223372036854775807, 1, CAST('$3' AS BLOB), X'33', 6);
         \\INSERT INTO gap (room, position, from_token, to_token) VALUES (1, 1, CAST('a' AS BLOB), CAST('b' AS BLOB));
     );
-    _ = try store.enqueueOutbox(.{ .room_id = "!r", .transaction_id = "t", .body = "b" });
+    try store.connection.exec("INSERT INTO outbox (transaction_id, room_id, msgtype, body, status) VALUES (CAST('t' AS BLOB), CAST('!r' AS BLOB), 0, CAST('b' AS BLOB), 0)");
     try migrate(store.connection, &migrations);
 
     var events = try store.timeline(allocator, "!r", null, 10);

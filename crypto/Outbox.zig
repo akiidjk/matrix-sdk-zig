@@ -17,16 +17,10 @@ pub const RetryOptions = struct {
     policy: matrix.RetryPolicy = .default,
 };
 
-/// Encodes `message.msgtype` (`m.text`, `m.notice`, `m.emote`) and `message.body` as the
-/// JSON object content for an encrypted `m.room.message` event. Caller owns the returned bytes.
+/// Encodes the JSON object content for an encrypted `m.room.message` event, as
+/// `matrix.send.textContentAlloc` does. Caller owns the returned bytes.
 pub fn encodeMessageContent(allocator: std.mem.Allocator, message: matrix.send.TextMessage) std.mem.Allocator.Error![]u8 {
-    const msgtype = switch (message.msgtype) {
-        inline else => |kind| "m." ++ @tagName(kind),
-    };
-    return std.json.Stringify.valueAlloc(allocator, .{
-        .msgtype = msgtype,
-        .body = message.body,
-    }, .{});
+    return matrix.send.textContentAlloc(allocator, message);
 }
 
 /// Classifies an `endpoints.Failure` consistently with `matrix.Outbox.classifyFailure`.

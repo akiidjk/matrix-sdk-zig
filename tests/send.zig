@@ -164,6 +164,31 @@ test "sendText checks the room, puts the message content and returns the event I
     }
 }
 
+test "sendText puts a formatted body and mentions" {
+    const allocator = std.testing.allocator;
+    var fixture: Fixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const plain = "{\"msgtype\":\"m.text\",\"body\":\"hi\"";
+    for ([_]struct { ?[]const u8, ?send.Mentions, []const u8 }{
+        .{ "<b>\"hi\"</b>", null, ",\"format\":\"org.matrix.custom.html\",\"formatted_body\":\"<b>\\\"hi\\\"</b>\"}" },
+        .{ null, .{}, ",\"m.mentions\":{}}" },
+        .{ null, .{ .user_ids = &.{ "@a:example.org", "@B c:example.org" } }, ",\"m.mentions\":{\"user_ids\":[\"@a:example.org\",\"@B c:example.org\"]}}" },
+        .{ null, .{ .room = true }, ",\"m.mentions\":{\"room\":true}}" },
+    }) |case| {
+        var text = message;
+        text.body = "hi";
+        text.formatted_body = case[0];
+        text.mentions = case[1];
+        var outcome = try fixture.client.sendText(allocator, text, .{});
+        defer outcome.deinit(allocator);
+        try std.testing.expect(outcome == .sent);
+        const body = fixture.server.lastBody();
+        try std.testing.expect(std.mem.startsWith(u8, body, plain));
+        try std.testing.expectEqualStrings(case[2], body[plain.len..]);
+    }
+}
+
 test "sendText classifies failures after one attempt" {
     const allocator = std.testing.allocator;
     var fixture: Fixture = undefined;
@@ -195,7 +220,7 @@ test "sendText refuses invalid messages and sessions before connecting" {
     try fixture.init();
     defer fixture.deinit();
 
-    var cases: [8]send.TextMessage = @splat(message);
+    var cases: [10]send.TextMessage = @splat(message);
     cases[0].room_id = "#alias:example.org";
     cases[1].room_id = "";
     cases[2].transaction_id = "";
@@ -204,6 +229,8 @@ test "sendText refuses invalid messages and sessions before connecting" {
     cases[5].transaction_id = "a\x00b";
     cases[6].transaction_id = "\xff";
     cases[7].body = "\xff";
+    cases[8].formatted_body = "\xff";
+    cases[9].mentions = .{ .user_ids = &.{ "@a:example.org", "b" } };
     for (cases) |text| try fixture.expectFailure(text, .invalid_request);
 
     const valid = fixture.session;
