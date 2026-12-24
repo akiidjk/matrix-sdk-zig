@@ -30,8 +30,8 @@ pub const TextMessage = struct {
     /// UTF-8 HTML, sent as `org.matrix.custom.html`. The SDK does not check or escape it. `body`
     /// must still hold the plain text, for clients that show no HTML.
     formatted_body: ?[]const u8 = null,
-    /// Null sends no `m.mentions`, so servers search `body` for names instead. An empty value
-    /// says that the message mentions nobody.
+    /// Null omits `m.mentions`, and older clients and servers then search `body` for names. The
+    /// specification recommends to always set this, to `.{}` if the message mentions nobody.
     mentions: ?Mentions = null,
 };
 

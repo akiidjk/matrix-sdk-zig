@@ -541,13 +541,13 @@ test "corrupt outbox rows are rejected" {
         try std.testing.expectError(error.ConstraintFailed, db.connection.exec("UPDATE outbox SET " ++ change));
 
     try db.connection.exec("PRAGMA ignore_check_constraints = ON");
-    inline for (bad_checks ++ .{ "event_id = x'00'", "room_id = x'ff'", "transaction_id = x''", "body = x'ff'", "id = 0" }) |change| {
+    inline for (bad_checks ++ .{ "event_id = x'00'", "room_id = x'ff'", "transaction_id = x''", "body = x'ff'", "formatted_body = x'ff'", "id = 0" }) |change| {
         try db.connection.exec("UPDATE outbox SET " ++ change);
         try std.testing.expectError(error.Corrupt, db.loadOutbox(allocator));
         try std.testing.expectError(error.Corrupt, db.outbox(allocator));
         try db.connection.exec(
             \\UPDATE outbox SET id = 1, room_id = CAST('!a:example.org' AS BLOB), transaction_id = CAST('t1' AS BLOB),
-            \\  msgtype = 0, body = x'', status = 1, event_id = CAST('$event' AS BLOB)
+            \\  msgtype = 0, body = x'', formatted_body = NULL, status = 1, event_id = CAST('$event' AS BLOB)
         );
         var repaired = try db.loadOutbox(allocator);
         repaired.deinit();

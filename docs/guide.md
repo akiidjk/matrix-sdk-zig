@@ -99,7 +99,7 @@ switch (outcome) {
 }
 ```
 
-Set `formatted_body` to send HTML as well. Escape user text yourself, and keep `body` readable as plain text. Set `mentions` to notify users:
+Set `formatted_body` to send HTML as well. Escape user text yourself, and keep `body` readable as plain text. Set `mentions` to notify users, or to `.{}` if the message mentions nobody:
 
 ```zig
 .body = "Hello Bob",
