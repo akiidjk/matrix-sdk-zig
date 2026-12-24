@@ -412,6 +412,28 @@ test "outbox retries a failed send with the same transaction ID and marks termin
     try std.testing.expectEqual(@as(usize, 2), server.target_hits.load(.acquire));
 }
 
+test "an entry owns its formatted body and mentions" {
+    var outbox = Outbox.init(allocator);
+    defer outbox.deinit();
+    var html = "<b>x</b>".*;
+    var user = "@a:example.org".*;
+    var users = [_][]const u8{&user};
+    const queued: matrix.send.TextMessage = .{
+        .room_id = "!r:example.org",
+        .transaction_id = "t",
+        .body = "x",
+        .formatted_body = &html,
+        .mentions = .{ .user_ids = &users, .room = true },
+    };
+    _ = try outbox.enqueue(queued);
+    @memset(&html, 'X');
+    @memset(&user, 'Y');
+    users[0] = "";
+    const text = outbox.get("t").?.textMessage();
+    try std.testing.expectEqualStrings("<b>x</b>", text.formatted_body.?);
+    try std.testing.expectEqualDeep(matrix.send.Mentions{ .user_ids = &.{"@a:example.org"}, .room = true }, text.mentions.?);
+}
+
 test "outbox cleans up cleanly on every allocation failure" {
     try std.testing.checkAllAllocationFailures(allocator, struct {
         fn run(alloc: std.mem.Allocator) !void {
@@ -421,6 +443,8 @@ test "outbox cleans up cleanly on every allocation failure" {
                 .room_id = "!r:example.org",
                 .transaction_id = "txn-1",
                 .body = "first",
+                .formatted_body = "<b>first</b>",
+                .mentions = .{ .user_ids = &.{ "@a:example.org", "@b:example.org" } },
             });
             try outbox.restore(.{
                 .position = 5,

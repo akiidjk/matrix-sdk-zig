@@ -368,7 +368,7 @@ test "load cleans up after every allocation failure" {
     defer db.close();
     for (messages) |message| _ = try db.enqueueOutbox(message);
     try db.markOutboxSent("t1", "$event");
-    try std.testing.checkAllAllocationFailures(allocator, struct {
+    const loadAll = struct {
         fn run(failing: std.mem.Allocator, target: *Store) !void {
             var store = try target.load(failing);
             store.deinit();
@@ -379,14 +379,29 @@ test "load cleans up after every allocation failure" {
             var entries = try target.outbox(failing);
             entries.deinit();
         }
-    }.run, .{&db});
+    }.run;
+    // Manual sweep: `checkAllAllocationFailures` trips NondeterministicMemoryUsage on Zig 0.17.0
+    // when JSON parsing uses arenas.
+    var fail_index: usize = 0;
+    while (true) : (fail_index += 1) {
+        var failing = std.testing.FailingAllocator.init(allocator, .{ .fail_index = fail_index, .resize_fail_index = 0 });
+        const result = loadAll(failing.allocator(), &db);
+        try std.testing.expectEqual(failing.allocated_bytes, failing.freed_bytes);
+        try std.testing.expectEqual(failing.allocations, failing.deallocations);
+        if (result) |_| {
+            try std.testing.expect(!failing.has_induced_failure);
+            break;
+        } else |err| try std.testing.expectEqual(error.OutOfMemory, err);
+        try std.testing.expect(failing.has_induced_failure);
+    }
+    try std.testing.expect(fail_index > 0);
 }
 
 const messages = [_]matrix.send.TextMessage{
-    .{ .room_id = "!a:example.org", .transaction_id = "t1", .msgtype = .text, .body = "héllo \u{1F600}" },
+    .{ .room_id = "!a:example.org", .transaction_id = "t1", .msgtype = .text, .body = "héllo \u{1F600}", .formatted_body = "<b>héllo</b>", .mentions = .{ .user_ids = &.{ "@a\"b:example.org", "@c:example.org" }, .room = true } },
     .{ .room_id = "!b:example.org", .transaction_id = "\u{e9}/ ?", .msgtype = .notice, .body = "nul \x00, \r\n and \u{feff}" },
     .{ .room_id = "!a:example.org", .transaction_id = "t3", .msgtype = .emote, .body = "" },
-    .{ .room_id = "!a:example.org", .transaction_id = "t4", .body = "'; DROP TABLE outbox; --" },
+    .{ .room_id = "!a:example.org", .transaction_id = "t4", .body = "'; DROP TABLE outbox; --", .mentions = .{} },
 };
 
 fn messageEntry(index: usize, status: matrix.Outbox.Status, event_id: ?[]const u8) matrix.Outbox.Entry {
@@ -397,6 +412,8 @@ fn messageEntry(index: usize, status: matrix.Outbox.Status, event_id: ?[]const u
         .transaction_id = message.transaction_id,
         .msgtype = message.msgtype,
         .body = message.body,
+        .formatted_body = message.formatted_body,
+        .mentions = message.mentions,
         .status = status,
         .event_id = event_id,
     };
@@ -539,13 +556,13 @@ test "corrupt outbox rows are rejected" {
         try std.testing.expectError(error.ConstraintFailed, db.connection.exec("UPDATE outbox SET " ++ change));
 
     try db.connection.exec("PRAGMA ignore_check_constraints = ON");
-    inline for (bad_checks ++ .{ "event_id = x'00'", "room_id = x'ff'", "transaction_id = x''", "body = x'ff'", "id = 0" }) |change| {
+    inline for (bad_checks ++ .{ "event_id = x'00'", "room_id = x'ff'", "transaction_id = x''", "body = x'ff'", "formatted_body = x'ff'", "id = 0" }) |change| {
         try db.connection.exec("UPDATE outbox SET " ++ change);
         try std.testing.expectError(error.Corrupt, db.loadOutbox(allocator));
         try std.testing.expectError(error.Corrupt, db.outbox(allocator));
         try db.connection.exec(
             \\UPDATE outbox SET id = 1, room_id = CAST('!a:example.org' AS BLOB), transaction_id = CAST('t1' AS BLOB),
-            \\  msgtype = 0, body = x'', status = 1, event_id = CAST('$event' AS BLOB)
+            \\  msgtype = 0, body = x'', formatted_body = NULL, status = 1, event_id = CAST('$event' AS BLOB)
         );
         var repaired = try db.loadOutbox(allocator);
         repaired.deinit();

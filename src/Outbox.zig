@@ -45,6 +45,8 @@ pub const Entry = struct {
     transaction_id: []const u8,
     msgtype: send.MessageType,
     body: []const u8,
+    formatted_body: ?[]const u8 = null,
+    mentions: ?send.Mentions = null,
     status: Status,
     /// Non-null if and only if `status == .sent`. Validated with `EventId.parse`.
     event_id: ?[]const u8 = null,
@@ -55,6 +57,8 @@ pub const Entry = struct {
             .transaction_id = self.transaction_id,
             .msgtype = self.msgtype,
             .body = self.body,
+            .formatted_body = self.formatted_body,
+            .mentions = self.mentions,
         };
     }
 };
@@ -86,6 +90,8 @@ const StoredEntry = struct {
     transaction_id: []u8,
     msgtype: send.MessageType,
     body: []u8,
+    formatted_body: ?[]u8,
+    mentions: ?send.Mentions,
     status: Status,
     event_id: ?[]u8,
 
@@ -93,6 +99,8 @@ const StoredEntry = struct {
         allocator.free(self.room_id);
         allocator.free(self.transaction_id);
         allocator.free(self.body);
+        if (self.formatted_body) |html| allocator.free(html);
+        if (self.mentions) |mentions| freeUserIds(allocator, mentions.user_ids);
         if (self.event_id) |id| allocator.free(id);
         self.* = undefined;
     }
@@ -104,6 +112,8 @@ const StoredEntry = struct {
             .transaction_id = self.transaction_id,
             .msgtype = self.msgtype,
             .body = self.body,
+            .formatted_body = self.formatted_body,
+            .mentions = self.mentions,
             .status = self.status,
             .event_id = self.event_id,
         };
@@ -243,6 +253,8 @@ pub fn enqueue(self: *Outbox, message: send.TextMessage) EnqueueError!i64 {
         .transaction_id = message.transaction_id,
         .msgtype = message.msgtype,
         .body = message.body,
+        .formatted_body = message.formatted_body,
+        .mentions = message.mentions,
         .status = .pending,
         .event_id = null,
     });
@@ -275,6 +287,13 @@ fn insertStaged(self: *Outbox, entry: Entry) error{OutOfMemory}!void {
     errdefer self.allocator.free(transaction_id);
     const body = try self.allocator.dupe(u8, entry.body);
     errdefer self.allocator.free(body);
+    const formatted_body: ?[]u8 = if (entry.formatted_body) |html| try self.allocator.dupe(u8, html) else null;
+    errdefer if (formatted_body) |html| self.allocator.free(html);
+    const mentions: ?send.Mentions = if (entry.mentions) |mentions| .{
+        .user_ids = try dupeUserIds(self.allocator, mentions.user_ids),
+        .room = mentions.room,
+    } else null;
+    errdefer if (mentions) |value| freeUserIds(self.allocator, value.user_ids);
     const event_id: ?[]u8 = if (entry.event_id) |id| try self.allocator.dupe(u8, id) else null;
     errdefer if (event_id) |id| self.allocator.free(id);
 
@@ -291,6 +310,8 @@ fn insertStaged(self: *Outbox, entry: Entry) error{OutOfMemory}!void {
         .transaction_id = transaction_id,
         .msgtype = entry.msgtype,
         .body = body,
+        .formatted_body = formatted_body,
+        .mentions = mentions,
         .status = entry.status,
         .event_id = event_id,
     });
@@ -300,6 +321,21 @@ fn insertStaged(self: *Outbox, entry: Entry) error{OutOfMemory}!void {
         self.by_txn.putAssumeCapacity(self.items.items[i].transaction_id, i);
     }
     self.by_txn.putAssumeCapacity(transaction_id, index);
+}
+
+fn dupeUserIds(allocator: std.mem.Allocator, user_ids: []const []const u8) error{OutOfMemory}![]const []const u8 {
+    const copies = try allocator.alloc([]const u8, user_ids.len);
+    errdefer allocator.free(copies);
+    for (copies, user_ids, 0..) |*copy, user, i| {
+        errdefer for (copies[0..i]) |done| allocator.free(done);
+        copy.* = try allocator.dupe(u8, user);
+    }
+    return copies;
+}
+
+fn freeUserIds(allocator: std.mem.Allocator, user_ids: []const []const u8) void {
+    for (user_ids) |user| allocator.free(user);
+    allocator.free(user_ids);
 }
 
 /// Transitions a `pending` entry to `sent` with a validated `event_id`.

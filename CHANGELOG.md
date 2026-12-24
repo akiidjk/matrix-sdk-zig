@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+Additions:
+
+- Send HTML with `formatted_body` and notify users with `mentions`, two optional fields of `matrix.send.TextMessage`. `sendText`, `sendEncryptedText`, `matrix.Outbox` and the outbox of `matrix_sqlite.Store` support both. Add `matrix.send.Mentions` and `matrix.send.textContentAlloc`.
+- `matrix_sqlite` upgrades a database to version 4 when it opens it. Earlier SDK versions then refuse the database.
+
 ## [v1.1.1] - 2026-12-23
 
 Fixes:
