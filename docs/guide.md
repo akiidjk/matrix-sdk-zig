@@ -2,7 +2,7 @@
 
 How to use each part of the SDK. For installation and a first program, see the [README](../README.md).
 
-[Examples](#examples) · [Sync](#sync) · [Storage](#storage) · [Rooms](#rooms) · [Send text](#send-text) · [Encryption](#encryption) · [Media](#media) · [Relations](#relations) · [Spaces](#spaces) · [Room directory](#room-directory) · [Search, push rules and calls](#search-push-rules-and-calls) · [HTTP retries](#http-retries) · [Protocol](#protocol)
+[Examples](#examples) · [Sync](#sync) · [Storage](#storage) · [Rooms](#rooms) · [Send text](#send-text) · [Encryption](#encryption) · [Media](#media) · [Relations](#relations) · [Spaces](#spaces) · [Room directory](#room-directory) · [Profiles](#profiles) · [Search, push rules and calls](#search-push-rules-and-calls) · [HTTP retries](#http-retries) · [Protocol](#protocol)
 
 ## Examples
 
@@ -218,6 +218,17 @@ for (tree.nodes) |node| std.log.info("depth {d}, {t}", .{ node.depth, node.expan
 
 ```zig
 var found = try matrix.directory.publicRooms(&http, allocator, &session, .{ .search_term = "zig" }, .{});
+defer found.deinit(allocator);
+```
+
+## Profiles
+
+`matrix.profile` reads the profile of any user and changes your own. Upload an avatar with `matrix.media.upload` first. On servers older than Matrix v1.16, only the display name and avatar can be set, and nothing can be deleted.
+
+```zig
+var changed = try matrix.profile.set(&http, allocator, &session, .{ .display_name = "Alice" }, .{});
+defer changed.deinit(allocator);
+var found = try matrix.profile.get(&http, allocator, &session, "@bob:example.org", .{});
 defer found.deinit(allocator);
 ```
 

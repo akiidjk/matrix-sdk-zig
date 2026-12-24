@@ -42,9 +42,41 @@ pub fn main(init: std.process.Init) !void {
     });
     defer db.close();
 
+    try profileRound(&alice, &bob);
     try live(init.io, &alice, &bob, &db);
     try alice.logout();
     try bob.logout();
+}
+
+fn profileRound(alice: *Account, bob: *Account) !void {
+    const profile = matrix.profile;
+    const gpa = alice.gpa;
+    const avatar = try matrix.MxcUri.parse("mxc://" ++ accounts.server ++ "/synthetic");
+    const fields = [_]struct { []const u8, profile.Field }{
+        .{ "displayname", .{ .display_name = "Synthetic \u{1f642}" } },
+        .{ "avatar_url", .{ .avatar_url = avatar } },
+        .{ "m.tz", .{ .time_zone = "Europe/Rome" } },
+        .{ "org.example.synthetic", .{ .custom = .{ .key = "org.example.synthetic", .value = "{\"n\":1}" } } },
+    };
+    for (fields) |field| try expectDone(gpa, try profile.set(alice.http, gpa, &alice.session, field[1], .{ .timeout = timeout }));
+    {
+        var outcome = try profile.get(bob.http, gpa, &bob.session, alice.session.user_id, .{ .timeout = timeout });
+        defer outcome.deinit(gpa);
+        if (outcome != .profile) return error.ProfileNotRead;
+        const found = outcome.profile;
+        if (!std.mem.eql(u8, found.display_name orelse "", fields[0][1].display_name)) return error.WrongDisplayName;
+        if (!std.mem.eql(u8, (found.avatar_url orelse return error.WrongAvatar).bytes, avatar.bytes)) return error.WrongAvatar;
+        if (!std.mem.eql(u8, found.time_zone orelse "", "Europe/Rome")) return error.WrongTimeZone;
+        const custom = found.raw.object.get("org.example.synthetic") orelse return error.WrongCustomField;
+        if (custom != .object or custom.object.count() != 1 or custom.object.get("n") == null) return error.WrongCustomField;
+    }
+    for (fields) |field| try expectDone(gpa, try profile.delete(alice.http, gpa, &alice.session, field[0], .{ .timeout = timeout }));
+    var outcome = try profile.get(bob.http, gpa, &bob.session, alice.session.user_id, .{ .timeout = timeout });
+    defer outcome.deinit(gpa);
+    // Synapse answers so for a profile without fields.
+    if (outcome == .not_found) return;
+    if (outcome != .profile) return error.ProfileNotRead;
+    for (fields) |field| if (outcome.profile.raw.object.get(field[0])) |left| if (left != .null) return error.FieldNotDeleted;
 }
 
 fn live(io: std.Io, alice: *Account, bob: *Account, db: *Store) !void {

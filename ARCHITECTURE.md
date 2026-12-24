@@ -14,6 +14,8 @@ M1 provides offline protocol types. M2 adds the reusable HTTP GET transport (`Ht
 
 `rooms` sends membership, moderation and state requests directly to the homeserver. A successful write acknowledges the request. The next sync supplies the authoritative room state.
 
+`profile` reads and changes user profiles. Rooms copy the display name and avatar into membership events, so a room member can differ from the profile.
+
 `directory` resolves and manages room aliases and pages through published room lists. Its rooms and the hierarchy rooms of `spaces` share one decoder.
 
 `spaces.walk` expands each joined Space once at its shallowest reachable depth. It preserves repeated links and marks depth cutoffs. Use `spaces.hierarchy` to request server pages for rooms outside the local view. Keep the same filters when passing the next page token. `spaces.parents` accepts a parent claim when the joined parent lists the child or the sender can publish that link there. Missing membership can prevent local validation.
