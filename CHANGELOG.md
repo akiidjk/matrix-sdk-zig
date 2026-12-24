@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## [v1.3.0] - 2026-12-24
+
 Additions:
 
 - Add `matrix.profile` to read the profile of any user, and to set or delete the display name, avatar, time zone and custom fields of your own.
