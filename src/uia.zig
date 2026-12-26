@@ -1,7 +1,10 @@
 //! Matrix v1.19 User-Interactive Authentication: the HTTP 401 challenge and the `auth` request object.
 //! Shared by every endpoint that requires UIA.
 const std = @import("std");
+const discovery = @import("discovery.zig");
+const endpoint = @import("endpoint.zig");
 const json = @import("json.zig");
+const uri = @import("uri.zig");
 
 pub const default_max_challenge_bytes: usize = 64 * 1024;
 
@@ -160,9 +163,13 @@ pub const UiaAuth = union(enum) {
     registration_token: struct { token: []const u8, session: ?[]const u8 = null },
     terms: struct { session: ?[]const u8 = null },
     recaptcha: struct { response: []const u8, session: ?[]const u8 = null },
-    /// A stage that takes no fields besides `type` and `session`, including fallback acknowledgement.
+    /// A stage that takes no fields besides `type` and `session`.
     custom: struct { auth_type: []const u8, session: ?[]const u8 = null },
+    /// Sends no `type`. Continues after the user finished a stage in the browser: `m.oauth`, or the
+    /// fallback page of any stage.
+    session_only: struct { session: []const u8 },
 
+    /// Empty for `session_only`.
     pub fn authType(self: UiaAuth) []const u8 {
         return switch (self) {
             .dummy => "m.login.dummy",
@@ -171,6 +178,13 @@ pub const UiaAuth = union(enum) {
             .terms => "m.login.terms",
             .recaptcha => "m.login.recaptcha",
             .custom => |stage| stage.auth_type,
+            .session_only => "",
+        };
+    }
+
+    fn sessionId(self: UiaAuth) ?[]const u8 {
+        return switch (self) {
+            inline else => |stage| stage.session,
         };
     }
 
@@ -181,17 +195,17 @@ pub const UiaAuth = union(enum) {
             .registration_token => |stage| if (!isValidText(stage.token)) return false,
             .recaptcha => |stage| if (!isValidText(stage.response)) return false,
             .custom => |stage| if (!isValidText(stage.auth_type)) return false,
-            .dummy, .terms => {},
+            .dummy, .terms, .session_only => {},
         }
-        return switch (self) {
-            inline else => |stage| if (stage.session) |session| isValidText(session) else true,
-        };
+        return if (self.sessionId()) |session| isValidText(session) else true;
     }
 
     pub fn writeJson(self: UiaAuth, w: *std.json.Stringify) std.json.Stringify.Error!void {
         try w.beginObject();
-        try w.objectField("type");
-        try w.write(self.authType());
+        if (self != .session_only) {
+            try w.objectField("type");
+            try w.write(self.authType());
+        }
         switch (self) {
             .password => |stage| {
                 try w.objectField("identifier");
@@ -207,28 +221,45 @@ pub const UiaAuth = union(enum) {
                 try w.objectField("response");
                 try w.write(stage.response);
             },
-            .dummy, .terms, .custom => {},
+            .dummy, .terms, .custom, .session_only => {},
         }
-        switch (self) {
-            inline else => |stage| if (stage.session) |session| {
-                try w.objectField("session");
-                try w.write(session);
-            },
+        if (self.sessionId()) |session| {
+            try w.objectField("session");
+            try w.write(session);
         }
         try w.endObject();
     }
 
     /// Never prints the password, registration token or reCAPTCHA response. `{any}` bypasses this and prints secrets.
     pub fn format(self: UiaAuth, w: *std.Io.Writer) std.Io.Writer.Error!void {
-        try w.writeAll(self.authType());
+        try w.writeAll(if (self == .session_only) "session_only" else self.authType());
         switch (self) {
             .password => try w.writeAll("(password=[REDACTED])"),
             .registration_token => try w.writeAll("(token=[REDACTED])"),
             .recaptcha => try w.writeAll("(response=[REDACTED])"),
-            .dummy, .terms, .custom => {},
+            .dummy, .terms, .custom, .session_only => {},
         }
     }
 };
+
+pub const FallbackUrlError = error{ InvalidBaseUrl, InsecureBaseUrl, InvalidStage, InvalidSession, OutOfMemory };
+
+/// Builds `<base_url>/_matrix/client/v3/auth/{stage}/fallback/web?session=...`, the page of the
+/// homeserver on which the user can finish `stage`. Open it in a browser and then repeat the request
+/// with `UiaAuth.session_only`. Caller owns the returned slice.
+pub fn fallbackUrlAlloc(
+    allocator: std.mem.Allocator,
+    raw_base_url: []const u8,
+    policy: discovery.SchemePolicy,
+    stage: []const u8,
+    session: []const u8,
+) FallbackUrlError![]u8 {
+    if (stage.len == 0 or !uri.isSegment(stage)) return error.InvalidStage;
+    if (!isValidText(session)) return error.InvalidSession;
+    const path = try std.fmt.allocPrint(allocator, "/_matrix/client/v3/auth/{f}/fallback/web?session={f}", .{ uri.escaped(stage), uri.escaped(session) });
+    defer allocator.free(path);
+    return endpoint.url(allocator, raw_base_url, policy, path);
+}
 
 fn isValidText(bytes: []const u8) bool {
     return bytes.len != 0 and std.mem.findScalar(u8, bytes, 0) == null and std.unicode.utf8ValidateSlice(bytes);
@@ -367,6 +398,23 @@ test "UiaAuth serializes every stage and omits an absent session" {
     try expectAuthJson("{\"type\":\"m.login.terms\",\"session\":\"s\"}", .{ .terms = .{ .session = "s" } });
     try expectAuthJson("{\"type\":\"m.login.recaptcha\",\"response\":\"r\"}", .{ .recaptcha = .{ .response = "r" } });
     try expectAuthJson("{\"type\":\"org.example.stage\",\"session\":\"s\"}", .{ .custom = .{ .auth_type = "org.example.stage", .session = "s" } });
+    try expectAuthJson("{\"session\":\"s\\\"s\"}", .{ .session_only = .{ .session = "s\"s" } });
+}
+
+test "fallbackUrlAlloc keeps the base path and encodes the stage and session" {
+    const allocator = std.testing.allocator;
+    const url = try fallbackUrlAlloc(allocator, "https://example.org/matrix/", .https_only, "org.example/a b", "s&a=1#\u{e9}");
+    defer allocator.free(url);
+    try std.testing.expectEqualStrings("https://example.org/matrix/_matrix/client/v3/auth/org.example%2Fa%20b/fallback/web?session=s%26a%3D1%23%C3%A9", url);
+    const local = try fallbackUrlAlloc(allocator, "http://127.0.0.1:8008", .allow_loopback_http, "m.login.terms", "s");
+    defer allocator.free(local);
+    try std.testing.expectEqualStrings("http://127.0.0.1:8008/_matrix/client/v3/auth/m.login.terms/fallback/web?session=s", local);
+
+    try std.testing.expectError(error.InsecureBaseUrl, fallbackUrlAlloc(allocator, "http://127.0.0.1", .https_only, "a", "s"));
+    try std.testing.expectError(error.InsecureBaseUrl, fallbackUrlAlloc(allocator, "http://example.org", .allow_loopback_http, "a", "s"));
+    try std.testing.expectError(error.InvalidBaseUrl, fallbackUrlAlloc(allocator, "https://example.org?a", .https_only, "a", "s"));
+    for ([_][]const u8{ "", ".", "..", "a\x00", "\xff" }) |bad| try std.testing.expectError(error.InvalidStage, fallbackUrlAlloc(allocator, "https://example.org", .https_only, bad, "s"));
+    for ([_][]const u8{ "", "a\x00", "\xff" }) |bad| try std.testing.expectError(error.InvalidSession, fallbackUrlAlloc(allocator, "https://example.org", .https_only, "a", bad));
 }
 
 test "UiaAuth rejects empty, NUL and non-UTF-8 strings" {
@@ -385,6 +433,7 @@ test "UiaAuth rejects empty, NUL and non-UTF-8 strings" {
             .{ .recaptcha = .{ .response = "r", .session = bad } },
             .{ .custom = .{ .auth_type = bad } },
             .{ .custom = .{ .auth_type = "t", .session = bad } },
+            .{ .session_only = .{ .session = bad } },
         }) |auth| try std.testing.expect(!auth.isValid());
     }
 }
