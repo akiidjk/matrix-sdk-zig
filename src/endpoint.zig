@@ -48,20 +48,24 @@ pub const Options = struct {
     timeout: std.Io.Timeout,
     /// For the response, when it must be zeroed. Failures always use the main allocator.
     response_allocator: ?std.mem.Allocator = null,
+    /// Only for `get`.
+    retry: HttpClient.RetryPolicy = .none,
+    /// Returns status 401 as `ok` too, because its body can be a UIA challenge.
+    unauthorized_is_ok: bool = false,
 };
 
 pub const Error = error{ Canceled, ConcurrencyUnavailable, OutOfMemory };
 
 pub fn Result(comptime Failure: type) type {
     return union(enum) {
-        /// Status 200.
+        /// Status 200, or 401 with `Options.unauthorized_is_ok`.
         ok: HttpClient.Response,
         failed: Failure,
     };
 }
 
-/// One authenticated request without retries or redirects. `path` is already percent-encoded.
-/// `get` and `delete` send no body. A successful response is freed with `options.response_allocator`,
+/// One authenticated request without redirects, and without retries unless `options.retry` allows them.
+/// `path` is already percent-encoded. `get` and `delete` send no body. A successful response is freed with `options.response_allocator`,
 /// or with `allocator` without one.
 pub fn send(
     comptime Failure: type,
@@ -96,6 +100,7 @@ pub fn send(
         .get => client.get(response_allocator, target, .{
             .max_body_bytes = options.max_body_bytes,
             .timeout = options.timeout,
+            .retry = options.retry,
             .headers = headers,
             .credential_policy = post_options.credential_policy,
         }),
@@ -109,7 +114,7 @@ pub fn send(
         error.ResponseTooLarge => return .{ .failed = .response_too_large },
         else => return .{ .failed = .{ .transport = errors.map(err) } },
     };
-    if (response.status == 200) return .{ .ok = response };
+    if (response.status == 200 or (response.status == 401 and options.unauthorized_is_ok)) return .{ .ok = response };
     defer response.deinit(response_allocator);
     return .{ .failed = try errors.statusFailure(Failure, allocator, response) };
 }

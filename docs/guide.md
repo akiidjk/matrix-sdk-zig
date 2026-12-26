@@ -2,7 +2,7 @@
 
 How to use each part of the SDK. For installation and a first program, see the [README](../README.md).
 
-[Examples](#examples) · [Sync](#sync) · [Storage](#storage) · [Rooms](#rooms) · [Send text](#send-text) · [Encryption](#encryption) · [Media](#media) · [Relations](#relations) · [Spaces](#spaces) · [Room directory](#room-directory) · [Profiles](#profiles) · [Search, push rules and calls](#search-push-rules-and-calls) · [HTTP retries](#http-retries) · [Protocol](#protocol)
+[Examples](#examples) · [Sync](#sync) · [Storage](#storage) · [Rooms](#rooms) · [Send text](#send-text) · [Encryption](#encryption) · [Media](#media) · [Relations](#relations) · [Spaces](#spaces) · [Room directory](#room-directory) · [Profiles](#profiles) · [Devices](#devices) · [Search, push rules and calls](#search-push-rules-and-calls) · [HTTP retries](#http-retries) · [Protocol](#protocol)
 
 ## Examples
 
@@ -231,6 +231,25 @@ defer changed.deinit(allocator);
 var found = try matrix.profile.get(&http, allocator, &session, "@bob:example.org", .{});
 defer found.deinit(allocator);
 ```
+
+## Devices
+
+`matrix.devices` lists, renames and removes the devices of the account. The server usually asks for the password before it removes one.
+
+```zig
+var asked = try matrix.devices.remove(&http, allocator, &session, &.{"OLDPHONE"}, null, .{});
+defer asked.deinit(allocator);
+if (asked == .uia_required) {
+    var removed = try matrix.devices.remove(&http, allocator, &session, &.{"OLDPHONE"}, .{ .password = .{
+        .user = session.user_id,
+        .password = password,
+        .session = asked.uia_required.session,
+    } }, .{});
+    defer removed.deinit(allocator);
+}
+```
+
+If the server supports OAuth 2.0, open the URL from `matrix.oauth.accountManagementUrlAlloc` with the action `org.matrix.device_delete` instead.
 
 ## Search, push rules and calls
 

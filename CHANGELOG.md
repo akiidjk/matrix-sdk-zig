@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+Additions:
+
+- Add `matrix.devices` to list, read, rename and remove your devices. Removal supports user-interactive authentication.
+- Add `matrix.uia.UiaAuth.session_only`, which continues after a stage that the user finished in the browser, and `matrix.uia.fallbackUrlAlloc` for the page of such a stage. A `switch` over `UiaAuth` needs the new case.
+- Add `matrix.oauth.accountManagementUrlAlloc` to open the account page of an OAuth 2.0 server for one action, such as removing a device.
+
 ## [v1.3.0] - 2026-12-24
 
 Additions:
