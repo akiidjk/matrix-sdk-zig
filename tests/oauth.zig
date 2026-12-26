@@ -74,6 +74,44 @@ fn metadataHandler(_: std.Io, target: []const u8, w: *std.Io.Writer, state: *Tes
     return error.UnexpectedTarget;
 }
 
+test "accountManagementUrlAlloc adds the action and device to the advertised URI" {
+    const allocator = std.testing.allocator;
+    var metadata = try oauth.parseAuthMetadata(allocator, metadata_fixture, oauth.default_max_metadata_bytes, .https_only);
+    defer metadata.deinit(allocator);
+    var actions = [_][]u8{ @constCast("org.matrix.devices_list"), @constCast("org.matrix.device_delete"), @constCast("a&b") };
+    // Borrows from `metadata`, so only `metadata` is released.
+    var case_metadata = metadata;
+    case_metadata.account_management_actions_supported = &actions;
+
+    const Case = struct { uri: []const u8, params: oauth.AccountManagementUrlParams, expected: []const u8 };
+    for ([_]Case{
+        .{ .uri = "https://a.example/account", .params = .{ .action = "org.matrix.devices_list" }, .expected = "https://a.example/account?action=org.matrix.devices_list" },
+        .{ .uri = "https://a.example/account/?tenant=x", .params = .{ .action = "org.matrix.device_delete", .device_id = "A/B &=#\u{e9}" }, .expected = "https://a.example/account/?tenant=x&action=org.matrix.device_delete&device_id=A%2FB%20%26%3D%23%C3%A9" },
+        .{ .uri = "https://a.example/?", .params = .{ .action = "a&b" }, .expected = "https://a.example/?action=a%26b" },
+        .{ .uri = "http://127.0.0.1:1/a", .params = .{ .action = "a&b", .scheme_policy = .allow_loopback_http }, .expected = "http://127.0.0.1:1/a?action=a%26b" },
+    }) |case| {
+        case_metadata.account_management_uri = @constCast(case.uri);
+        const url = try oauth.accountManagementUrlAlloc(allocator, case_metadata, case.params);
+        defer allocator.free(url);
+        try std.testing.expectEqualStrings(case.expected, url);
+    }
+
+    const Refused = struct { uri: ?[]const u8 = "https://a.example/", action: []const u8 = "a&b", device_id: ?[]const u8 = null, expected: oauth.AccountManagementUrlError };
+    for ([_]Refused{
+        .{ .uri = null, .expected = error.MissingAccountManagementUri },
+        .{ .uri = "http://127.0.0.1/a", .expected = error.InsecureEndpoint },
+        .{ .uri = "javascript:alert(1)", .expected = error.InvalidEndpoint },
+        .{ .uri = "https://a.example/#a", .expected = error.InvalidEndpoint },
+        .{ .action = "org.matrix.profile", .expected = error.UnsupportedAction },
+        .{ .action = "", .expected = error.UnsupportedAction },
+        .{ .device_id = "", .expected = error.InvalidDeviceId },
+        .{ .device_id = "a\x00", .expected = error.InvalidDeviceId },
+    }) |case| {
+        case_metadata.account_management_uri = if (case.uri) |uri| @constCast(uri) else null;
+        try std.testing.expectError(case.expected, oauth.accountManagementUrlAlloc(allocator, case_metadata, .{ .action = case.action, .device_id = case.device_id }));
+    }
+}
+
 test "getAuthMetadata defaults to HTTPS, preserves the base path and classifies responses" {
     const io = std.testing.io;
     const allocator = std.testing.allocator;

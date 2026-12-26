@@ -2,6 +2,7 @@
 //! authorization code grant with PKCE (RFC 6749, RFC 7636, RFC 9207), revocation (RFC 7009) and
 //! dynamic client registration (RFC 7591).
 const std = @import("std");
+const DeviceId = @import("identifiers.zig").DeviceId;
 const discovery = @import("discovery.zig");
 const HttpClient = @import("HttpClient.zig");
 const json = @import("json.zig");
@@ -462,17 +463,7 @@ pub fn buildAuthorizationUrl(
     if (params.login_hint) |value| if (!isText(value)) return error.InvalidLoginHint;
     if (params.prompt) |value| if (!isVschar(value)) return error.InvalidPrompt;
 
-    const separator: []const u8 = if (std.mem.findScalar(u8, authorization_endpoint, '?') == null)
-        "?"
-    else if (std.mem.endsWith(u8, authorization_endpoint, "?") or std.mem.endsWith(u8, authorization_endpoint, "&"))
-        ""
-    else
-        "&";
-
-    var out: std.Io.Writer.Allocating = .init(allocator);
-    defer out.deinit();
-    out.writer.print("{s}{s}", .{ authorization_endpoint, separator }) catch return error.OutOfMemory;
-    writeForm(&out.writer, &.{
+    return urlWithQuery(allocator, authorization_endpoint, &.{
         .{ .name = "response_type", .value = "code" },
         // `parseAuthorizationCallback` reads the query only, so ask for it explicitly.
         .{ .name = "response_mode", .value = "query" },
@@ -484,8 +475,60 @@ pub fn buildAuthorizationUrl(
         .{ .name = "code_challenge_method", .value = "S256" },
         .{ .name = "login_hint", .value = params.login_hint },
         .{ .name = "prompt", .value = params.prompt },
-    }) catch return error.OutOfMemory;
+    });
+}
+
+/// Adds `fields` to the query that `url` may already have. At least one must have a value.
+fn urlWithQuery(allocator: std.mem.Allocator, url: []const u8, fields: []const Field) error{OutOfMemory}![]u8 {
+    const separator: []const u8 = if (std.mem.findScalar(u8, url, '?') == null)
+        "?"
+    else if (std.mem.endsWith(u8, url, "?") or std.mem.endsWith(u8, url, "&"))
+        ""
+    else
+        "&";
+
+    var out: std.Io.Writer.Allocating = .init(allocator);
+    defer out.deinit();
+    out.writer.print("{s}{s}", .{ url, separator }) catch return error.OutOfMemory;
+    writeForm(&out.writer, fields) catch return error.OutOfMemory;
     return out.toOwnedSlice();
+}
+
+pub const AccountManagementUrlParams = struct {
+    /// Such as `org.matrix.devices_list` or `org.matrix.device_delete`.
+    action: []const u8,
+    /// For the actions on one device.
+    device_id: ?[]const u8 = null,
+    /// Applies to the account management URI.
+    scheme_policy: SchemePolicy = .https_only,
+};
+
+pub const AccountManagementUrlError = error{
+    /// The metadata has no `account_management_uri`.
+    MissingAccountManagementUri,
+    InvalidEndpoint,
+    InsecureEndpoint,
+    /// Not in `account_management_actions_supported`, as the specification requires.
+    UnsupportedAction,
+    InvalidDeviceId,
+    OutOfMemory,
+};
+
+/// Builds the URL on which the user can perform `params.action` in a browser. For the start page, open
+/// `metadata.account_management_uri` itself. Caller owns the returned slice.
+pub fn accountManagementUrlAlloc(
+    allocator: std.mem.Allocator,
+    metadata: AuthMetadata,
+    params: AccountManagementUrlParams,
+) AccountManagementUrlError![]u8 {
+    const url = metadata.account_management_uri orelse return error.MissingAccountManagementUri;
+    try checkEndpoint(allocator, url, params.scheme_policy, .allow_query);
+    if (!metadata.supportsAccountManagementAction(params.action)) return error.UnsupportedAction;
+    if (params.device_id) |id| _ = DeviceId.parse(id) catch return error.InvalidDeviceId;
+    return urlWithQuery(allocator, url, &.{
+        .{ .name = "action", .value = params.action },
+        .{ .name = "device_id", .value = params.device_id },
+    });
 }
 
 pub const AuthorizationCode = struct {
