@@ -18,6 +18,10 @@ M1 provides offline protocol types. M2 adds the reusable HTTP GET transport (`Ht
 
 `devices` manages the devices of the own account over HTTP. The device keys and trust of `matrix_crypto` are separate.
 
+`presence` reads the state of any user on request and sets the own one. Sync delivers changes, and its `set_presence` also changes the own state.
+
+`account` changes the password and deactivates the account. It neither changes the `Session` nor clears local stores, so the application removes them after a deactivation.
+
 `directory` resolves and manages room aliases and pages through published room lists. Its rooms and the hierarchy rooms of `spaces` share one decoder.
 
 `spaces.walk` expands each joined Space once at its shallowest reachable depth. It preserves repeated links and marks depth cutoffs. Use `spaces.hierarchy` to request server pages for rooms outside the local view. Keep the same filters when passing the next page token. `spaces.parents` accepts a parent claim when the joined parent lists the child or the sender can publish that link there. Missing membership can prevent local validation.
