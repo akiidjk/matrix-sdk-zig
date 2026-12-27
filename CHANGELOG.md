@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## [v1.4.0] - 2026-12-27
+
 Additions:
 
 - Add `matrix.devices` to list, read, rename and remove your devices. Removal supports user-interactive authentication.
