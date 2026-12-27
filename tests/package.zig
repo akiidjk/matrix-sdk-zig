@@ -160,6 +160,7 @@ test {
     _ = @import("permissions.zig");
     _ = @import("profile.zig");
     _ = @import("devices.zig");
+    _ = @import("report.zig");
 }
 
 test "typed views distinguish omitted fields from null and reject byte arrays as strings" {
