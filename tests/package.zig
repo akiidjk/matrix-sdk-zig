@@ -158,6 +158,7 @@ test {
     _ = @import("push_rules.zig");
     _ = @import("calls.zig");
     _ = @import("openid.zig");
+    _ = @import("delayed_events.zig");
     _ = @import("rtc.zig");
     _ = @import("rtc_membership.zig");
     _ = @import("permissions.zig");
