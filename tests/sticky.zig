@@ -196,6 +196,20 @@ test "an entry comes from the decrypted content and the sender of the envelope" 
     }
 }
 
+test "sticky events expire when the wall clock jumps backwards" {
+    var store: SyncStore = .init(gpa);
+    defer store.deinit();
+    try step(&store, 1000, comptime batches.joined("s1", "{" ++ section(event("$1", .{})) ++ "}"));
+    try expectIds(&.{"$1"}, store.room("!r").?.sticky.items);
+    var applied = try batches.applyAt(&store, 500, "{\"next_batch\":\"s2\"}");
+    defer applied.deinit();
+    try std.testing.expectEqual(1, applied.changes.rooms.len);
+    try std.testing.expectEqualStrings("!r", applied.changes.rooms[0].room_id);
+    try std.testing.expectEqual(1, applied.changes.rooms[0].sticky_removed.len);
+    try std.testing.expectEqualStrings("$1", applied.changes.rooms[0].sticky_removed[0]);
+    try expectIds(&.{}, store.room("!r").?.sticky.items);
+}
+
 test "applying sticky events cleans up after every allocation failure" {
     try oom.sweep(struct {
         fn run(allocator: std.mem.Allocator) !void {

@@ -271,7 +271,7 @@ fn applyInner(self: *SyncStore, since: ?[]const u8, batch: *const sync.Batch, no
     var expired: std.ArrayList([]const u8) = .empty;
     if (now_ms) |now| for (self.rooms.keys(), self.rooms.values()) |id, known| {
         const gone = for (known.sticky.items) |event| {
-            if (now >= event.expires_at_ms) break true;
+            if (!event.isActive(now)) break true;
         } else false;
         if (gone and !rooms.join.map.contains(id) and !rooms.invite.map.contains(id) and !rooms.knock.map.contains(id) and !rooms.leave.map.contains(id))
             try expired.append(stage.arena, try stage.arena.dupe(u8, id));
@@ -554,7 +554,7 @@ const Stage = struct {
         var candidates: std.ArrayList(Candidate) = .empty;
         for (known, 0..) |event, index| {
             if (!joined or targets.contains(event.event_id)) continue;
-            if (self.now_ms) |now| if (now >= event.expires_at_ms) continue;
+            if (self.now_ms) |now| if (!event.isActive(now)) continue;
             try seen.put(lookup, event.event_id, {});
             try candidates.append(lookup, .{ .event = event, .known = index });
         }
