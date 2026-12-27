@@ -9,7 +9,7 @@ const token = "synthetic_tok_access";
 const api = "/_matrix/client/v3/";
 const room_id = "!r/a:example.org";
 const room_path = api ++ "rooms/%21r%2Fa%3Aexample.org";
-const default_body = "{\"room_id\":\"!new:example.org\",\"filter_id\":\"66 6\",\"event_id\":\"$new:example.org\",\"chunk\":[{\"type\":\"m.room.member\",\"state_key\":\"@b:x\"}]}";
+const default_body = "{\"room_id\":\"!new:example.org\",\"filter_id\":\"66 6\",\"event_id\":\"$new:example.org\",\"replacement_room\":\"!next\",\"chunk\":[{\"type\":\"m.room.member\",\"state_key\":\"@b:x\"}]}";
 
 /// A member event with a duplicate key next to a valid one.
 const dupes_body = "{\"chunk\":[{\"type\":\"m.room.member\",\"state_key\":\"@a:x\",\"state_key\":\"@c:x\"},{\"type\":\"m.room.member\",\"state_key\":\"@b:x\"}]}";
@@ -30,8 +30,8 @@ fn handle(_: std.Io, target: []const u8, w: *std.Io.Writer, state: *TestServer) 
     }
     if (std.mem.startsWith(u8, target, "/gateway")) return TestServer.replyJson(w, "502 Bad Gateway", "oops");
     if (std.mem.startsWith(u8, target, "/array")) return TestServer.replyJson(w, "200 OK", "[]");
-    if (std.mem.startsWith(u8, target, "/wrong-type")) return TestServer.replyJson(w, "200 OK", "{\"room_id\":[33],\"filter_id\":7,\"event_id\":[1],\"chunk\":7}");
-    if (std.mem.startsWith(u8, target, "/wrong-id")) return TestServer.replyJson(w, "200 OK", "{\"room_id\":\"#a:x\",\"filter_id\":\"{}\",\"event_id\":\"x\",\"chunk\":{}}");
+    if (std.mem.startsWith(u8, target, "/wrong-type")) return TestServer.replyJson(w, "200 OK", "{\"room_id\":[33],\"filter_id\":7,\"event_id\":[1],\"replacement_room\":[33],\"chunk\":7}");
+    if (std.mem.startsWith(u8, target, "/wrong-id")) return TestServer.replyJson(w, "200 OK", "{\"room_id\":\"#a:x\",\"filter_id\":\"{}\",\"event_id\":\"x\",\"replacement_room\":\"#a:x\",\"chunk\":{}}");
     if (std.mem.startsWith(u8, target, "/long")) return TestServer.replyJson(w, "200 OK", "{\"extra\":\"" ++ @as([200]u8, @splat('x')) ++ "\"}");
     if (std.mem.startsWith(u8, target, "/dupes")) return TestServer.replyJson(w, "200 OK", dupes_body);
     if (std.mem.startsWith(u8, target, "/drop")) return false;
@@ -108,6 +108,9 @@ const Call = enum {
     redact,
     get_account_data,
     set_account_data,
+    get_room_account_data,
+    set_room_account_data,
+    upgrade,
 
     /// Returns null on success.
     fn run(call: Call, fixture: *Fixture, session: matrix.auth.Session, allocator: std.mem.Allocator, options: rooms.Options) rooms.Error!?rooms.Failure {
@@ -131,6 +134,9 @@ const Call = enum {
             .redact => failure(allocator, try rooms.redact(http, allocator, &session, .{ .room_id = room_id, .event_id = "$e", .transaction_id = "t" }, options)),
             .get_account_data => failure(allocator, try account_data.get(http, allocator, &session, "m.direct", .{ .max_body_bytes = options.max_body_bytes, .timeout = options.timeout })),
             .set_account_data => failure(allocator, try account_data.set(http, allocator, &session, "m.direct", "{}", .{ .max_body_bytes = options.max_body_bytes, .timeout = options.timeout })),
+            .get_room_account_data => failure(allocator, try account_data.getRoom(http, allocator, &session, room_id, "m.tag", .{ .max_body_bytes = options.max_body_bytes, .timeout = options.timeout })),
+            .set_room_account_data => failure(allocator, try account_data.setRoom(http, allocator, &session, room_id, "m.tag", "{}", .{ .max_body_bytes = options.max_body_bytes, .timeout = options.timeout })),
+            .upgrade => failure(allocator, try rooms.upgrade(http, allocator, &session, .{ .room_id = room_id, .new_version = "12" }, options)),
         };
     }
 
@@ -439,6 +445,73 @@ test "account data is read and written for the session's user" {
     try std.testing.expectEqual(requests, fixture.server.accepted.load(.acquire));
 }
 
+test "room account data is read and written for the session's user" {
+    const allocator = std.testing.allocator;
+    var fixture: Fixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const http = &fixture.client;
+    const path = api ++ "user/%40alice%2Fb%3Aexample.org/rooms/%21r%2Fa%3Aexample.org/account_data/m.a%2Fb";
+
+    var stored = try account_data.setRoom(http, allocator, &fixture.session, room_id, "m.a/b", " {\"n\":1.0}", .{});
+    defer stored.deinit(allocator);
+    try std.testing.expect(stored == .done);
+    try fixture.expectRequest("PUT", path, " {\"n\":1.0}");
+    var loaded = try account_data.getRoom(http, allocator, &fixture.session, room_id, "m.a/b", .{});
+    defer loaded.deinit(allocator);
+    try std.testing.expectEqualStrings(default_body, loaded.content);
+    try fixture.expectRequest("GET", path, "");
+    try fixture.usePath("/missing");
+    var missing = try account_data.getRoom(http, allocator, &fixture.session, room_id, "m.a/b", .{});
+    defer missing.deinit(allocator);
+    try std.testing.expect(missing == .not_found);
+
+    const requests = fixture.server.accepted.load(.acquire);
+    for ([_][3][]const u8{
+        .{ "", "t", "{}" },
+        .{ "#a:x", "t", "{}" },
+        .{ "!a\x00", "t", "{}" },
+        .{ room_id, "", "{}" },
+        .{ room_id, ".", "{}" },
+        .{ room_id, "..", "{}" },
+        .{ room_id, "a\x00", "{}" },
+        .{ room_id, "\xff", "{}" },
+    }) |bad| {
+        try expectRefused(allocator, account_data.setRoom(http, allocator, &fixture.session, bad[0], bad[1], bad[2], .{}));
+        try expectRefused(allocator, account_data.getRoom(http, allocator, &fixture.session, bad[0], bad[1], .{}));
+    }
+    for ([_][]const u8{ "", "[]", "{", "{} {}" }) |bad|
+        try expectRefused(allocator, account_data.setRoom(http, allocator, &fixture.session, room_id, "t", bad, .{}));
+    var foreign = fixture.session;
+    var user_id = "alice".*;
+    foreign.user_id = &user_id;
+    try expectRefused(allocator, account_data.setRoom(http, allocator, &foreign, room_id, "t", "{}", .{}));
+    try expectRefused(allocator, account_data.getRoom(http, allocator, &foreign, room_id, "t", .{}));
+    try std.testing.expectEqual(requests, fixture.server.accepted.load(.acquire));
+}
+
+test "upgrade sends the new version and returns the replacement room" {
+    const allocator = std.testing.allocator;
+    var fixture: Fixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const http = &fixture.client;
+    var outcome = try rooms.upgrade(http, allocator, &fixture.session, .{ .room_id = room_id, .new_version = "org.\"x\"" }, .{});
+    defer outcome.deinit(allocator);
+    try std.testing.expectEqualStrings("!next", outcome.upgraded.replacement_room);
+    try fixture.expectRequest("POST", room_path ++ "/upgrade", "{\"new_version\":\"org.\\\"x\\\"\"}");
+
+    const requests = fixture.server.accepted.load(.acquire);
+    for ([_]rooms.UpgradeRequest{
+        .{ .room_id = "", .new_version = "12" },
+        .{ .room_id = "#a:x", .new_version = "12" },
+        .{ .room_id = room_id, .new_version = "" },
+        .{ .room_id = room_id, .new_version = "1\x00" },
+        .{ .room_id = room_id, .new_version = "\xff" },
+    }) |bad| try expectRefused(allocator, rooms.upgrade(http, allocator, &fixture.session, bad, .{}));
+    try std.testing.expectEqual(requests, fixture.server.accepted.load(.acquire));
+}
+
 test "every endpoint classifies failures after one attempt" {
     const allocator = std.testing.allocator;
     var fixture: Fixture = undefined;
@@ -459,7 +532,7 @@ test "every endpoint classifies failures after one attempt" {
             .{ .path = "/long", .options = .{ .max_body_bytes = 100 }, .expected = .response_too_large },
         }) |case| {
             // Not a failure there.
-            if (call == .get_account_data and std.mem.eql(u8, case.path, "/missing")) continue;
+            if ((call == .get_account_data or call == .get_room_account_data) and std.mem.eql(u8, case.path, "/missing")) continue;
             try fixture.usePath(case.path);
             var reason = (try call.run(&fixture, fixture.session, allocator, case.options)).?;
             defer reason.deinit();
@@ -483,7 +556,7 @@ test "every endpoint classifies failures after one attempt" {
         try std.testing.expectEqualStrings("M_UNKNOWN_TOKEN", reason.matrix_error.value.errcode);
         requests += 1;
     }
-    for ([_]Call{ .create, .join, .knock, .filter, .members, .put_state, .redact }) |call| for ([_][]const u8{ "/wrong-type", "/wrong-id", "/long" }) |path| {
+    for ([_]Call{ .create, .join, .knock, .filter, .members, .put_state, .redact, .upgrade }) |call| for ([_][]const u8{ "/wrong-type", "/wrong-id", "/long" }) |path| {
         try fixture.usePath(path);
         var reason = (try call.run(&fixture, fixture.session, allocator, .{})).?;
         defer reason.deinit();
