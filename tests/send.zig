@@ -699,6 +699,23 @@ test "sendEvent checks the room and puts the content unchanged under its encoded
     try fixture.expectCounts(2, 1);
 }
 
+test "sendEvent asks for a sticky event" {
+    const allocator = std.testing.allocator;
+    var fixture: Fixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    var event = reaction;
+    event.sticky_duration_ms = 60000;
+    var outcome = try fixture.client.sendEvent(allocator, event, .{});
+    defer outcome.deinit(allocator);
+    try std.testing.expect(outcome == .sent);
+    try std.testing.expectStringEndsWith(fixture.server.lastTarget(), "/txn%201%2F%3F%23?sticky_duration_ms=60000&org.matrix.msc4354.sticky_duration_ms=60000");
+
+    event.sticky_duration_ms = 0;
+    try expectEventFailure(&fixture, event, .invalid_request);
+    try fixture.expectCounts(2, 1);
+}
+
 test "sendEvent refuses invalid events before connecting" {
     var fixture: Fixture = undefined;
     try fixture.init();

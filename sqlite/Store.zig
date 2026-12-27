@@ -145,6 +145,19 @@ const migrations = [_][]const u8{
     \\ALTER TABLE outbox ADD COLUMN formatted_body BLOB;
     \\ALTER TABLE outbox ADD COLUMN mentions BLOB;
     ,
+    // Sticky events as the server sent them, so encrypted ones stay encrypted. The times are
+    // milliseconds of the wall clock, so time that passes while the file is closed counts.
+    \\CREATE TABLE sticky (
+    \\  id INTEGER PRIMARY KEY,
+    \\  room INTEGER NOT NULL REFERENCES room (id),
+    \\  event_id BLOB NOT NULL,
+    \\  sender BLOB NOT NULL,
+    \\  json BLOB NOT NULL,
+    \\  received_at INTEGER NOT NULL,
+    \\  expires_at INTEGER NOT NULL,
+    \\  UNIQUE (room, event_id)
+    \\) STRICT;
+    ,
 };
 
 /// Opens or creates the database at `path` for `account`. The content is not encrypted and never
@@ -389,6 +402,23 @@ fn saveRoom(connection: Connection, allocator: std.mem.Allocator, change: SyncSt
         position = try nextPosition(position);
         try insert.run(&.{ key, .{ .blob = event.event_id }, .{ .blob = event.event.bytes }, .{ .int = position } });
     }
+    if (change.sticky_removed.len != 0) {
+        var delete = try connection.prepare("DELETE FROM sticky WHERE room = ? AND event_id = ?");
+        defer delete.deinit();
+        for (change.sticky_removed) |event_id| try delete.run(&.{ key, .{ .blob = event_id } });
+    }
+    if (change.sticky.len != 0) {
+        var add = try connection.prepare("INSERT INTO sticky (room, event_id, sender, json, received_at, expires_at) VALUES (?, ?, ?, ?, ?, ?)");
+        defer add.deinit();
+        for (change.sticky) |event| try add.run(&.{
+            key,
+            .{ .blob = event.event_id },
+            .{ .blob = event.sender },
+            .{ .blob = event.event.bytes },
+            unsigned(event.received_at_ms),
+            unsigned(event.expires_at_ms),
+        });
+    }
     if (change.timeline.len != 0) try reconcileRoom(connection, allocator, change.room_id, change.timeline);
 }
 
@@ -459,6 +489,7 @@ pub fn load(self: *Store, allocator: std.mem.Allocator) Connection.Error!SyncSto
     try loadEvents(connection, &store, "SELECT room_id, event_type, state_key, json FROM state JOIN room ON room.id = state.room", .state);
     try loadEvents(connection, &store, "SELECT room_id, event_type, x'', json FROM room_account_data JOIN room ON room.id = room_account_data.room", .account_data);
     try loadEvents(connection, &store, "SELECT NULL, event_type, x'', json FROM account_data", .account_data);
+    try loadSticky(connection, &store);
 
     var account = try connection.prepare("SELECT next_batch FROM account");
     defer account.deinit();
@@ -521,6 +552,21 @@ fn loadEvents(connection: Connection, store: *SyncStore, sql: []const u8, kind: 
             .account_data => store.restoreAccountData(try select.optionalBlob(0), write),
         }) catch |err| return restoreFailure(err);
     }
+}
+
+fn loadSticky(connection: Connection, store: *SyncStore) Connection.Error!void {
+    var select = try connection.prepare(
+        \\SELECT room_id, event_id, sender, json, received_at, expires_at
+        \\FROM sticky JOIN room ON room.id = sticky.room ORDER BY sticky.id
+    );
+    defer select.deinit();
+    while (try select.step()) store.restoreSticky(try select.blob(0), .{
+        .event_id = try select.blob(1),
+        .sender = try select.blob(2),
+        .event = .{ .bytes = try select.blob(3) },
+        .received_at_ms = @bitCast(try select.int(4)),
+        .expires_at_ms = @bitCast(try select.int(5)),
+    }) catch |err| return restoreFailure(err);
 }
 
 fn restoreFailure(err: SyncStore.RestoreError) Connection.Error {
@@ -948,6 +994,8 @@ test "version 2 adds the outbox and keeps the sync state" {
 
     try migrate(store.connection, migrations[0..2]);
     try std.testing.expectEqual(2, try queryInt(store.connection, "PRAGMA user_version"));
+    // The functions need the tables of the newest version.
+    try migrate(store.connection, &migrations);
     try bindAccount(store.connection, .{ .user_id = "@a:x", .device_id = "D" });
     var loaded = try store.load(allocator);
     defer loaded.deinit();
@@ -960,8 +1008,6 @@ test "version 2 adds the outbox and keeps the sync state" {
     defer events.deinit();
     try std.testing.expectEqual(1, events.items.len);
 
-    // The outbox functions need the columns of version 4.
-    try migrate(store.connection, &migrations);
     try std.testing.expectEqual(1, try store.enqueueOutbox(.{ .room_id = "!r", .transaction_id = "t", .body = "b" }));
     try store.markOutboxSent("t", "$2");
     var outbox_entries = try store.outbox(allocator);
@@ -978,7 +1024,7 @@ test "version 4 keeps queued messages and saves formatted ones" {
     defer store.close();
     try migrate(store.connection, migrations[0..3]);
     try store.connection.exec("INSERT INTO outbox (transaction_id, room_id, msgtype, body, status) VALUES (CAST('t' AS BLOB), CAST('!r' AS BLOB), 0, CAST('b' AS BLOB), 0)");
-    try migrate(store.connection, &migrations);
+    try migrate(store.connection, migrations[0..4]);
     try std.testing.expectEqual(4, try queryInt(store.connection, "PRAGMA user_version"));
     _ = try store.enqueueOutbox(.{ .room_id = "!r", .transaction_id = "u", .body = "b", .formatted_body = "<i>b</i>", .mentions = .{ .room = true } });
     var entries = try store.outbox(allocator);
@@ -994,6 +1040,25 @@ test "version 4 keeps queued messages and saves formatted ones" {
         try std.testing.expectError(error.Corrupt, store.outbox(allocator));
         try std.testing.expectError(error.Corrupt, store.loadOutbox(allocator));
     }
+}
+
+test "version 5 adds sticky events, keeps the sync state and refuses a downgrade" {
+    const allocator = std.testing.allocator;
+    var store: Store = .{ .connection = try Connection.open(":memory:", .{}) };
+    defer store.close();
+    try migrate(store.connection, migrations[0..4]);
+    try bindAccount(store.connection, .{ .user_id = "@a:x", .device_id = "D" });
+    try store.connection.exec(
+        \\UPDATE account SET next_batch = CAST('s1' AS BLOB);
+        \\INSERT INTO room (id, room_id, membership) VALUES (1, CAST('!r' AS BLOB), 0);
+    );
+    try migrate(store.connection, migrations[0..5]);
+    try std.testing.expectEqual(5, try queryInt(store.connection, "PRAGMA user_version"));
+    var loaded = try store.load(allocator);
+    defer loaded.deinit();
+    try std.testing.expectEqualStrings("s1", loaded.next_batch.?);
+    try std.testing.expectEqual(0, loaded.room("!r").?.sticky.items.len);
+    try std.testing.expectError(error.NewerVersion, migrate(store.connection, migrations[0..4]));
 }
 
 test "version 3 makes room in every gap and keeps the order" {
@@ -1026,7 +1091,8 @@ test "version 3 makes room in every gap and keeps the order" {
         const filled = try store.fillGap(allocator, "!r", gap, .{ .start = "", .chunk = &.{.{ .bytes = body }} });
         try std.testing.expect(filled.closed);
     }
-    // A new event continues after the migrated ones.
+    // A new event continues after the migrated ones. `load` needs the tables of the newest version.
+    try migrate(store.connection, &migrations);
     var sync_store = try store.load(allocator);
     defer sync_store.deinit();
     const doc = try matrix.sync.parseBatch(allocator,

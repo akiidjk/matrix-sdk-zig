@@ -620,6 +620,8 @@ const SyntheticHomeserver = struct {
     otks: std.StringHashMapUnmanaged(std.StringHashMapUnmanaged(std.StringHashMapUnmanaged([]u8))) = .empty,
     to_device_queues: std.StringHashMapUnmanaged(std.ArrayList([]u8)) = .empty,
     room_events: std.ArrayList([]u8) = .empty,
+    /// Target and body of every request.
+    traffic: std.ArrayList(u8) = .empty,
     txn_event_ids: std.StringHashMapUnmanaged([]u8) = .empty,
     event_counter: usize = 0,
     send_count: usize = 0,
@@ -693,6 +695,7 @@ const SyntheticHomeserver = struct {
 
         for (self.room_events.items) |ev| self.allocator.free(ev);
         self.room_events.deinit(self.allocator);
+        self.traffic.deinit(self.allocator);
     }
 
     fn url(self: *const SyntheticHomeserver, buf: []u8) ![]const u8 {
@@ -765,6 +768,7 @@ const SyntheticHomeserver = struct {
         var arena = std.heap.ArenaAllocator.init(self.allocator);
         defer arena.deinit();
         const a = arena.allocator();
+        try self.traffic.print(self.allocator, "{s} {s}\n{s}\n", .{ method, target, body });
 
         if (std.mem.eql(u8, method, "POST") and std.mem.eql(u8, target, "/_matrix/client/v3/keys/upload")) {
             const parsed = try std.json.parseFromSliceLeaky(std.json.Value, a, body, .{});
@@ -941,6 +945,19 @@ const SyntheticHomeserver = struct {
                 return .{ .body = try self.allocator.dupe(u8, ""), .drop = true };
             }
             return .{ .body = try std.json.Stringify.valueAlloc(self.allocator, .{ .event_id = event_id }, .{}) };
+        }
+
+        // The delayed event goes into the room at once.
+        if (std.mem.eql(u8, method, "PUT") and std.mem.eql(u8, target, "/_matrix/client/v3/rooms/" ++ encoded_room ++ "/delayed_event/m.room.encrypted/t-leave")) {
+            const request = try std.json.parseFromSliceLeaky(std.json.Value, a, body, .{});
+            try self.room_events.append(self.allocator, try std.json.Stringify.valueAlloc(self.allocator, .{
+                .type = "m.room.encrypted",
+                .sender = sender,
+                .event_id = "$delayed:example.org",
+                .origin_server_ts = 1,
+                .content = request.object.get("content").?,
+            }, .{}));
+            return .{ .body = try self.allocator.dupe(u8, "{\"delay_id\":\"d1\"}") };
         }
 
         return error.UnexpectedTarget;
@@ -1355,7 +1372,7 @@ test "encrypted relations keep m.relates_to in cleartext and reconcile after dec
     try std.testing.expect(redacted.content(edit_id) == null);
 }
 
-test "call events cross an encrypted room and decode after decryption" {
+test "every call event crosses an encrypted room without plaintext and decodes after decryption" {
     const allocator = std.testing.allocator;
     const io = std.testing.io;
     var env: RelationRoom = .{};
@@ -1363,26 +1380,130 @@ test "call events cross an encrypted room and decode after decryption" {
     defer env.deinit(allocator);
 
     const calls = matrix.calls;
-    const invite: calls.Content = .{
-        .call_id = "c1",
-        .party_id = "p1",
-        .message = .{ .invite = .{ .offer = .{ .type = "offer", .sdp = "v=0 192.0.2.1" }, .lifetime_ms = 90000 } },
+    const streams = [_]calls.Stream{.{ .id = "stream-secret", .purpose = .@"m.usermedia" }};
+    const sdp = "v=0 192.0.2.1";
+    const messages = [_]calls.Content.Message{
+        .{ .invite = .{ .offer = .{ .type = "offer", .sdp = sdp }, .lifetime_ms = 90000, .streams = &streams, .capabilities = .{ .dtmf = true } } },
+        .{ .candidates = &.{.{ .candidate = "candidate 192.0.2.1", .sdp_mid = "0" }} },
+        .{ .answer = .{ .answer = .{ .type = "answer", .sdp = sdp } } },
+        .{ .select_answer = "party-secret" },
+        .reject,
+        .{ .hangup = .user_busy },
+        .{ .negotiate = .{ .description = .{ .type = "offer", .sdp = sdp }, .lifetime_ms = 90000 } },
+        .{ .sdp_stream_metadata_changed = &streams },
     };
-    const content = try calls.toJsonAlloc(allocator, invite);
-    defer allocator.free(content);
-    allocator.free(try env.send(io, allocator, invite.eventType(), "t-call", content));
+    comptime std.debug.assert(messages.len == @typeInfo(calls.Content.Message).@"union".field_names.len);
+    for (messages, 0..) |message, index| {
+        const outgoing: calls.Content = .{ .call_id = "call-secret", .party_id = "p1", .message = message };
+        const content = try calls.toJsonAlloc(allocator, outgoing);
+        defer allocator.free(content);
+        var txn: [8]u8 = undefined;
+        allocator.free(try env.send(io, allocator, outgoing.eventType(), try std.fmt.bufPrint(&txn, "t{d}", .{index}), content));
+    }
 
-    try std.testing.expectEqual(1, env.server.room_events.items.len);
-    const raw = env.server.room_events.items[0];
-    try std.testing.expect(std.mem.find(u8, raw, "192.0.2.1") == null);
-    try std.testing.expect(std.mem.find(u8, raw, "m.call") == null);
+    try std.testing.expectEqual(messages.len, env.server.room_events.items.len);
+    for ([_][]const u8{ "m.call", "192.0.2.1", "call-secret", "party-secret", "stream-secret", "user_busy" }) |secret|
+        try std.testing.expect(std.mem.find(u8, env.server.traffic.items, secret) == null);
 
     try env.shareKeysWithBob(io, allocator);
-    var decrypted = try env.bob_client.decryptRoomEvent(io, allocator, room_id, .{ .bytes = raw });
+    for (messages, env.server.room_events.items) |message, raw| {
+        var decrypted = try env.bob_client.decryptRoomEvent(io, allocator, room_id, .{ .bytes = raw });
+        defer decrypted.deinit(allocator);
+        const call = (try calls.Call.parse(try matrix.Event.fromValue(decrypted.event))).?;
+        try std.testing.expectEqualStrings("call-secret", call.call_id);
+        try std.testing.expectEqualStrings(@tagName(message), @tagName(call.body));
+        switch (call.body) {
+            .invite => |invite| {
+                try std.testing.expectEqualStrings(sdp, invite.offer.sdp);
+                try std.testing.expectEqual(true, invite.capabilities.?.dtmf);
+            },
+            .select_answer => |party| try std.testing.expectEqualStrings("party-secret", party),
+            else => {},
+        }
+    }
+}
+
+test "an encrypted sticky membership and its delayed leave show the server no plaintext" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var arena_state = std.heap.ArenaAllocator.init(allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var env: RelationRoom = .{};
+    try env.start(io, allocator);
+    defer env.deinit(allocator);
+
+    const rtc = matrix.rtc;
+    const leave = try rtc.membershipJsonAlloc(arena, .{ .sticky_leave = .{ .slot_id = "m.call#ROOM", .member_id = "member-secret" } });
+    var event: Client.RoomEvent = .{
+        .room_id = room_id,
+        .event_type = "m.rtc.member",
+        .transaction_id = "t-join",
+        .content_json = "{\"slot_id\":\"m.call#ROOM\",\"sticky_key\":\"member-secret\",\"application\":{\"type\":\"m.call\"},\"member\":{\"id\":\"member-secret\",\"membership\":\"join\"},\"rtc_transports\":[]}",
+        .sticky_duration_ms = 0,
+    };
+    var refused = try env.alice_client.sendEncryptedEvent(io, allocator, &env.http, &env.alice_session, event, .{});
+    defer refused.deinit(allocator);
+    try std.testing.expect(refused.failed == .invalid_request);
+
+    event.sticky_duration_ms = 60000;
+    var sent = try env.alice_client.sendEncryptedEvent(io, allocator, &env.http, &env.alice_session, event, .{});
+    defer sent.deinit(allocator);
+    try std.testing.expect(sent == .sent);
+    try std.testing.expect(std.mem.find(u8, env.server.traffic.items, "/send/m.room.encrypted/t-join?sticky_duration_ms=60000&org.matrix.msc4354.sticky_duration_ms=60000\n") != null);
+
+    event.transaction_id = "t-leave";
+    event.content_json = leave;
+    var prepared = try env.alice_client.prepareEncryptedDelayedEvent(io, allocator, &env.http, &env.alice_session, event, .{});
+    defer prepared.deinit(allocator);
+    // Preparing sends nothing to the room.
+    try std.testing.expectEqual(1, env.server.room_events.items.len);
+    var scheduled = try matrix.delayed_events.schedule(&env.http, allocator, &env.alice_session, .{
+        .mode = .stable,
+        .room_id = room_id,
+        .event_type = "m.room.encrypted",
+        .transaction_id = "t-leave",
+        .content_json = prepared.content_json,
+        .delay_ms = 10000,
+        .sticky_duration_ms = 60000,
+    }, .{});
+    defer scheduled.deinit(allocator);
+    try std.testing.expectEqualStrings("d1", scheduled.delay_id);
+    for ([_][]const u8{ "m.rtc.member", "member-secret", "m.call" }) |secret|
+        try std.testing.expect(std.mem.find(u8, env.server.traffic.items, secret) == null);
+
+    try env.shareKeysWithBob(io, allocator);
+    var decrypted = try env.bob_client.decryptRoomEvent(io, allocator, room_id, .{ .bytes = env.server.room_events.items[1] });
     defer decrypted.deinit(allocator);
-    const call = (try calls.Call.parse(try matrix.Event.fromValue(decrypted.event))).?;
-    try std.testing.expectEqualStrings("c1", call.call_id);
-    try std.testing.expectEqualStrings("v=0 192.0.2.1", call.body.invite.offer.sdp);
+    try std.testing.expectEqualStrings("m.rtc.member", decrypted.event.object.get("type").?.string);
+    try std.testing.expectEqualStrings("member-secret", decrypted.event.object.get("content").?.object.get("member").?.object.get("id").?.string);
+}
+
+test "preparing a delayed event fails in a room without encryption and cleans up after every allocation failure" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var env: RelationRoom = .{};
+    try env.start(io, allocator);
+    defer env.deinit(allocator);
+    const event: Client.RoomEvent = .{ .room_id = room_id, .event_type = "m.rtc.member", .transaction_id = "t", .content_json = "{}" };
+
+    env.server.encryption_json = "{}";
+    var refused = try env.alice_client.prepareEncryptedDelayedEvent(io, allocator, &env.http, &env.alice_session, event, .{});
+    defer refused.deinit(allocator);
+    try std.testing.expect(refused == .failed);
+    try std.testing.expectEqual(0, env.server.to_device_count);
+    env.server.encryption_json = "{\"algorithm\":\"m.megolm.v1.aes-sha2\"}";
+
+    var fail_index: usize = 0;
+    while (true) : (fail_index += 1) {
+        var failing = std.testing.FailingAllocator.init(allocator, .{ .fail_index = fail_index, .resize_fail_index = 0 });
+        if (env.alice_client.prepareEncryptedDelayedEvent(io, failing.allocator(), &env.http, &env.alice_session, event, .{})) |outcome| {
+            var owned = outcome;
+            owned.deinit(failing.allocator());
+        } else |err| try std.testing.expectEqual(error.OutOfMemory, err);
+        try std.testing.expectEqual(failing.allocated_bytes, failing.freed_bytes);
+        if (!failing.has_induced_failure) break;
+    }
 }
 
 test "decryption takes m.relates_to from the cleartext content only" {

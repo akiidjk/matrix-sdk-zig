@@ -19,6 +19,12 @@ pub fn apply(store: *SyncStore, since: ?[]const u8, body: []const u8) !Applied {
     return .{ .changes = try store.apply(since, &doc.value), .doc = doc };
 }
 
+pub fn applyAt(store: *SyncStore, now_ms: u64, body: []const u8) !Applied {
+    const doc = try matrix.sync.parseBatch(store.allocator, body);
+    errdefer doc.deinit();
+    return .{ .changes = try store.applyAt(store.next_batch, &doc.value, now_ms), .doc = doc };
+}
+
 pub fn step(store: *SyncStore, since: ?[]const u8, body: []const u8) !void {
     var applied = try apply(store, since, body);
     applied.deinit();
@@ -73,6 +79,7 @@ pub fn expectSameStore(expected: *const SyncStore, actual: *const SyncStore) !vo
         try expectSameEvents(want.account_data, got.account_data);
         try std.testing.expectEqualDeep(want.heroes, got.heroes);
         try std.testing.expectEqualDeep(want.recent_event_ids.items, got.recent_event_ids.items);
+        try std.testing.expectEqualDeep(want.sticky.items, got.sticky.items);
         try std.testing.expectEqual(want.joined_member_count, got.joined_member_count);
         try std.testing.expectEqual(want.invited_member_count, got.invited_member_count);
         try std.testing.expectEqual(want.highlight_count, got.highlight_count);

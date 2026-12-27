@@ -51,6 +51,7 @@ pub const calls = @import("calls.zig");
 pub const openid = @import("openid.zig");
 pub const delayed_events = @import("delayed_events.zig");
 pub const rtc = @import("rtc.zig");
+pub const sticky = @import("sticky.zig");
 pub const media = @import("media.zig");
 const json = @import("json.zig");
 pub const JsonError = json.Error;

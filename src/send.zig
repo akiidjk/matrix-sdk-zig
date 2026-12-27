@@ -8,6 +8,7 @@ const identifiers = @import("identifiers.zig");
 const json = @import("json.zig");
 const media_events = @import("media_events.zig");
 const secret = @import("secret.zig");
+const sticky = @import("sticky.zig");
 const SyncClient = @import("SyncClient.zig");
 const errors = @import("errors.zig");
 const uri = @import("uri.zig");
@@ -74,6 +75,8 @@ pub const EventMessage = struct {
     event_type: []const u8,
     /// A JSON object, sent unchanged.
     content_json: []const u8,
+    /// Makes the event sticky. Positive. The server shortens it to `sticky.max_duration_ms`.
+    sticky_duration_ms: ?u64 = null,
 };
 
 /// Slices are borrowed for the duration of the call.
@@ -193,7 +196,7 @@ pub fn sendText(
     if (!isValid(message)) return .{ .failed = .invalid_request };
     const content = try textContentAlloc(allocator, message);
     defer allocator.free(content);
-    return sendContent(client, allocator, message_path, message.room_id, message.transaction_id, content, options);
+    return sendContent(client, allocator, message_path, message.room_id, message.transaction_id, content, null, options);
 }
 
 /// Encodes the JSON content of the `m.room.message` event. Does not validate `message`.
@@ -228,7 +231,7 @@ pub fn sendMedia(
         error.InvalidMediaEvent => return .{ .failed = .invalid_request },
     };
     defer allocator.free(content);
-    return sendContent(client, allocator, message_path, message.room_id, message.transaction_id, content, options);
+    return sendContent(client, allocator, message_path, message.room_id, message.transaction_id, content, null, options);
 }
 
 /// Sends one call event, such as `m.call.invite`. Has the contract of `sendText`, including its
@@ -251,7 +254,7 @@ pub fn sendCall(
     const path = switch (message.content.message) {
         inline else => |_, tag| "/send/m.call." ++ @tagName(tag) ++ "/",
     };
-    return sendContent(client, allocator, path, message.room_id, message.transaction_id, content, options);
+    return sendContent(client, allocator, path, message.room_id, message.transaction_id, content, null, options);
 }
 
 /// Sends one unencrypted message event of any type, such as `m.reaction` or an `m.replace` edit. Has
@@ -267,11 +270,11 @@ pub fn sendEvent(
     options: Options,
 ) Error!Outcome {
     if (!isValid(.{ .room_id = message.room_id, .transaction_id = message.transaction_id, .body = "" }) or
-        !isMessageType(message.event_type) or !try json.isObject(allocator, message.content_json))
+        !isMessageType(message.event_type) or !(sticky.Query{ .duration_ms = message.sticky_duration_ms }).isValid() or !try json.isObject(allocator, message.content_json))
         return .{ .failed = .invalid_request };
     const path = try std.fmt.allocPrint(allocator, "/send/{f}/", .{uri.escaped(message.event_type)});
     defer allocator.free(path);
-    return sendContent(client, allocator, path, message.room_id, message.transaction_id, message.content_json, options);
+    return sendContent(client, allocator, path, message.room_id, message.transaction_id, message.content_json, message.sticky_duration_ms, options);
 }
 
 fn isMessageType(event_type: []const u8) bool {
@@ -297,6 +300,7 @@ fn sendContent(
     room_id: []const u8,
     transaction_id: []const u8,
     content: []const u8,
+    sticky_duration_ms: ?u64,
     options: Options,
 ) Error!Outcome {
     if (try storeRefusal(client, room_id)) |reason| return .{ .failed = reason };
@@ -326,7 +330,9 @@ fn sendContent(
     // A concurrent sync may have learned more during the check.
     if (try storeRefusal(client, room_id)) |reason| return .{ .failed = reason };
 
-    const target = try roomUrl(allocator, rooms_url, room_id, send_path, transaction_id);
+    const base = try roomUrl(allocator, rooms_url, room_id, send_path, transaction_id);
+    defer allocator.free(base);
+    const target = try std.fmt.allocPrint(allocator, "{s}{f}", .{ base, sticky.Query{ .duration_ms = sticky_duration_ms } });
     defer allocator.free(target);
     var response = client.http.put(allocator, target, content, .{
         .content_type = HttpClient.json_content_type,

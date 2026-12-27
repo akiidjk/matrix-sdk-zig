@@ -95,9 +95,10 @@ pub fn next(self: *SyncClient, options: NextOptions) sync.Error!Outcome {
         .synced => |*response| {
             errdefer response.deinit(allocator);
             const io = self.http.client.io;
+            const now_ms: u64 = @intCast(@max(0, std.Io.Clock.real.now(io).toMilliseconds()));
             try self.store_mutex.lock(io);
             defer self.store_mutex.unlock(io);
-            const changes = self.store.apply(since, response.batch()) catch |err| switch (err) {
+            const changes = self.store.applyAt(since, response.batch(), now_ms) catch |err| switch (err) {
                 error.OutOfMemory => return error.OutOfMemory,
                 error.StaleBatch => unreachable, // `since` is the checkpoint.
             };

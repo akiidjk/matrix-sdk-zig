@@ -161,6 +161,7 @@ test {
     _ = @import("delayed_events.zig");
     _ = @import("rtc.zig");
     _ = @import("rtc_membership.zig");
+    _ = @import("sticky.zig");
     _ = @import("permissions.zig");
     _ = @import("profile.zig");
     _ = @import("devices.zig");
