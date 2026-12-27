@@ -43,6 +43,7 @@ pub const profile = @import("profile.zig");
 pub const devices = @import("devices.zig");
 pub const presence = @import("presence.zig");
 pub const account = @import("account.zig");
+pub const report = @import("report.zig");
 pub const search = @import("search.zig");
 pub const push_rules = @import("push_rules.zig");
 pub const notifications = @import("notifications.zig");

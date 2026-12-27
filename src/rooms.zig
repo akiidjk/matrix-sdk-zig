@@ -1,5 +1,5 @@
-//! Matrix v1.19 room creation, membership, moderation, member and state access, redaction, typing,
-//! receipts, read markers and filter upload.
+//! Matrix v1.19 room creation, upgrades, membership, moderation, member and state access, redaction,
+//! typing, receipts, read markers and filter upload.
 //!
 //! Every function sends one authenticated request, without retries or redirects. It validates its
 //! input before connecting and zeroes the temporary `Authorization` header buffer before freeing it.
@@ -69,6 +69,22 @@ pub const RoomOutcome = union(enum) {
     pub fn deinit(self: *RoomOutcome, allocator: std.mem.Allocator) void {
         switch (self.*) {
             .room_id => |id| allocator.free(id),
+            .failed => |*reason| reason.deinit(),
+        }
+        self.* = undefined;
+    }
+};
+
+pub const UpgradeOutcome = union(enum) {
+    upgraded: struct {
+        /// Validated with `RoomId.parse`.
+        replacement_room: []u8,
+    },
+    failed: Failure,
+
+    pub fn deinit(self: *UpgradeOutcome, allocator: std.mem.Allocator) void {
+        switch (self.*) {
+            .upgraded => |upgraded| allocator.free(upgraded.replacement_room),
             .failed => |*reason| reason.deinit(),
         }
         self.* = undefined;
@@ -215,6 +231,37 @@ fn isValidCreate(allocator: std.mem.Allocator, request: CreateRequest) error{Out
         if (optional) |bytes| if (!try json.isObject(allocator, bytes)) return false;
     }
     return true;
+}
+
+pub const UpgradeRequest = struct {
+    room_id: []const u8,
+    /// Nonempty UTF-8 without NUL. The server answers `M_UNSUPPORTED_ROOM_VERSION` for a version it
+    /// does not support.
+    new_version: []const u8,
+};
+
+/// `POST /_matrix/client/v3/rooms/{roomId}/upgrade`. Replaces the room with a new one and needs the
+/// power level to send `m.room.tombstone`. Repeating it after an unknown result can create a second
+/// room.
+pub fn upgrade(client: *HttpClient, allocator: std.mem.Allocator, session: *const Session, request: UpgradeRequest, options: Options) Error!UpgradeOutcome {
+    const version = request.new_version;
+    if (!isRoomId(request.room_id) or version.len == 0 or std.mem.findScalar(u8, version, 0) != null or !isText(version))
+        return .{ .failed = .invalid_request };
+    const path = try std.fmt.allocPrint(allocator, rooms_path ++ "{f}/upgrade", .{uri.escaped(request.room_id)});
+    defer allocator.free(path);
+    const body = try stringify(allocator, .{ .new_version = version });
+    defer allocator.free(body);
+    var result = try send(client, allocator, session, .post, path, body, options);
+    const response = switch (result) {
+        .ok => |*response| response,
+        .failed => |reason| return .{ .failed = reason },
+    };
+    defer response.deinit(allocator);
+    const doc = try parse(struct { replacement_room: json.String }, allocator, response.body) orelse return .{ .failed = .invalid_response };
+    defer doc.deinit();
+    const id = doc.value.replacement_room.bytes;
+    if (!isRoomId(id)) return .{ .failed = .invalid_response };
+    return .{ .upgraded = .{ .replacement_room = try allocator.dupe(u8, id) } };
 }
 
 pub const JoinRequest = struct {
