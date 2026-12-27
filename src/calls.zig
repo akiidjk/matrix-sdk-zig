@@ -72,6 +72,27 @@ pub const StreamMetadata = struct {
     }
 };
 
+/// Optional features of a party, from MSC2746. The stable specification has no such field. Null means not stated.
+pub const Capabilities = struct {
+    /// Can be transferred to another party.
+    transferee: ?bool = null,
+    dtmf: ?bool = null,
+
+    pub fn jsonStringify(self: Capabilities, w: *std.json.Stringify) std.json.Stringify.Error!void {
+        try w.beginObject();
+        if (self.transferee) |value| try field(w, "m.call.transferee", value);
+        if (self.dtmf) |value| try field(w, "m.call.dtmf", value);
+        try w.endObject();
+    }
+
+    /// Malformed hints count as not stated.
+    fn parse(content: Value) ?Capabilities {
+        const value = content.object.get("capabilities") orelse return null;
+        if (value != .object) return null;
+        return .{ .transferee = boolField(value, "m.call.transferee"), .dtmf = boolField(value, "m.call.dtmf") };
+    }
+};
+
 pub const Candidate = struct {
     /// Empty marks the end of the candidates.
     candidate: []const u8,
@@ -176,9 +197,10 @@ pub const Call = struct {
             invitee: ?UserId,
             /// Null when the sender does not support stream metadata.
             streams: ?StreamMetadata,
+            capabilities: ?Capabilities = null,
         },
         candidates: Candidates,
-        answer: struct { answer: Description, streams: ?StreamMetadata },
+        answer: struct { answer: Description, streams: ?StreamMetadata, capabilities: ?Capabilities = null },
         /// The `party_id` of the chosen answer.
         select_answer: []const u8,
         reject,
@@ -225,6 +247,7 @@ pub const Call = struct {
                         break :invitee UserId.parseHistorical(value.string) catch return error.InvalidCall;
                     } else null,
                     .streams = try streamMetadata(content),
+                    .capabilities = .parse(content),
                 },
             },
             .candidates => candidates: {
@@ -232,7 +255,7 @@ pub const Call = struct {
                 if (list != .array) return error.InvalidCall;
                 break :candidates .{ .candidates = .{ .items = list.array.items } };
             },
-            .answer => .{ .answer = .{ .answer = try description(content, "answer"), .streams = try streamMetadata(content) } },
+            .answer => .{ .answer = .{ .answer = try description(content, "answer"), .streams = try streamMetadata(content), .capabilities = .parse(content) } },
             .select_answer => .{ .select_answer = stringField(content, "selected_party_id") orelse return error.InvalidCall },
             .reject => .reject,
             .hangup => .{ .hangup = .parse(content.object.get("reason")) },
@@ -267,10 +290,14 @@ fn stringField(value: Value, name: []const u8) ?[]const u8 {
     return if (found == .string) found.string else null;
 }
 
+fn boolField(value: Value, name: []const u8) ?bool {
+    if (value != .object) return null;
+    const found = value.object.get(name) orelse return null;
+    return if (found == .bool) found.bool else null;
+}
+
 fn isTrue(value: Value, name: []const u8) bool {
-    if (value != .object) return false;
-    const found = value.object.get(name) orelse return false;
-    return found == .bool and found.bool;
+    return boolField(value, name) orelse false;
 }
 
 /// A nonnegative integer in the Canonical JSON range.
@@ -301,6 +328,7 @@ pub const Content = struct {
             /// A user ID, or null for any user in the room.
             invitee: ?[]const u8 = null,
             streams: ?[]const Stream = null,
+            capabilities: ?Capabilities = null,
         },
         /// Not empty. Each one needs `sdp_mid` or `sdp_m_line_index`, except the end marker.
         candidates: []const Candidate,
@@ -308,6 +336,7 @@ pub const Content = struct {
             /// Of type `answer`.
             answer: Description,
             streams: ?[]const Stream = null,
+            capabilities: ?Capabilities = null,
         },
         select_answer: []const u8,
         reject,
@@ -367,11 +396,13 @@ pub const Content = struct {
                 try field(w, "lifetime", invite.lifetime_ms);
                 if (invite.invitee) |user| try field(w, "invitee", user);
                 try writeStreams(w, invite.streams);
+                if (invite.capabilities) |value| try field(w, "capabilities", value);
             },
             .candidates => |list| try field(w, "candidates", list),
             .answer => |reply| {
                 try field(w, "answer", reply.answer);
                 try writeStreams(w, reply.streams);
+                if (reply.capabilities) |value| try field(w, "capabilities", value);
             },
             .select_answer => |party| try field(w, "selected_party_id", party),
             .reject => {},
@@ -444,6 +475,31 @@ pub fn isExpired(lifetime_ms: u64, age_ms: i64, elapsed_ms: u64) bool {
 /// False means: hang up your own call and answer the incoming one.
 pub fn keepsOwnCall(own_call_id: []const u8, incoming_call_id: []const u8) bool {
     return std.mem.order(u8, own_call_id, incoming_call_id) != .gt;
+}
+
+pub const GlareDecision = enum { keep_outgoing, accept_incoming };
+
+/// What to do with an invite to a room that is also being called. `own_call_id` is null while the own
+/// invite is not sent yet. `accept_incoming` means: drop the own call and answer without asking again.
+pub fn resolveGlare(own_call_id: ?[]const u8, incoming_call_id: []const u8) GlareDecision {
+    const own = own_call_id orelse return .accept_incoming;
+    return if (keepsOwnCall(own, incoming_call_id)) .keep_outgoing else .accept_incoming;
+}
+
+/// False for an invite to someone else. An invite without an invitee is for everyone but its sender,
+/// which the caller checks. Other events name no user.
+pub fn isForUser(call: Call, user_id: []const u8) bool {
+    if (call.body != .invite) return true;
+    const invitee = call.body.invite.invitee orelse return true;
+    return std.mem.eql(u8, invitee.bytes, user_id);
+}
+
+/// Whether an event comes from the expected peer. Pass a null `expected_party` until an answer is
+/// accepted, then the `party_id` of that answer, so that later answers and rejects no longer match.
+pub fn matchesParty(call: Call, sender: []const u8, expected_user: []const u8, expected_party: ?[]const u8) bool {
+    if (!std.mem.eql(u8, sender, expected_user)) return false;
+    const expected = expected_party orelse return true;
+    return std.mem.eql(u8, call.party_id orelse return false, expected);
 }
 
 /// A random call or party ID.

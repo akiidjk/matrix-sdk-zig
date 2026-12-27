@@ -380,3 +380,56 @@ test "getTurnServer cleans up after every allocation failure" {
         }.run, .{&fixture});
     }
 }
+
+test "capabilities are read and written without changing content that has none" {
+    var case: Case = .{};
+    defer case.deinit();
+    const offer = ",\"lifetime\":1,\"offer\":{\"type\":\"offer\",\"sdp\":\"v\"}";
+    const invite = try case.call("m.call.invite", "{" ++ ids ++ offer ++ ",\"capabilities\":{\"m.call.transferee\":true,\"m.call.dtmf\":false,\"org.example\":1}}");
+    try std.testing.expectEqualDeep(calls.Capabilities{ .transferee = true, .dtmf = false }, invite.body.invite.capabilities.?);
+    try std.testing.expect(invite.content.object.get("capabilities").?.object.get("org.example") != null);
+    const answer = try case.call("m.call.answer", "{" ++ ids ++ ",\"answer\":{\"type\":\"answer\",\"sdp\":\"v\"},\"capabilities\":{\"m.call.dtmf\":\"yes\"}}");
+    try std.testing.expectEqualDeep(calls.Capabilities{}, answer.body.answer.capabilities.?);
+    // An optional hint must not make the call unreadable.
+    try std.testing.expect((try case.call("m.call.invite", "{" ++ ids ++ offer ++ "}")).body.invite.capabilities == null);
+    try std.testing.expect((try case.call("m.call.invite", "{" ++ ids ++ offer ++ ",\"capabilities\":[]}")).body.invite.capabilities == null);
+
+    try expectContent(outgoingContent(.{ .invite = .{ .offer = offer_description, .lifetime_ms = 1, .capabilities = .{ .transferee = true, .dtmf = false } } }), "m.call.invite", head ++ ",\"offer\":{\"type\":\"offer\",\"sdp\":\"v=0\"},\"lifetime\":1,\"capabilities\":{\"m.call.transferee\":true,\"m.call.dtmf\":false}}");
+    try expectContent(outgoingContent(.{ .answer = .{ .answer = answer_description, .capabilities = .{ .dtmf = true } } }), "m.call.answer", head ++ ",\"answer\":{\"type\":\"answer\",\"sdp\":\"v=0\"},\"capabilities\":{\"m.call.dtmf\":true}}");
+}
+
+test "glare accepts the incoming call while preparing and keeps the lesser ID while ringing" {
+    try std.testing.expectEqual(.accept_incoming, calls.resolveGlare(null, "a"));
+    try std.testing.expectEqual(.keep_outgoing, calls.resolveGlare("a", "b"));
+    try std.testing.expectEqual(.accept_incoming, calls.resolveGlare("b", "a"));
+}
+
+test "an invite rings only for its invitee" {
+    var case: Case = .{};
+    defer case.deinit();
+    const offer = ",\"lifetime\":1,\"offer\":{\"type\":\"offer\",\"sdp\":\"v\"}";
+    const direct = try case.call("m.call.invite", "{" ++ ids ++ offer ++ ",\"invitee\":\"@alice:x\"}");
+    try std.testing.expect(calls.isForUser(direct, "@alice:x"));
+    try std.testing.expect(!calls.isForUser(direct, "@carol:x"));
+    const open = try case.call("m.call.invite", "{" ++ ids ++ offer ++ "}");
+    try std.testing.expect(calls.isForUser(open, "@carol:x"));
+}
+
+test "after one party is selected, answers and rejects from others do not match" {
+    var case: Case = .{};
+    defer case.deinit();
+    const answer = ",\"answer\":{\"type\":\"answer\",\"sdp\":\"v\"}";
+    const winner = try case.call("m.call.answer", "{" ++ ids ++ answer ++ "}");
+    const late = try case.call("m.call.answer", "{\"call_id\":\"c1\",\"party_id\":\"p2\",\"version\":\"1\"" ++ answer ++ "}");
+    const reject = try case.call("m.call.reject", "{\"call_id\":\"c1\",\"party_id\":\"p2\",\"version\":\"1\"}");
+    const old = try case.call("m.call.answer", "{\"call_id\":\"c1\",\"version\":0" ++ answer ++ "}");
+    // Nothing is selected yet, so any party of the invited user may answer.
+    for ([_]calls.Call{ winner, late, reject, old }) |call| {
+        try std.testing.expect(calls.matchesParty(call, "@bob:x", "@bob:x", null));
+        try std.testing.expect(!calls.matchesParty(call, "@eve:x", "@bob:x", null));
+    }
+    const selected = winner.party_id;
+    try std.testing.expect(calls.matchesParty(winner, "@bob:x", "@bob:x", selected));
+    try std.testing.expect(!calls.matchesParty(winner, "@eve:x", "@bob:x", selected));
+    for ([_]calls.Call{ late, reject, old }) |call| try std.testing.expect(!calls.matchesParty(call, "@bob:x", "@bob:x", selected));
+}

@@ -12,6 +12,7 @@ const Event = @import("Event.zig");
 const ServerName = @import("ServerName.zig");
 const UserId = @import("UserId.zig");
 const identifiers = @import("identifiers.zig");
+const rtc = @import("rtc.zig");
 const RoomId = identifiers.RoomId;
 const EventId = identifiers.EventId;
 const Value = std.json.Value;
@@ -224,6 +225,11 @@ pub const Create = struct {
     };
 
     pub const CreatorIterator = ListIterator(UserId, decodeUser);
+
+    /// Whether the room is a persistent call room, as `rtc.creation_content` makes it.
+    pub fn isCallRoom(self: Create) bool {
+        return std.mem.eql(u8, self.room_type orelse return false, rtc.room_type);
+    }
 
     /// Room versions that define a creator need it: `content.creator` before
     /// version 11, the sender from then on. From version 12 a malformed

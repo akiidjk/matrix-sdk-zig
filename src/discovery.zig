@@ -3,6 +3,7 @@ const json = @import("json.zig");
 const HttpClient = @import("HttpClient.zig");
 const ServerName = @import("ServerName.zig");
 const errors = @import("errors.zig");
+const rtc = @import("rtc.zig");
 
 pub const default_max_well_known_bytes: usize = 64 * 1024;
 pub const default_max_versions_bytes: usize = 64 * 1024;
@@ -95,11 +96,14 @@ pub const Homeserver = struct {
     base_url: []u8,
     /// Verified `/_matrix/client/versions` payload.
     versions: Versions,
+    /// The MatrixRTC media servers of the well-known document, possibly none. Null without such a document.
+    rtc_foci: ?rtc.TransportList = null,
 
     /// Releases all buffers owned by `Homeserver` using the allocator that created it.
     pub fn deinit(self: *Homeserver, allocator: std.mem.Allocator) void {
         allocator.free(self.base_url);
         self.versions.deinit(allocator);
+        if (self.rtc_foci) |*foci| foci.deinit();
         self.* = undefined;
     }
 };
@@ -528,10 +532,19 @@ fn discoverWith(
         options.timeout,
         options.retry,
     );
-    return switch (validation) {
-        .valid => |homeserver| .{ .discovered = homeserver },
-        .failed => |reason| .{ .fail_error = reason },
-    };
+    switch (validation) {
+        .valid => |valid| {
+            var homeserver = valid;
+            errdefer homeserver.deinit(allocator);
+            homeserver.rtc_foci = rtc.parseWellKnownFoci(allocator, wk_response.body) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                // The homeserver works without them.
+                error.InvalidRtc, error.UnsupportedEncryption => null,
+            };
+            return .{ .discovered = homeserver };
+        },
+        .failed => |reason| return .{ .fail_error = reason },
+    }
 }
 
 fn appendVersionsPath(allocator: std.mem.Allocator, normalized_base_url: []const u8) std.mem.Allocator.Error![]u8 {
@@ -880,4 +893,26 @@ test "discovery releases both responses on allocation failure" {
             defer outcome.deinit(failing);
         }
     }.run, .{});
+}
+
+test "discovery returns the MatrixRTC servers and survives malformed ones" {
+    for ([_]struct { []const u8, usize }{
+        .{ "[1,{\"type\":\"livekit\",\"livekit_service_url\":\"https://sfu.example.org\"}]", 1 },
+        .{ "\"broken\"", 0 },
+    }) |case| {
+        const body = try std.fmt.allocPrint(std.testing.allocator, "{{\"m.homeserver\":{{\"base_url\":\"https://hs.example.org\"}},\"org.matrix.msc4143.rtc_foci\":{s}}}", .{case[0]});
+        defer std.testing.allocator.free(body);
+        const steps = [_]StubStep{
+            .{ .result = .{ .ok = .{ .status = 200, .body = body } } },
+            .{
+                .expected_url = "https://hs.example.org/_matrix/client/versions",
+                .expected_redirects = .none,
+                .result = .{ .ok = .{ .status = 200, .body = "{\"versions\":[\"v1.19\"]}" } },
+            },
+        };
+        var stub: StubTransport = .{ .steps = &steps };
+        var outcome = try stub.discover(.{});
+        defer outcome.deinit(std.testing.allocator);
+        try std.testing.expectEqual(case[1], outcome.discovered.rtc_foci.?.items.len);
+    }
 }

@@ -157,6 +157,9 @@ test {
     _ = @import("search.zig");
     _ = @import("push_rules.zig");
     _ = @import("calls.zig");
+    _ = @import("openid.zig");
+    _ = @import("rtc.zig");
+    _ = @import("rtc_membership.zig");
     _ = @import("permissions.zig");
     _ = @import("profile.zig");
     _ = @import("devices.zig");
