@@ -563,7 +563,23 @@ pub fn sendRoomEvent(
     content_json: []const u8,
     options: Options,
 ) Error!SendOutcome {
-    if (!isValidPathSegment(event_type)) return .{ .failed = .invalid_request };
+    return sendStickyRoomEvent(http, allocator, session, room_id, event_type, txn_id, content_json, null, options);
+}
+
+/// `sendRoomEvent` with a `sticky_duration_ms` query parameter unless it is null.
+pub fn sendStickyRoomEvent(
+    http: *HttpClient,
+    allocator: std.mem.Allocator,
+    session: *const Session,
+    room_id: []const u8,
+    event_type: []const u8,
+    txn_id: []const u8,
+    content_json: []const u8,
+    sticky_duration_ms: ?u64,
+    options: Options,
+) Error!SendOutcome {
+    const query: matrix.sticky.Query = .{ .duration_ms = sticky_duration_ms };
+    if (!isValidPathSegment(event_type) or !query.isValid()) return .{ .failed = .invalid_request };
     if (!matrix.send.isValid(.{ .room_id = room_id, .transaction_id = txn_id, .body = "" })) {
         return .{ .failed = .invalid_request };
     }
@@ -579,7 +595,9 @@ pub fn sendRoomEvent(
 
     const send_url = try buildTwoSegmentUrl(allocator, auth.base_url, "/_matrix/client/v3/rooms/", room_id, "/send/", event_type);
     defer allocator.free(send_url);
-    const target = try buildTwoSegmentUrl(allocator, send_url, "/", txn_id, "", "");
+    const base = try buildTwoSegmentUrl(allocator, send_url, "/", txn_id, "", "");
+    defer allocator.free(base);
+    const target = try std.fmt.allocPrint(allocator, "{s}{f}", .{ base, query });
     defer allocator.free(target);
 
     var outcome = try sendJsonBody(.PUT, http, allocator, target, content_json, auth, options);

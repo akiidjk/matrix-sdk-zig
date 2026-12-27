@@ -3,6 +3,7 @@ const matrix = @import("matrix");
 const send = matrix.send;
 const SyncClient = matrix.SyncClient;
 const TestServer = @import("support/TestServer.zig");
+const oom = @import("support/oom.zig");
 const step = @import("support/sync_batches.zig").step;
 
 const token = "synthetic_tok_access";
@@ -581,7 +582,7 @@ test "retry cleans up intermediate failures on allocation failure and exhaustion
     try fixture.init();
     defer fixture.deinit();
     try fixture.usePath("/limited");
-    try std.testing.checkAllAllocationFailures(std.testing.allocator, struct {
+    try oom.sweep(struct {
         fn run(gpa: std.mem.Allocator, client: *SyncClient) !void {
             var outcome = try matrix.Outbox.sendWithRetry(client, gpa, message, .{ .policy = .{ .max_retries = 1 } });
             defer outcome.deinit(gpa);
@@ -696,6 +697,23 @@ test "sendEvent checks the room and puts the content unchanged under its encoded
     try std.testing.expectEqualStrings(room_path ++ "/send/org.example%2Fa%20b%3F%23/txn%201%2F%3F%23", fixture.server.lastTarget());
     try std.testing.expectEqualStrings(reaction.content_json, fixture.server.lastBody());
     try std.testing.expectEqualStrings("application/json", fixture.server.lastHeader("content-type").?);
+    try fixture.expectCounts(2, 1);
+}
+
+test "sendEvent asks for a sticky event" {
+    const allocator = std.testing.allocator;
+    var fixture: Fixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    var event = reaction;
+    event.sticky_duration_ms = 60000;
+    var outcome = try fixture.client.sendEvent(allocator, event, .{});
+    defer outcome.deinit(allocator);
+    try std.testing.expect(outcome == .sent);
+    try std.testing.expectStringEndsWith(fixture.server.lastTarget(), "/txn%201%2F%3F%23?sticky_duration_ms=60000&org.matrix.msc4354.sticky_duration_ms=60000");
+
+    event.sticky_duration_ms = 0;
+    try expectEventFailure(&fixture, event, .invalid_request);
     try fixture.expectCounts(2, 1);
 }
 

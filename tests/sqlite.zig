@@ -1153,3 +1153,95 @@ test "reopening reflects demotion and ban in room permissions" {
         try std.testing.expectEqual(if (i == 2) Decision.denied else Decision.allowed, try matrix.permissions.check(allocator, room, own, guest, .{ .send_message = "m.room.message" }));
     }
 }
+
+const sticky_events = struct {
+    fn event(comptime id: []const u8, comptime remaining: []const u8) []const u8 {
+        return "{\"type\":\"m.room.encrypted\",\"event_id\":\"" ++ id ++ "\",\"sender\":\"@bob:x\",\"origin_server_ts\":1,\"sticky\":{\"duration_ms\":5000},\"unsigned\":{\"sticky_duration_remaining_ms\":" ++ remaining ++ "},\"content\":{\"ciphertext\":\"c\"}}";
+    }
+
+    const first = batches.joined("s1", "{\"sticky\":{\"events\":[" ++ event("$1", "5000") ++ "," ++ event("$2", "1000") ++ "," ++ event("$3", "5000") ++ "]}}");
+};
+
+test "sticky events survive reopening, and the time in between counts" {
+    var database = try Database.init();
+    defer database.deinit();
+    {
+        var db = try database.open();
+        defer db.close();
+        var store = try db.load(allocator);
+        defer store.deinit();
+        var applied = try batches.applyAt(&store, 100, sticky_events.first);
+        defer applied.deinit();
+        try db.save(allocator, applied.changes);
+        var loaded = try db.load(allocator);
+        defer loaded.deinit();
+        try batches.expectSameStore(&store, &loaded);
+        // The server's envelope, still encrypted.
+        try std.testing.expectEqualStrings(sticky_events.event("$1", "5000"), loaded.room("!r").?.sticky.items[0].event.bytes);
+    }
+    var db = try database.open();
+    defer db.close();
+    var store = try db.load(allocator);
+    defer store.deinit();
+    const items = store.room("!r").?.sticky.items;
+    try std.testing.expect(items[0].isActive(2000) and !items[1].isActive(2000));
+    // The next batch deletes the expired and the redacted event from the file.
+    var applied = try batches.applyAt(&store, 2000, comptime batches.joined("s2", "{\"timeline\":{\"events\":[" ++ batches.redaction("$x", "$3") ++ "]}}"));
+    defer applied.deinit();
+    try db.save(allocator, applied.changes);
+    var loaded = try db.load(allocator);
+    defer loaded.deinit();
+    try batches.expectSameStore(&store, &loaded);
+    try std.testing.expectEqual(1, loaded.room("!r").?.sticky.items.len);
+    try std.testing.expectEqualStrings("$1", loaded.room("!r").?.sticky.items[0].event_id);
+}
+
+test "sticky events and the checkpoint are saved together or not at all" {
+    var database = try Database.init();
+    defer database.deinit();
+    var db = try database.open();
+    defer db.close();
+    var store = try db.load(allocator);
+    defer store.deinit();
+    {
+        var applied = try batches.applyAt(&store, 100, sticky_events.first);
+        defer applied.deinit();
+        try db.save(allocator, applied.changes);
+    }
+    var before = try db.load(allocator);
+    defer before.deinit();
+    var applied = try batches.applyAt(&store, 2000, comptime batches.joined("s2", "{\"sticky\":{\"events\":[" ++ sticky_events.event("$4", "5000") ++ "]}}"));
+    defer applied.deinit();
+    // Fails after the deletion of the expired event and the insertion of the new one.
+    try db.connection.exec("CREATE TRIGGER refuse BEFORE UPDATE OF next_batch ON account BEGIN SELECT RAISE(ABORT, 'refused'); END");
+    try std.testing.expectError(error.ConstraintFailed, db.save(allocator, applied.changes));
+    {
+        var loaded = try db.load(allocator);
+        defer loaded.deinit();
+        try batches.expectSameStore(&before, &loaded);
+    }
+    try db.connection.exec("DROP TRIGGER refuse");
+    try db.save(allocator, applied.changes);
+    var loaded = try db.load(allocator);
+    defer loaded.deinit();
+    try batches.expectSameStore(&store, &loaded);
+    try std.testing.expectEqual(3, loaded.room("!r").?.sticky.items.len);
+}
+
+test "loading sticky events cleans up after every allocation failure" {
+    var database = try Database.init();
+    defer database.deinit();
+    var db = try database.open();
+    defer db.close();
+    var store = try db.load(allocator);
+    defer store.deinit();
+    var applied = try batches.applyAt(&store, 100, sticky_events.first);
+    defer applied.deinit();
+    try db.save(allocator, applied.changes);
+    try oom.sweep(struct {
+        fn run(failing: std.mem.Allocator, target: *Store) !void {
+            var loaded = try target.load(failing);
+            loaded.deinit();
+        }
+    }.run, .{&db});
+}

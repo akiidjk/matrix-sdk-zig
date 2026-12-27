@@ -3,6 +3,7 @@ const std = @import("std");
 const SyncStore = @This();
 const json = @import("json.zig");
 const redaction = @import("redaction.zig");
+const StickyEvent = @import("sticky.zig").StickyEvent;
 const sync = @import("sync.zig");
 const RawEvent = sync.RawEvent;
 
@@ -16,6 +17,9 @@ account_data: EventMap = .empty,
 
 // ponytail: duplicates older than this window pass through; unique event IDs in storage remove the limit.
 pub const recent_event_count = 256;
+
+/// Sticky events kept per room. Beyond that, senders with the most events lose those that expire first.
+pub const max_sticky_events = 512;
 
 pub const EventKey = struct { event_type: []const u8, state_key: []const u8 = "" };
 
@@ -48,6 +52,8 @@ pub const Room = struct {
     highlight_count: u64 = 0,
     notification_count: u64 = 0,
     recent_event_ids: std.ArrayList([]const u8) = .empty,
+    /// In order of arrival. Expired events stay until the next `applyAt`, so check `StickyEvent.isActive`.
+    sticky: std.ArrayList(StickyEvent) = .empty,
 
     pub fn stateEvent(self: *const Room, event_type: []const u8, state_key: []const u8) ?RawEvent {
         return self.state.get(.{ .event_type = event_type, .state_key = state_key });
@@ -61,6 +67,8 @@ pub const Room = struct {
         freeStrings(allocator, self.heroes);
         for (self.recent_event_ids.items) |id| allocator.free(id);
         self.recent_event_ids.deinit(allocator);
+        for (self.sticky.items) |event| freeSticky(allocator, event);
+        self.sticky.deinit(allocator);
     }
 
     fn isStripped(self: Room) bool {
@@ -99,6 +107,11 @@ pub const RoomChange = struct {
     gap: ?Gap = null,
     /// New events in server order, without duplicates or events that lack a type or event ID.
     timeline: []const TimelineEvent = &.{},
+    /// IDs of events that are no longer sticky, because they expired or were redacted, or because the
+    /// user left the room. Apply before `sticky`.
+    sticky_removed: []const []const u8 = &.{},
+    /// New sticky events, including those that `timeline` holds too.
+    sticky: []const StickyEvent = &.{},
 };
 
 /// Everything a persistent store needs to follow this one. Save it in one transaction before the
@@ -200,6 +213,13 @@ pub fn restoreEventId(self: *SyncStore, room_id: []const u8, event_id: []const u
     target.recent_event_ids.appendAssumeCapacity(try self.allocator.dupe(u8, event_id));
 }
 
+/// Keeps the times, so what passed since the save counts.
+pub fn restoreSticky(self: *SyncStore, room_id: []const u8, event: StickyEvent) RestoreError!void {
+    const target = self.rooms.getPtr(room_id) orelse return error.UnknownRoom;
+    try target.sticky.ensureUnusedCapacity(self.allocator, 1);
+    target.sticky.appendAssumeCapacity(packSticky(try self.allocator.alloc(u8, stickyLen(event)), event));
+}
+
 pub fn restoreCheckpoint(self: *SyncStore, next_batch: []const u8) error{OutOfMemory}!void {
     std.debug.assert(self.next_batch == null);
     self.next_batch = try self.allocator.dupe(u8, next_batch);
@@ -218,14 +238,27 @@ pub fn room(self: *const SyncStore, room_id: []const u8) ?*const Room {
 
 /// Applies the batch returned for a request sent with `since`, then advances `next_batch`.
 /// On error the visible state and `next_batch` are unchanged.
+///
+/// Without the time it cannot tell when sticky events expire, so it adds none. See `applyAt`.
 pub fn apply(self: *SyncStore, since: ?[]const u8, batch: *const sync.Batch) ApplyError!Changes {
+    return self.applyInner(since, batch, null);
+}
+
+/// Like `apply`, and keeps sticky events. `now_ms` is the wall clock when the batch arrived, in
+/// milliseconds since the epoch. Rooms whose sticky events expired are in the changes even if the batch
+/// does not name them.
+pub fn applyAt(self: *SyncStore, since: ?[]const u8, batch: *const sync.Batch, now_ms: u64) ApplyError!Changes {
+    return self.applyInner(since, batch, now_ms);
+}
+
+fn applyInner(self: *SyncStore, since: ?[]const u8, batch: *const sync.Batch, now_ms: ?u64) ApplyError!Changes {
     const in_order = if (self.next_batch) |token| since != null and std.mem.eql(u8, token, since.?) else since == null;
     if (!in_order) return error.StaleBatch;
 
     var arena = std.heap.ArenaAllocator.init(self.allocator);
     errdefer arena.deinit();
     // Everything that can fail happens here. `commit` only moves ownership.
-    var stage: Stage = .{ .store = self, .arena = arena.allocator() };
+    var stage: Stage = .{ .store = self, .arena = arena.allocator(), .now_ms = now_ms };
     errdefer stage.abort();
 
     const next_batch = try stage.dupe(batch.next_batch);
@@ -235,10 +268,19 @@ pub fn apply(self: *SyncStore, since: ?[]const u8, batch: *const sync.Batch) App
     const rooms = &batch.rooms;
     const room_count = rooms.join.map.count() + rooms.invite.map.count() + rooms.knock.map.count() + rooms.leave.map.count();
     try self.rooms.ensureUnusedCapacity(self.allocator, room_count);
-    try stage.rooms.ensureTotalCapacity(stage.arena, room_count);
+    var expired: std.ArrayList([]const u8) = .empty;
+    if (now_ms) |now| for (self.rooms.keys(), self.rooms.values()) |id, known| {
+        const gone = for (known.sticky.items) |event| {
+            if (!event.isActive(now)) break true;
+        } else false;
+        if (gone and !rooms.join.map.contains(id) and !rooms.invite.map.contains(id) and !rooms.knock.map.contains(id) and !rooms.leave.map.contains(id))
+            try expired.append(stage.arena, try stage.arena.dupe(u8, id));
+    };
+    try stage.rooms.ensureTotalCapacityPrecise(stage.arena, room_count + expired.items.len);
+    for (expired.items) |id| _ = try stage.room(id, self.rooms.getPtr(id).?.membership, .{}, null, .{}, .{}, @splat(.{}));
 
     for (rooms.join.map.keys(), rooms.join.map.values()) |id, joined| {
-        const staged = try stage.room(id, .join, joined.state, joined.state_after, joined.timeline, joined.account_data);
+        const staged = try stage.room(id, .join, joined.state, joined.state_after, joined.timeline, joined.account_data, .{ joined.sticky, joined.msc4354_sticky });
         staged.change.summary = joined.summary;
         if (joined.summary.@"m.heroes") |heroes| {
             try stage.owned_lists.ensureUnusedCapacity(stage.arena, 1);
@@ -252,15 +294,15 @@ pub fn apply(self: *SyncStore, since: ?[]const u8, batch: *const sync.Batch) App
     // A room listed twice would be staged twice, so the first section wins.
     for (rooms.invite.map.keys(), rooms.invite.map.values()) |id, invited| {
         if (rooms.join.map.contains(id)) continue;
-        _ = try stage.room(id, .invite, invited.invite_state, null, .{}, .{});
+        _ = try stage.room(id, .invite, invited.invite_state, null, .{}, .{}, @splat(.{}));
     }
     for (rooms.knock.map.keys(), rooms.knock.map.values()) |id, knocked| {
         if (rooms.join.map.contains(id) or rooms.invite.map.contains(id)) continue;
-        _ = try stage.room(id, .knock, knocked.knock_state, null, .{}, .{});
+        _ = try stage.room(id, .knock, knocked.knock_state, null, .{}, .{}, @splat(.{}));
     }
     for (rooms.leave.map.keys(), rooms.leave.map.values()) |id, left| {
         if (rooms.join.map.contains(id) or rooms.invite.map.contains(id) or rooms.knock.map.contains(id)) continue;
-        _ = try stage.room(id, .leave, left.state, left.state_after, left.timeline, left.account_data);
+        _ = try stage.room(id, .leave, left.state, left.state_after, left.timeline, left.account_data, @splat(.{}));
     }
 
     const changes = try stage.arena.alloc(RoomChange, stage.rooms.items.len);
@@ -291,6 +333,14 @@ const StagedRoom = struct {
     account_data: []const Write = &.{},
     event_ids: []const []const u8 = &.{},
     heroes: ?[]const []const u8 = null,
+    /// Null when the sticky events do not change.
+    sticky: ?*const StagedSticky = null,
+
+    const StagedSticky = struct {
+        /// One per known event.
+        kept: []const bool,
+        added: []const StickyEvent,
+    };
 
     fn commit(self: *StagedRoom, store: *SyncStore) void {
         const gpa = store.allocator;
@@ -306,6 +356,18 @@ const StagedRoom = struct {
         const excess = ids.items.len -| recent_event_count;
         for (ids.items[0..excess]) |id| gpa.free(id);
         ids.replaceRangeAssumeCapacity(0, excess, &.{});
+
+        if (self.sticky) |sticky| {
+            var count: usize = 0;
+            for (target.sticky.items, sticky.kept) |event, keep| {
+                if (keep) {
+                    target.sticky.items[count] = event;
+                    count += 1;
+                } else freeSticky(gpa, event);
+            }
+            target.sticky.items.len = count;
+            target.sticky.appendSliceAssumeCapacity(sticky.added);
+        }
 
         if (self.heroes) |heroes| {
             freeStrings(gpa, target.heroes);
@@ -328,6 +390,7 @@ const Stage = struct {
     owned: std.ArrayList([]u8) = .empty,
     owned_lists: std.ArrayList([]const []const u8) = .empty,
     malformed: usize = 0,
+    now_ms: ?u64,
 
     fn abort(self: *Stage) void {
         const gpa = self.store.allocator;
@@ -339,6 +402,7 @@ const Stage = struct {
             staged.new_room.state.deinit(gpa);
             staged.new_room.account_data.deinit(gpa);
             staged.new_room.recent_event_ids.deinit(gpa);
+            staged.new_room.sticky.deinit(gpa);
         }
     }
 
@@ -363,6 +427,7 @@ const Stage = struct {
         state_after: ?sync.Events,
         timeline: sync.Timeline,
         account_data: sync.Events,
+        sticky: [2]sync.Events,
     ) !*StagedRoom {
         const gpa = self.store.allocator;
         const known = self.store.rooms.getPtr(id);
@@ -434,7 +499,11 @@ const Stage = struct {
         staged.change.timeline = events.items;
         staged.event_ids = ids.keys();
         const known_state: EventMap = if (staged.change.resets_state) .empty else target.state;
-        if (redactions.items.len != 0) try self.redact(known_state, &state_writes, redactions.items);
+        // `Changes` keeps `self.arena`, so temporary allocations go elsewhere.
+        var lookup = std.heap.ArenaAllocator.init(gpa);
+        defer lookup.deinit();
+        const targets = if (redactions.items.len != 0) try self.redact(lookup.allocator(), known_state, &state_writes, redactions.items) else Targets.empty;
+        try self.stick(lookup.allocator(), staged, target, .{ sticky[0].events, sticky[1].events, timeline.events }, targets);
         staged.state = try self.own(state_writes.items);
         staged.change.state = state_writes.items;
         return staged;
@@ -442,23 +511,21 @@ const Stage = struct {
 
     /// Applies redactions to the state that results from `writes`. The server decides who may redact.
     /// Their position does not matter, because a target that is no longer current is overwritten anyway.
+    /// Returns the redaction of each redacted event ID, borrowed from `lookup`.
     // ponytail: scans the whole room state once per batch with redactions; index event IDs if large rooms suffer.
-    fn redact(self: *Stage, known: EventMap, writes: *std.ArrayList(Write), redactions: []const RawEvent) !void {
+    fn redact(self: *Stage, lookup: std.mem.Allocator, known: EventMap, writes: *std.ArrayList(Write), redactions: []const RawEvent) !Targets {
         const create_key: EventKey = .{ .event_type = "m.room.create" };
         var create = known.get(create_key);
         for (writes.items) |write| {
             if (std.mem.eql(u8, write.key.event_type, create_key.event_type) and write.key.state_key.len == 0) create = write.event;
         }
-        // `Changes` keeps `self.arena`, so temporary allocations go elsewhere.
-        var lookup = std.heap.ArenaAllocator.init(self.store.allocator);
-        defer lookup.deinit();
-        const version = try redaction.roomVersion(lookup.allocator(), create);
-        var targets: std.array_hash_map.String(RawEvent) = .empty;
+        const version = try redaction.roomVersion(lookup, create);
+        var targets: Targets = .empty;
         for (redactions) |raw| {
-            const id = try redaction.target(lookup.allocator(), raw, version) orelse continue;
-            try targets.put(lookup.allocator(), id, raw);
+            const id = try redaction.target(lookup, raw, version) orelse continue;
+            try targets.put(lookup, id, raw);
         }
-        if (targets.count() == 0) return;
+        if (targets.count() == 0) return targets;
 
         for (writes.items) |*write| {
             if (try self.redacted(write.event, targets, version)) |event| write.event = event;
@@ -474,9 +541,64 @@ const Stage = struct {
             } });
         }
         try writes.insertSlice(self.arena, 0, stripped.items);
+        return targets;
     }
 
-    fn redacted(self: *Stage, raw: RawEvent, targets: std.array_hash_map.String(RawEvent), version: ?u8) !?RawEvent {
+    /// Finds the sticky events that remain after this batch. `sources` can repeat events, and later ones
+    /// lose, as do those already known, so that a repeated event never lasts longer.
+    fn stick(self: *Stage, lookup: std.mem.Allocator, staged: *StagedRoom, target: *Room, sources: [3][]const RawEvent, targets: Targets) !void {
+        const gpa = self.store.allocator;
+        const known = target.sticky.items;
+        const joined = staged.change.membership == .join;
+        var seen: std.array_hash_map.String(void) = .empty;
+        var candidates: std.ArrayList(Candidate) = .empty;
+        for (known, 0..) |event, index| {
+            if (!joined or targets.contains(event.event_id)) continue;
+            if (self.now_ms) |now| if (!event.isActive(now)) continue;
+            try seen.put(lookup, event.event_id, {});
+            try candidates.append(lookup, .{ .event = event, .known = index });
+        }
+        if (joined) if (self.now_ms) |now| for (sources, 0..) |events, source| for (events) |raw| {
+            const from_timeline = source == 2;
+            // Spares decoding every timeline event once more.
+            if (from_timeline and std.mem.find(u8, raw.bytes, "sticky") == null) continue;
+            const event = try StickyEvent.parse(lookup, raw, now) orelse {
+                if (!from_timeline) self.malformed += 1;
+                continue;
+            };
+            if (targets.contains(event.event_id) or (try seen.getOrPut(lookup, event.event_id)).found_existing) continue;
+            try candidates.append(lookup, .{ .event = event });
+        };
+        if (known.len == 0 and candidates.items.len == 0) return;
+        if (candidates.items.len > max_sticky_events) limitSticky(&candidates);
+
+        const kept = try self.arena.alloc(bool, known.len);
+        @memset(kept, false);
+        var added: std.ArrayList(StickyEvent) = .empty;
+        var owned: std.ArrayList(StickyEvent) = .empty;
+        for (candidates.items) |candidate| {
+            if (candidate.known) |index| {
+                kept[index] = true;
+                continue;
+            }
+            var event = candidate.event;
+            try owned.append(self.arena, packSticky(try self.alloc(stickyLen(event)), event));
+            event.event_id = try self.arena.dupe(u8, event.event_id);
+            event.sender = try self.arena.dupe(u8, event.sender);
+            try added.append(self.arena, event);
+        }
+        var removed: std.ArrayList([]const u8) = .empty;
+        // Copied because the commit frees them.
+        for (known, kept) |event, keep| if (!keep) try removed.append(self.arena, try self.arena.dupe(u8, event.event_id));
+        try target.sticky.ensureUnusedCapacity(gpa, owned.items.len);
+        const sticky = try self.arena.create(StagedRoom.StagedSticky);
+        sticky.* = .{ .kept = kept, .added = owned.items };
+        staged.sticky = sticky;
+        staged.change.sticky = added.items;
+        staged.change.sticky_removed = removed.items;
+    }
+
+    fn redacted(self: *Stage, raw: RawEvent, targets: Targets, version: ?u8) !?RawEvent {
         // Freed per event, so scanning a large room does not add up.
         var scratch = std.heap.ArenaAllocator.init(self.store.allocator);
         defer scratch.deinit();
@@ -531,6 +653,62 @@ const Stage = struct {
         return header;
     }
 };
+
+/// Redaction events by the event ID they redact.
+const Targets = std.array_hash_map.String(RawEvent);
+
+const Candidate = struct {
+    event: StickyEvent,
+    /// Index in `Room.sticky`.
+    known: ?usize = null,
+    /// Counts the events of the same sender that expire later.
+    rank: usize = 0,
+};
+
+/// Drops events above the limit, so that a sender with many events cannot displace those of others.
+/// Changes the order.
+fn limitSticky(candidates: *std.ArrayList(Candidate)) void {
+    const Order = struct {
+        fn bySender(_: void, a: Candidate, b: Candidate) bool {
+            const order = std.mem.order(u8, a.event.sender, b.event.sender)
+                .differ() orelse std.math.order(b.event.expires_at_ms, a.event.expires_at_ms)
+                .differ() orelse std.mem.order(u8, a.event.event_id, b.event.event_id);
+            return order == .lt;
+        }
+
+        fn byRank(_: void, a: Candidate, b: Candidate) bool {
+            return a.rank < b.rank;
+        }
+    };
+    const items = candidates.items;
+    std.mem.sortUnstable(Candidate, items, {}, Order.bySender);
+    for (items[1..], items[0 .. items.len - 1]) |*item, previous| {
+        if (std.mem.eql(u8, item.event.sender, previous.event.sender)) item.rank = previous.rank + 1;
+    }
+    std.mem.sort(Candidate, items, {}, Order.byRank);
+    candidates.shrinkRetainingCapacity(max_sticky_events);
+}
+
+fn stickyLen(event: StickyEvent) usize {
+    return event.event_id.len + event.sender.len + event.event.bytes.len;
+}
+
+/// Copies the event into one allocation. See `freeSticky`.
+fn packSticky(bytes: []u8, event: StickyEvent) StickyEvent {
+    const sender_end = event.event_id.len + event.sender.len;
+    @memcpy(bytes[0..event.event_id.len], event.event_id);
+    @memcpy(bytes[event.event_id.len..sender_end], event.sender);
+    @memcpy(bytes[sender_end..], event.event.bytes);
+    var copy = event;
+    copy.event_id = bytes[0..event.event_id.len];
+    copy.sender = bytes[event.event_id.len..sender_end];
+    copy.event = .{ .bytes = bytes[sender_end..] };
+    return copy;
+}
+
+fn freeSticky(allocator: std.mem.Allocator, event: StickyEvent) void {
+    allocator.free(event.event_id.ptr[0..stickyLen(event)]);
+}
 
 fn packedLen(write: Write) usize {
     return write.key.event_type.len + write.key.state_key.len + write.event.bytes.len;

@@ -38,6 +38,8 @@ pub const RoomEvent = struct {
     transaction_id: []const u8,
     /// A JSON object.
     content_json: []const u8,
+    /// Makes the event sticky, which the server sees. Positive. See `matrix.sticky`.
+    sticky_duration_ms: ?u64 = null,
 };
 
 /// Slices are borrowed for the duration of the call.
@@ -141,6 +143,20 @@ pub const SendOutcome = union(enum) {
     pub fn deinit(self: *SendOutcome, allocator: std.mem.Allocator) void {
         switch (self.*) {
             .sent => |sent| allocator.free(sent.event_id),
+            .failed => |*reason| reason.deinit(allocator),
+        }
+        self.* = undefined;
+    }
+};
+
+pub const PrepareOutcome = union(enum) {
+    /// The content of an `m.room.encrypted` event, as a JSON object.
+    content_json: []u8,
+    failed: SendFailure,
+
+    pub fn deinit(self: *PrepareOutcome, allocator: std.mem.Allocator) void {
+        switch (self.*) {
+            .content_json => |bytes| allocator.free(bytes),
             .failed => |*reason| reason.deinit(allocator),
         }
         self.* = undefined;
@@ -390,7 +406,7 @@ pub fn sendEncryptedMedia(
     options: SendOptions,
 ) SendError!SendOutcome {
     // `validate`, called by `toJsonAlloc`, refuses a plain thumbnail of encrypted media.
-    if (message.content.source != .encrypted or !isValidRoomEvent(message.room_id, "m.room.message", message.transaction_id)) {
+    if (message.content.source != .encrypted or !isValidRoomEvent(.{ .room_id = message.room_id, .event_type = "m.room.message", .transaction_id = message.transaction_id, .content_json = "" })) {
         return .{ .failed = .invalid_request };
     }
     const content_json = matrix.media_events.toJsonAlloc(allocator, message.content) catch |err| switch (err) {
@@ -433,9 +449,33 @@ pub fn sendEncryptedEvent(
     event: RoomEvent,
     options: SendOptions,
 ) SendError!SendOutcome {
-    if (!isValidRoomEvent(event.room_id, event.event_type, event.transaction_id)) return .{ .failed = .invalid_request };
-    if (!try endpoints.isValidJsonObject(allocator, event.content_json)) return .{ .failed = .invalid_request };
+    if (!isValidRoomEvent(event) or !try endpoints.isValidJsonObject(allocator, event.content_json)) return .{ .failed = .invalid_request };
     return self.sendValidEvent(io, allocator, http, session, event, options);
+}
+
+/// Encrypts an event exactly as `sendEncryptedEvent` does, including the key requests, but does not send
+/// it. Pass the content with the type `m.room.encrypted` to `matrix.delayed_events.schedule`, for example
+/// to leave a call after a lost connection. `event.sticky_duration_ms` has no effect here: pass it to
+/// `schedule`. Users who join the room afterwards cannot decrypt the event.
+///
+/// Never returns plaintext. Fails with `not_encrypted` in a room without encryption.
+pub fn prepareEncryptedDelayedEvent(
+    self: *Client,
+    io: std.Io,
+    allocator: std.mem.Allocator,
+    http: *matrix.HttpClient,
+    session: *const matrix.auth.Session,
+    event: RoomEvent,
+    options: SendOptions,
+) SendError!PrepareOutcome {
+    if (!isValidRoomEvent(event) or !try endpoints.isValidJsonObject(allocator, event.content_json)) return .{ .failed = .invalid_request };
+    const deadline = options.timeout.toDeadline(io);
+    self.acquire(io, deadline) catch |err| switch (err) {
+        error.Canceled => return error.Canceled,
+        error.Timeout => return .{ .failed = .{ .http = .{ .transport = .timeout } } },
+    };
+    defer self.release(io);
+    return self.encryptEvent(io, allocator, http, session, event, .{ .max_body_bytes = options.max_body_bytes, .timeout = deadline, .retry = options.retry });
 }
 
 /// `sendEncryptedEvent` without validating the event.
@@ -455,15 +495,50 @@ fn sendValidEvent(
     };
     defer self.release(io);
 
-    if (isDeadlineExpired(io, deadline)) return .{ .failed = .{ .http = .{ .transport = .timeout } } };
+    const locked_options: SendOptions = .{ .max_body_bytes = options.max_body_bytes, .timeout = deadline, .retry = options.retry };
+    return putEncrypted(allocator, http, session, event, try self.encryptEvent(io, allocator, http, session, event, locked_options), locked_options);
+}
+
+/// Encrypts a validated event. Requires the lock; `options.timeout` is the deadline.
+fn encryptEvent(
+    self: *Client,
+    io: std.Io,
+    allocator: std.mem.Allocator,
+    http: *matrix.HttpClient,
+    session: *const matrix.auth.Session,
+    event: RoomEvent,
+    options: SendOptions,
+) SendError!PrepareOutcome {
+    if (isDeadlineExpired(io, options.timeout)) return .{ .failed = .{ .http = .{ .transport = .timeout } } };
     if (!try self.sessionMatchesMachine(allocator, session)) {
         return .{ .failed = .session_mismatch };
     }
-
-    const locked_options: SendOptions = .{ .max_body_bytes = options.max_body_bytes, .timeout = deadline, .retry = options.retry };
-    return switch (try endpoints.roomEncryption(http, allocator, session, event.room_id, getOptions(locked_options))) {
+    return switch (try endpoints.roomEncryption(http, allocator, session, event.room_id, getOptions(options))) {
         .failed => |reason| .{ .failed = .{ .http = reason } },
-        .encrypted => |settings| self.sendEncryptedLocked(io, allocator, http, session, event, settings, locked_options),
+        .encrypted => |settings| self.encryptLocked(io, allocator, http, session, event, settings, options),
+    };
+}
+
+/// Sends the result of `encryptEvent` or `encryptLocked`, which it frees.
+fn putEncrypted(
+    allocator: std.mem.Allocator,
+    http: *matrix.HttpClient,
+    session: *const matrix.auth.Session,
+    event: RoomEvent,
+    prepared: PrepareOutcome,
+    options: SendOptions,
+) SendError!SendOutcome {
+    const content_json = switch (prepared) {
+        .content_json => |bytes| bytes,
+        .failed => |reason| return .{ .failed = reason },
+    };
+    defer allocator.free(content_json);
+    return switch (try endpoints.sendStickyRoomEvent(http, allocator, session, event.room_id, "m.room.encrypted", event.transaction_id, content_json, event.sticky_duration_ms, .{
+        .max_body_bytes = options.max_body_bytes,
+        .timeout = options.timeout,
+    })) {
+        .sent => |event_id| .{ .sent = .{ .event_id = event_id } },
+        .failed => |reason| .{ .failed = .{ .http = reason } },
     };
 }
 
@@ -479,11 +554,11 @@ fn sendRoomEventLocked(
     options: SendOptions,
 ) SendError!SendOutcome {
     // Checked before encrypting, which would share and advance the room key for nothing.
-    if (!isValidRoomEvent(event.room_id, event.event_type, event.transaction_id) or !try endpoints.isValidJsonObject(allocator, event.content_json)) {
+    if (!isValidRoomEvent(event) or !try endpoints.isValidJsonObject(allocator, event.content_json)) {
         return .{ .failed = .invalid_request };
     }
     switch (try endpoints.roomEncryption(http, allocator, session, event.room_id, getOptions(options))) {
-        .encrypted => |settings| return self.sendEncryptedLocked(io, allocator, http, session, event, settings, options),
+        .encrypted => |settings| return putEncrypted(allocator, http, session, event, try self.encryptLocked(io, allocator, http, session, event, settings, options), options),
         // Encryption is permanent, so with room keys the answer is wrong.
         .failed => |reason| if (reason != .not_encrypted or try self.machine.hasRoomKeys(event.room_id)) return .{ .failed = .{ .http = reason } },
     }
@@ -496,16 +571,17 @@ fn sendRoomEventLocked(
     };
 }
 
-fn isValidRoomEvent(room_id: []const u8, event_type: []const u8, transaction_id: []const u8) bool {
-    return endpoints.isValidPathSegment(event_type) and
-        matrix.send.isValid(.{ .room_id = room_id, .transaction_id = transaction_id, .body = "" });
+fn isValidRoomEvent(event: RoomEvent) bool {
+    const query: matrix.sticky.Query = .{ .duration_ms = event.sticky_duration_ms };
+    return endpoints.isValidPathSegment(event.event_type) and query.isValid() and
+        matrix.send.isValid(.{ .room_id = event.room_id, .transaction_id = event.transaction_id, .body = "" });
 }
 
 fn getOptions(options: SendOptions) endpoints.GetOptions {
     return .{ .max_body_bytes = options.max_body_bytes, .timeout = options.timeout, .retry = options.retry };
 }
 
-fn sendEncryptedLocked(
+fn encryptLocked(
     self: *Client,
     io: std.Io,
     allocator: std.mem.Allocator,
@@ -514,7 +590,7 @@ fn sendEncryptedLocked(
     event: RoomEvent,
     encryption: endpoints.RoomEncryption,
     options: SendOptions,
-) SendError!SendOutcome {
+) SendError!PrepareOutcome {
     const deadline = options.timeout;
     const http_opts: endpoints.Options = .{
         .max_body_bytes = options.max_body_bytes,
@@ -564,14 +640,11 @@ fn sendEncryptedLocked(
     if (isDeadlineExpired(io, deadline)) return .{ .failed = .{ .http = .{ .transport = .timeout } } };
 
     const encrypted_json = try self.machine.encryptRoomEvent(allocator, event.room_id, event.event_type, event.content_json);
-    defer allocator.free(encrypted_json);
-    if (isDeadlineExpired(io, deadline)) return .{ .failed = .{ .http = .{ .transport = .timeout } } };
-
-    const send_out = try endpoints.sendEncryptedEvent(http, allocator, session, event.room_id, event.transaction_id, encrypted_json, http_opts);
-    return switch (send_out) {
-        .sent => |event_id| .{ .sent = .{ .event_id = event_id } },
-        .failed => |reason| .{ .failed = .{ .http = reason } },
-    };
+    if (isDeadlineExpired(io, deadline)) {
+        allocator.free(encrypted_json);
+        return .{ .failed = .{ .http = .{ .transport = .timeout } } };
+    }
+    return .{ .content_json = encrypted_json };
 }
 
 /// Matrix v1.19 ignores an `m.relates_to` inside the encrypted payload: the homeserver only sees the
@@ -741,7 +814,7 @@ pub fn sendRoomVerificationRequest(
     request: RoomVerificationRequest,
     options: SendOptions,
 ) SendError!SendOutcome {
-    if (!isValidRoomEvent(request.room_id, "m.room.message", request.transaction_id)) return .{ .failed = .invalid_request };
+    if (!isValidRoomEvent(.{ .room_id = request.room_id, .event_type = "m.room.message", .transaction_id = request.transaction_id, .content_json = "" })) return .{ .failed = .invalid_request };
     const deadline = options.timeout.toDeadline(io);
     if (try self.begin(io, allocator, session, deadline)) |failure| return .{ .failed = .{ .flush = failure } };
     defer self.release(io);

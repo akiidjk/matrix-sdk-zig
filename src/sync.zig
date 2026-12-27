@@ -122,6 +122,10 @@ pub const JoinedRoom = struct {
     /// State up to the end of `timeline`. When set, even if empty, it is the only source of state.
     state_after: ?Events = null,
     timeline: Timeline = .{},
+    /// Unexpired sticky events that `timeline` leaves out. They are older than it. See `sticky`.
+    sticky: Events = .{},
+    /// The same from servers that implement the unstable MSC4354.
+    msc4354_sticky: Events = .{},
     ephemeral: Events = .{},
     account_data: Events = .{},
     unread_notifications: ?UnreadCounts = null,
