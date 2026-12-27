@@ -40,7 +40,13 @@ A timeline redaction in a sync batch strips the matching current state event aft
 
 `notifications.list` asks the homeserver for the events that the user was notified about. Events stay undecoded. For encrypted rooms the server cannot evaluate content, so highlights can be missing.
 
-`calls` decodes and encodes legacy `m.call.*` signaling and requests TURN credentials. `SyncClient.sendCall` follows the plaintext rules of `sendText`. For an encrypted room, serialize the content with `calls.toJsonAlloc` and pass it to `matrix_crypto.Client.sendEncryptedEvent`. The application owns WebRTC, the call state and timers: `isExpired` and `keepsOwnCall` cover invite expiry and glare. SDP, ICE candidates and TURN credentials are redacted from `{f}` formatting only, so do not print these values with `{any}`.
+`calls` decodes and encodes legacy `m.call.*` signaling and requests TURN credentials. `SyncClient.sendCall` follows the plaintext rules of `sendText`. For an encrypted room, serialize the content with `calls.toJsonAlloc` and pass it to `matrix_crypto.Client.sendEncryptedEvent`. The application owns WebRTC, the call state and timers: `isExpired` and `keepsOwnCall` cover invite expiry and glare. SDP, ICE candidates and TURN credentials are redacted from `{f}` formatting only, so do not print these values with `{any}`. `resolveGlare` also covers an invite that arrives before the own one is sent.
+
+`rtc` holds the MatrixRTC layer: memberships (`m.rtc.member`, and the state events of MSC3401), slots, transports and LiveKit tokens (MSC4195). It accepts both the stable v1.20 names and those that Synapse and Element Call used before. The application owns the media connection, media keys, timers and the choice of members, and exchanges an `openid.Token` with a legacy LiveKit service itself, because the SDK sends the Matrix access token only to the homeserver. `Slot.mechanism` and `parseMembership` fail on an unknown encryption mechanism, so the application cannot join a call unencrypted by accident.
+
+`delayed_events` schedules an event that the homeserver sends unless the client restarts or cancels it, for example the end of a membership after a lost connection. It refuses a plaintext message event in an encrypted room. There, `matrix_crypto.Client.prepareEncryptedDelayedEvent` returns the encrypted content to schedule.
+
+`SyncStore.Room.sticky` holds the sticky events of a room (MSC4354) that have not expired: at most 512, where a sender with many events loses its own first. `SyncStore.applyAt` takes the time of the response, because a server gives the remaining duration. `apply` has no clock and adds none. Events of an encrypted room stay encrypted in the store. The application decrypts them, then `sticky.resolve` picks the winner of each key independently of the order of arrival. `matrix_sqlite.Store` saves the received events and their expiry with the checkpoint, never decrypted content.
 
 ## Optional crypto
 

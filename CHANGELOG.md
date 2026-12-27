@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+Additions:
+
+- Add `matrix.rtc` for MatrixRTC calls: memberships, slots, transports and LiveKit tokens. Discovery returns the `rtc_foci` of a homeserver, and `matrix.community_events.Create.isCallRoom` recognizes a call room.
+- Add `matrix.openid.requestToken` to prove the identity of the user to another service.
+- Add `matrix.delayed_events` to schedule, restart, cancel and inspect delayed events. For encrypted rooms, add `matrix_crypto.Client.prepareEncryptedDelayedEvent`.
+- Add sticky events: `matrix.sticky`, `sticky` in `matrix.sync.JoinedRoom`, `matrix.SyncStore.Room` and `RoomChange`, `matrix.SyncStore.applyAt`, and `sticky_duration_ms` in `matrix.send.EventMessage` and `matrix_crypto.Client.RoomEvent`.
+- Add `capabilities` to call invites and answers, and `matrix.calls.resolveGlare`, `isForUser` and `matchesParty`.
+- `matrix_sqlite` upgrades a database to version 5 when it opens it. Earlier SDK versions then refuse the database.
+
 ## [v1.4.0] - 2026-12-27
 
 Additions:

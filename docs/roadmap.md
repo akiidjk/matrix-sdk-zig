@@ -27,3 +27,4 @@ Each milestone requires the [workflow](workflow.md) and evidence listed here. Ve
 | v1.2.0 | Done | Formatted HTML text (`formatted_body`) and structured `m.mentions` across `send`, `Outbox` and SQLite v4. |
 | v1.3.0 | Done | `matrix.profile` to read user profiles and update/delete display name, avatar, time zone and custom fields. |
 | v1.4.0 | Done | `matrix.devices` (list/get/rename/delete with UIA), `matrix.uia` (`session_only`, `fallbackUrlAlloc`), `matrix.oauth.accountManagementUrlAlloc`, room account data (`account_data.getRoom`/`setRoom`), `matrix.report` (event/room/user), `matrix.rooms.upgrade`, `matrix.presence` and `matrix.account` (password change & deactivation with UIA). |
+| Unreleased | In progress | Call capabilities and glare, `matrix.rtc` (MatrixRTC memberships, slots, transports and LiveKit tokens), `matrix.openid`, `matrix.delayed_events`, sticky events and SQLite v5. Live homeserver and Element Call checks are open. |
