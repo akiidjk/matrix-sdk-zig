@@ -332,8 +332,12 @@ fn sendContent(
 
     const base = try roomUrl(allocator, rooms_url, room_id, send_path, transaction_id);
     defer allocator.free(base);
-    const target = try std.fmt.allocPrint(allocator, "{s}{f}", .{ base, sticky.Query{ .duration_ms = sticky_duration_ms } });
-    defer allocator.free(target);
+    const with_sticky = if (sticky_duration_ms != null)
+        try std.fmt.allocPrint(allocator, "{s}{f}", .{ base, sticky.Query{ .duration_ms = sticky_duration_ms } })
+    else
+        null;
+    defer if (with_sticky) |owned| allocator.free(owned);
+    const target = with_sticky orelse base;
     var response = client.http.put(allocator, target, content, .{
         .content_type = HttpClient.json_content_type,
         .max_body_bytes = options.max_body_bytes,
