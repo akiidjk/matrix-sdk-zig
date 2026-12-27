@@ -3,6 +3,7 @@ const matrix = @import("matrix");
 const send = matrix.send;
 const SyncClient = matrix.SyncClient;
 const TestServer = @import("support/TestServer.zig");
+const oom = @import("support/oom.zig");
 const step = @import("support/sync_batches.zig").step;
 
 const token = "synthetic_tok_access";
@@ -581,7 +582,7 @@ test "retry cleans up intermediate failures on allocation failure and exhaustion
     try fixture.init();
     defer fixture.deinit();
     try fixture.usePath("/limited");
-    try std.testing.checkAllAllocationFailures(std.testing.allocator, struct {
+    try oom.sweep(struct {
         fn run(gpa: std.mem.Allocator, client: *SyncClient) !void {
             var outcome = try matrix.Outbox.sendWithRetry(client, gpa, message, .{ .policy = .{ .max_retries = 1 } });
             defer outcome.deinit(gpa);
