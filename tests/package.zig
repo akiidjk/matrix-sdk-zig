@@ -160,6 +160,8 @@ test {
     _ = @import("permissions.zig");
     _ = @import("profile.zig");
     _ = @import("devices.zig");
+    _ = @import("presence.zig");
+    _ = @import("account.zig");
     _ = @import("report.zig");
 }
 

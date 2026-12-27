@@ -18,6 +18,10 @@ M1 provides offline protocol types. M2 adds the reusable HTTP GET transport (`Ht
 
 `devices` manages the devices of the own account over HTTP. The device keys and trust of `matrix_crypto` are separate.
 
+`presence` reads the state of any user on request and sets the own one. Sync delivers changes, and its `set_presence` also changes the own state.
+
+`account` changes the password and deactivates the account. It neither changes the `Session` nor clears local stores, so the application removes them after a deactivation.
+
 `account_data` reads and writes global and per-room account data over HTTP. A write reaches the `SyncStore` with the next sync.
 
 `report` sends reports of events, rooms and users to the homeserver. A server can accept a report without revealing whether its target exists.
