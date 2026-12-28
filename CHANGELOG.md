@@ -9,6 +9,10 @@ Additions:
 - Add `matrix.delayed_events` to schedule, restart, cancel and inspect delayed events. For encrypted rooms, add `matrix_crypto.Client.prepareEncryptedDelayedEvent`.
 - Add sticky events: `matrix.sticky`, `sticky` in `matrix.sync.JoinedRoom`, `matrix.SyncStore.Room` and `RoomChange`, `matrix.SyncStore.applyAt`, and `sticky_duration_ms` in `matrix.send.EventMessage` and `matrix_crypto.Client.RoomEvent`.
 - Add `capabilities` to call invites and answers, and `matrix.calls.resolveGlare`, `isForUser` and `matchesParty`.
+- Add `matrix.account.get3pids`, `requestEmailToken`, `requestMsisdnToken`, `add3pid` and `delete3pid` to manage the email addresses and phone numbers of the account. Adding supports user-interactive authentication.
+- Verify users and devices with QR codes: `setQrMethods`, `verificationQrCode` and `scanVerificationQrCode` of `matrix_crypto.Client` and `matrix_crypto.Machine`, and `matrix_crypto.verification.QrCode`, which renders any payload. `State.Phase` gains `qr_scanned` and `qr_reciprocated`, and `Action` gains `confirm_scanning`, so a `switch` over them needs the new cases. QR codes are off until `setQrMethods`.
+- Add `matrix.qr_login` to log in a new device with a QR code, after the 2024 text of MSC4108.
+- Add `etag` to `matrix.HttpClient.Response` and `StreamResponse`.
 - `matrix_sqlite` upgrades a database to version 5 when it opens it. Earlier SDK versions then refuse the database.
 
 ## [v1.4.0] - 2026-12-27
