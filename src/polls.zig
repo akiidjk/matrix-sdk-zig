@@ -914,7 +914,20 @@ test "allocation failures release everything, and content outlives its input" {
     defer room.deinit();
     try vote(&room, "$1", "@b:x", 5, &.{"t"});
     try vote(&room, "$2", "@c:x", 5, &.{"m"});
-    try std.testing.checkAllAllocationFailures(std.testing.allocator, Check.run, .{room.events.items});
+    // Arena slab counts depend on addresses on Zig 0.17.0. Sweep until a run needs no failure.
+    var fail_index: usize = 0;
+    while (true) : (fail_index += 1) {
+        var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = fail_index, .resize_fail_index = 0 });
+        const result = Check.run(failing.allocator(), room.events.items);
+        try std.testing.expectEqual(failing.allocated_bytes, failing.freed_bytes);
+        try std.testing.expectEqual(failing.allocations, failing.deallocations);
+        if (!failing.has_induced_failure) {
+            try result;
+            try std.testing.expect(fail_index > 0);
+            break;
+        }
+        try std.testing.expectError(error.OutOfMemory, result);
+    }
 }
 
 test "invalid sender and event IDs cannot contribute votes or close a poll" {
