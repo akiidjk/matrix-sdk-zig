@@ -18,6 +18,7 @@ const Homeserver = struct {
     /// Answers every sync with this error.
     sync_error: ?[]const u8 = null,
     encrypted: bool = false,
+    encrypt_after_upload: bool = false,
     /// Answers for the first sends. Later ones succeed.
     send_errors: []const []const u8 = &.{},
     sends: usize = 0,
@@ -30,6 +31,12 @@ const Homeserver = struct {
     states: []const State = &.{},
     /// How often the bot asked for such state.
     state_requests: usize = 0,
+    /// Method and target of each upload, its content type and its body, one line per attempt.
+    uploads: std.ArrayList(u8) = .empty,
+    /// Answers for the first uploads. Later ones succeed.
+    upload_errors: []const []const u8 = &.{},
+    /// Status of the answer to every encryption check, in place of `encrypted`.
+    check_error: ?[]const u8 = null,
     /// Target and body of each `PUT`.
     sent: std.ArrayList(u8) = .empty,
 
@@ -43,6 +50,7 @@ const Homeserver = struct {
     fn deinit(self: *Homeserver) void {
         self.server.deinit();
         self.sent.deinit(allocator);
+        self.uploads.deinit(allocator);
         self.joined_rooms.deinit(allocator);
     }
 
@@ -74,7 +82,19 @@ const Homeserver = struct {
             }
             return TestServer.replyJson(w, "401 Unauthorized", unknown_token);
         }
-        if (std.mem.endsWith(u8, target, "/state/m.room.encryption/")) {
+        if (std.mem.startsWith(u8, target, "/_matrix/media/")) {
+            const attempt = std.mem.countScalar(u8, self.uploads.items, '\n');
+            try self.uploads.print(allocator, "{s} {s} {s} {s}\n", .{ server.lastMethod(), target, server.lastHeader("content-type").?, server.lastBody() });
+            if (self.encrypt_after_upload) self.encrypted = true;
+            if (attempt < self.upload_errors.len) {
+                try w.writeAll(self.upload_errors[attempt]);
+                return true;
+            }
+            return TestServer.replyJson(w, "200 OK", "{\"content_uri\":\"mxc://example.org/media\"}");
+        }
+        // Sends check with a trailing slash, `rooms.getState` without.
+        if (std.mem.endsWith(u8, std.mem.trimEnd(u8, target, "/"), "/state/m.room.encryption")) {
+            if (self.check_error) |status| return TestServer.replyJson(w, status, "{}");
             if (self.encrypted) return TestServer.replyJson(w, "200 OK", "{\"algorithm\":\"m.megolm.v1.aes-sha2\"}");
             return TestServer.replyJson(w, "404 Not Found", "{\"errcode\":\"M_NOT_FOUND\",\"error\":\"synthetic\"}");
         }
@@ -501,6 +521,300 @@ test "an encrypted room never receives plaintext" {
     try runAll(&home, options(.{ .message = expectEncrypted }, &seen));
     try std.testing.expect(seen.entered.isSet());
     try std.testing.expectEqual(0, home.sends);
+}
+
+const too_many = "HTTP/1.1 429 Too Many Requests\r\n";
+
+fn expectLongLimit(ctx: *bot.Context, _: bot.Message) !void {
+    try std.testing.expectError(error.RequestFailed, ctx.reply("x"));
+    try std.testing.expectEqual(429, ctx.lastFailure().?.status.?);
+    try std.testing.expectEqual(3_600_000, ctx.lastFailure().?.retry_after_ms.?);
+    ctx.userData(Transcript).entered.set(ctx.io);
+}
+
+test "a rate limited reply is repeated after the delay of the server, but not after a long one" {
+    const body = "{\"errcode\":\"M_LIMIT_EXCEEDED\",\"error\":\"x\",\"retry_after_ms\":300}";
+    const in_body = std.fmt.comptimePrint(too_many ++ "Content-Length: {d}\r\n\r\n{s}", .{ body.len, body });
+    // The header takes precedence.
+    const in_both = std.fmt.comptimePrint(too_many ++ "Retry-After: 0\r\nContent-Length: {d}\r\n\r\n{s}", .{ body.len, body });
+    inline for (.{ .{ in_body, 300 }, .{ in_both, 0 } }) |case| {
+        var home: Homeserver = .{ .batches = &.{ joined("s1", ""), joined("s2", text("$1", "hello")) }, .send_errors = &.{case[0]} };
+        defer home.deinit();
+        const started = std.Io.Clock.awake.now(io);
+        try runAll(&home, options(.{ .message = echo }, null));
+        try std.testing.expect(started.durationTo(std.Io.Clock.awake.now(io)).toMilliseconds() >= case[1]);
+        var lines = std.mem.tokenizeScalar(u8, home.sent.items, '\n');
+        try std.testing.expectEqualStrings(lines.next().?, lines.next().?);
+        try std.testing.expectEqual(null, lines.next());
+    }
+
+    var home: Homeserver = .{
+        .batches = &.{ joined("s1", ""), joined("s2", text("$1", "hello")) },
+        .send_errors = &.{too_many ++ "Retry-After: 3600\r\nContent-Length: 0\r\n\r\n"},
+    };
+    defer home.deinit();
+    var seen: Transcript = .{};
+    defer seen.deinit();
+    try runAll(&home, options(.{ .message = expectLongLimit }, &seen));
+    try std.testing.expect(seen.entered.isSet());
+    try std.testing.expectEqual(1, home.sends);
+}
+
+/// Runs `act` for one message, which must finish it, and returns with everything recorded in `home`.
+fn runAction(home: *Homeserver, comptime act: fn (*bot.Context) anyerror!void) !void {
+    var seen: Transcript = .{};
+    defer seen.deinit();
+    home.batches = &.{ joined("s1", ""), joined("s2", text("$1", "x")) };
+    try runAll(home, options(.{ .message = struct {
+        fn run(ctx: *bot.Context, _: bot.Message) !void {
+            try act(ctx);
+            ctx.userData(Transcript).entered.set(ctx.io);
+        }
+    }.run }, &seen));
+    try std.testing.expect(seen.entered.isSet());
+}
+
+/// Compares the `PUT` requests without their transaction IDs, which must all differ.
+fn expectSent(home: *const Homeserver, expected: []const u8) !void {
+    var actual: std.ArrayList(u8) = .empty;
+    defer actual.deinit(allocator);
+    var ids: std.array_hash_map.String(void) = .empty;
+    defer ids.deinit(allocator);
+    var lines = std.mem.tokenizeScalar(u8, home.sent.items, '\n');
+    while (lines.next()) |line| {
+        const target, const body = std.mem.cutScalar(u8, line, ' ').?;
+        const id_at = std.mem.findScalarLast(u8, target, '/').? + 1;
+        try std.testing.expect(!(try ids.getOrPut(allocator, target[id_at..])).found_existing);
+        try actual.print(allocator, "{s} {s}\n", .{ target["/_matrix/client/v3/rooms/".len .. id_at - 1], body });
+    }
+    try std.testing.expectEqualStrings(expected, actual.items);
+}
+
+fn reactToMessage(ctx: *bot.Context, _: bot.Message) !void {
+    try ctx.react("✅");
+}
+
+fn reactToReaction(ctx: *bot.Context, _: bot.Reaction) !void {
+    try ctx.react("👀");
+}
+
+test "react annotates the message, and the original after an edit or a reaction" {
+    const edit = "{\"type\":\"m.room.message\",\"event_id\":\"$edit\",\"sender\":\"@alice:example.org\",\"content\":{\"msgtype\":\"m.text\",\"body\":\"* fixed\"," ++
+        "\"m.new_content\":{\"msgtype\":\"m.text\",\"body\":\"fixed\"},\"m.relates_to\":{\"rel_type\":\"m.replace\",\"event_id\":\"$typo\"}}}";
+    const reaction = "{\"type\":\"m.reaction\",\"event_id\":\"$react\",\"sender\":\"@alice:example.org\",\"content\":" ++
+        "{\"m.relates_to\":{\"rel_type\":\"m.annotation\",\"event_id\":\"$msg\",\"key\":\"👍\"}}}";
+    var home: Homeserver = .{ .batches = &.{ joined("s1", ""), joined("s2", text("$1", "x") ++ "," ++ edit ++ "," ++ reaction) } };
+    defer home.deinit();
+    var config = options(.{ .message = reactToMessage, .reaction = reactToReaction }, null);
+    config.edits = true;
+    try runAll(&home, config);
+    try expectSent(&home,
+        \\%21room%3Aexample.org/send/m.reaction {"m.relates_to":{"rel_type":"m.annotation","event_id":"$1","key":"✅"}}
+        \\%21room%3Aexample.org/send/m.reaction {"m.relates_to":{"rel_type":"m.annotation","event_id":"$typo","key":"✅"}}
+        \\%21room%3Aexample.org/send/m.reaction {"m.relates_to":{"rel_type":"m.annotation","event_id":"$msg","key":"👀"}}
+        \\
+    );
+}
+
+fn announceAndEdit(ctx: *bot.Context) !void {
+    try std.testing.expectEqual(null, ctx.lastEventId());
+    try ctx.send("!room:example.org", .{ .body = "news", .formatted_body = "<b>news</b>", .mentions = .{ .room = true } });
+    const id = ctx.lastEventId().?;
+    try std.testing.expectEqualStrings("$sent", id);
+    try ctx.edit("!room:example.org", id, .{ .body = "old news", .mentions = .{ .user_ids = &.{"@bob:example.org"} } });
+    // Refused before any request.
+    try std.testing.expectError(error.InvalidRequest, ctx.send("room", .{ .body = "x" }));
+    try std.testing.expectEqual(null, ctx.lastEventId());
+    try std.testing.expectError(error.InvalidRequest, ctx.send("!room:example.org", .{ .body = "\xff" }));
+    try std.testing.expectError(error.InvalidRequest, ctx.edit("!room:example.org", "sent", .{ .body = "x" }));
+    try std.testing.expectError(error.InvalidRequest, ctx.react("\xff"));
+    try std.testing.expectError(error.NotJoined, ctx.send("!elsewhere:example.org", .{ .body = "x" }));
+}
+
+test "send posts ordinary text, and edit replaces it without notifying anyone" {
+    var home: Homeserver = .{};
+    defer home.deinit();
+    try runAction(&home, announceAndEdit);
+    try expectSent(&home,
+        \\%21room%3Aexample.org/send/m.room.message {"msgtype":"m.text","body":"news","format":"org.matrix.custom.html","formatted_body":"<b>news</b>","m.mentions":{"room":true}}
+        \\%21room%3Aexample.org/send/m.room.message {"msgtype":"m.text","body":"* old news","m.mentions":{},"m.new_content":{"msgtype":"m.text","body":"old news","m.mentions":{"user_ids":["@bob:example.org"]}},"m.relates_to":{"rel_type":"m.replace","event_id":"$sent"}}
+        \\
+    );
+}
+
+fn announceElsewhere(ctx: *bot.Context, _: bot.Message) !void {
+    try ctx.send("!space:example.org", .{ .body = "news" });
+}
+
+test "send reaches another joined room" {
+    var home: Homeserver = .{ .batches = &.{ comptime withSpace("", "join", ""), joined("s2", text("$1", "x")) } };
+    defer home.deinit();
+    try runAll(&home, options(.{ .message = announceElsewhere }, null));
+    try expectSent(&home,
+        \\%21space%3Aexample.org/send/m.room.message {"msgtype":"m.text","body":"news","m.mentions":{}}
+        \\
+    );
+}
+
+fn redactOne(ctx: *bot.Context) !void {
+    try ctx.redact(ctx.room_id, "$bad");
+    try std.testing.expectEqualStrings("$sent", ctx.lastEventId().?);
+    try std.testing.expectError(error.InvalidRequest, ctx.redact(ctx.room_id, "bad"));
+}
+
+test "redact repeats its transaction ID and also works in an encrypted room" {
+    var home: Homeserver = .{ .encrypted = true, .send_errors = &.{
+        too_many ++ "Retry-After: 0\r\nContent-Length: 0\r\n\r\n",
+        "HTTP/1.1 502 Bad Gateway\r\nRetry-After: 0\r\nContent-Length: 0\r\n\r\n",
+    } };
+    defer home.deinit();
+    try runAction(&home, redactOne);
+    var lines = std.mem.tokenizeScalar(u8, home.sent.items, '\n');
+    const first = lines.next().?;
+    try std.testing.expectStringStartsWith(first, "/_matrix/client/v3/rooms/%21room%3Aexample.org/redact/%24bad/");
+    try std.testing.expectStringEndsWith(first, " {}");
+    try std.testing.expectEqualStrings(first, lines.next().?);
+    try std.testing.expectEqualStrings(first, lines.next().?);
+    try std.testing.expectEqual(null, lines.next());
+}
+
+fn sendPicture(ctx: *bot.Context) !void {
+    const source = try ctx.upload(ctx.room_id, "PNG", .{ .content_type = "image/png", .filename = "a b.png" });
+    try std.testing.expectEqual(null, ctx.lastFailure());
+    try ctx.sendMedia(ctx.room_id, .{ .msgtype = .image, .body = "a b.png", .source = source, .info = .{ .mimetype = "image/png", .size = 3 } });
+    try std.testing.expectEqualStrings("$sent", ctx.lastEventId().?);
+}
+
+test "an upload stops if encryption starts during the rate limit" {
+    var home: Homeserver = .{
+        .encrypt_after_upload = true,
+        .upload_errors = &.{too_many ++ "Retry-After: 0\r\nContent-Length: 0\r\n\r\n"},
+    };
+    defer home.deinit();
+    try runAction(&home, struct {
+        fn act(ctx: *bot.Context) !void {
+            try std.testing.expectError(error.EncryptedRoom, ctx.upload(ctx.room_id, "x", .{}));
+            try std.testing.expectEqual(null, ctx.lastFailure());
+        }
+    }.act);
+    try std.testing.expectEqual(1, std.mem.countScalar(u8, home.uploads.items, '\n'));
+}
+
+test "media is uploaded, again after a rate limit, and then sent" {
+    var home: Homeserver = .{ .upload_errors = &.{too_many ++ "Retry-After: 0\r\nContent-Length: 0\r\n\r\n"} };
+    defer home.deinit();
+    try runAction(&home, sendPicture);
+    const upload = "POST /_matrix/media/v3/upload?filename=a%20b.png image/png PNG\n";
+    try std.testing.expectEqualStrings(upload ++ upload, home.uploads.items);
+    try expectSent(&home,
+        \\%21room%3Aexample.org/send/m.room.message {"msgtype":"m.image","body":"a b.png","url":"mxc://example.org/media","info":{"mimetype":"image/png","size":3}}
+        \\
+    );
+}
+
+fn failUpload(ctx: *bot.Context) !void {
+    try std.testing.expectError(error.RequestFailed, ctx.upload(ctx.room_id, "x", .{}));
+    try std.testing.expect(ctx.lastFailure() != null);
+}
+
+test "an upload that may have succeeded is not repeated, nor one with a long rate limit" {
+    for ([_][]const u8{
+        "HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\n\r\n",
+        "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}",
+        "HTTP/1.1 500 Internal Server Error\r\nContent-Length: 35\r\n\r\n{\"errcode\":\"M_UNKNOWN\",\"error\":\"x\"}",
+        "HTTP/1.1 413 Payload Too Large\r\nContent-Length: 0\r\n\r\n",
+        too_many ++ "Retry-After: 3600\r\nContent-Length: 0\r\n\r\n",
+    }) |answer| {
+        var home: Homeserver = .{ .upload_errors = &.{answer} };
+        defer home.deinit();
+        try runAction(&home, failUpload);
+        try std.testing.expectEqual(1, std.mem.countScalar(u8, home.uploads.items, '\n'));
+    }
+}
+
+fn refuseUpload(ctx: *bot.Context) !void {
+    try std.testing.expectError(error.InvalidRequest, ctx.upload(ctx.room_id, "x", .{ .content_type = "a\r\nb" }));
+    try std.testing.expectError(error.InvalidRequest, ctx.upload(ctx.room_id, "x", .{ .max_upload_size = 0 }));
+    try std.testing.expectError(error.NotJoined, ctx.upload("!elsewhere:example.org", "x", .{}));
+    var url = "mxc://example.org/x".*;
+    const secret: matrix.encrypted_media.EncryptedFile = .{ .url = &url, .key = @splat(1), .iv = @splat(0), .sha256 = @splat(0) };
+    const plain: matrix.media_events.Source = .{ .plain = try .parse("mxc://example.org/x") };
+    try std.testing.expectError(error.InvalidRequest, ctx.sendMedia(ctx.room_id, .{ .msgtype = .file, .body = "x", .source = .{ .encrypted = secret } }));
+    try std.testing.expectError(error.InvalidRequest, ctx.sendMedia(ctx.room_id, .{ .msgtype = .file, .body = "x", .source = plain, .info = .{ .thumbnail_source = .{ .encrypted = secret } } }));
+}
+
+test "invalid uploads and media with keys never leave the bot" {
+    var home: Homeserver = .{};
+    defer home.deinit();
+    try runAction(&home, refuseUpload);
+    try std.testing.expectEqualStrings("", home.uploads.items);
+    try std.testing.expectEqualStrings("", home.sent.items);
+}
+
+fn expectAllRefused(ctx: *bot.Context, expected: bot.ActionError) !void {
+    const room = ctx.room_id;
+    try std.testing.expectError(expected, ctx.reply("x"));
+    try std.testing.expectError(expected, ctx.react("x"));
+    try std.testing.expectError(expected, ctx.send(room, .{ .body = "x" }));
+    try std.testing.expectError(expected, ctx.edit(room, "$sent", .{ .body = "x" }));
+    try std.testing.expectError(expected, ctx.upload(room, "x", .{}));
+    try std.testing.expectError(expected, ctx.sendMedia(room, .{ .msgtype = .file, .body = "x", .source = .{ .plain = try .parse("mxc://example.org/x") } }));
+}
+
+fn expectAllEncrypted(ctx: *bot.Context) !void {
+    try expectAllRefused(ctx, error.EncryptedRoom);
+}
+
+fn expectAllUncertain(ctx: *bot.Context) !void {
+    try expectAllRefused(ctx, error.RequestFailed);
+    try std.testing.expectEqual(null, ctx.lastEventId());
+}
+
+test "no action sends or uploads plaintext to a room that is or may be encrypted" {
+    var encrypted: Homeserver = .{ .encrypted = true };
+    defer encrypted.deinit();
+    try runAction(&encrypted, expectAllEncrypted);
+    var uncertain: Homeserver = .{ .check_error = "403 Forbidden" };
+    defer uncertain.deinit();
+    try runAction(&uncertain, expectAllUncertain);
+    for ([_]*Homeserver{ &encrypted, &uncertain }) |home| {
+        try std.testing.expectEqualStrings("", home.uploads.items);
+        try std.testing.expectEqualStrings("", home.sent.items);
+    }
+}
+
+test "encryption known from sync counts even if the server denies it" {
+    const encryption = "{\"type\":\"m.room.encryption\",\"event_id\":\"$enc\",\"sender\":\"@alice:example.org\",\"state_key\":\"\",\"content\":{\"algorithm\":\"m.megolm.v1.aes-sha2\"}}";
+    var home: Homeserver = .{ .batches = &.{ joined("s1", encryption), joined("s2", text("$1", "x")) } };
+    defer home.deinit();
+    var seen: Transcript = .{};
+    defer seen.deinit();
+    try runAll(&home, options(.{ .message = struct {
+        fn run(ctx: *bot.Context, _: bot.Message) !void {
+            try expectAllEncrypted(ctx);
+            ctx.userData(Transcript).entered.set(ctx.io);
+        }
+    }.run }, &seen));
+    try std.testing.expect(seen.entered.isSet());
+    // whoami and three syncs.
+    try std.testing.expectEqual(4, home.server.requests.load(.acquire));
+}
+
+fn announceInvite(ctx: *bot.Context, _: matrix.community_events.Member) !void {
+    try std.testing.expectError(error.NotJoined, ctx.react("x"));
+    try std.testing.expectError(error.MissingEventId, ctx.send("!room:example.org", .{ .body = "invited" }));
+    try std.testing.expectError(error.MissingEventId, ctx.redact("!room:example.org", "$1"));
+    ctx.userData(Transcript).entered.set(ctx.io);
+}
+
+test "an invite has no event ID for a transaction, so its handler sends nothing" {
+    var home: Homeserver = .{ .batches = &.{ joined("s1", ""), invited("s2", invited_by_alice) } };
+    defer home.deinit();
+    var seen: Transcript = .{};
+    defer seen.deinit();
+    try runAll(&home, options(.{ .invite = announceInvite }, &seen));
+    try std.testing.expect(seen.entered.isSet());
+    try std.testing.expectEqualStrings("", home.sent.items);
 }
 
 fn inviteFrom(comptime room: []const u8, comptime sender: []const u8) []const u8 {
