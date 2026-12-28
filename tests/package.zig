@@ -150,6 +150,7 @@ test {
     _ = @import("media_cache.zig");
     _ = @import("media.zig");
     _ = @import("relations.zig");
+    _ = @import("formatted_text.zig");
     _ = @import("community_events.zig");
     _ = @import("spaces.zig");
     _ = @import("directory.zig");
