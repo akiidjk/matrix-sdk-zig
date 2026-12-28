@@ -1,8 +1,9 @@
 //! Matrix v1.19 account management: change the password, manage the email addresses and phone numbers
 //! (3PIDs), or deactivate the account of the session's user.
 //!
-//! Each function sends one authenticated request, without redirects, and validates its input before
-//! connecting. Only `get3pids` can retry. If a request takes `auth`, the server usually asks for
+//! Each function sends one request, without redirects, and validates its input before connecting. All
+//! but `requestEmailToken` and `requestMsisdnToken`, which need no login, send the access token.
+//! Only `get3pids` can retry. If a request takes `auth`, the server usually asks for
 //! User-Interactive Authentication: send it without `auth` first, unless a challenge is already at
 //! hand. Serialized secrets are zeroed. The caller owns the returned outcome and must call `deinit`.
 //!
@@ -107,7 +108,7 @@ pub const DeactivateOutcome = union(enum) {
 };
 
 pub const ThreePid = struct {
-    /// `email` or `msisdn`.
+    /// `email`, `msisdn`, or a value that this SDK does not know.
     medium: []const u8,
     /// For `msisdn`, digits in international format without `+`.
     address: []const u8,
@@ -244,7 +245,7 @@ pub const Add3pidOutcome = union(enum) {
 
 /// Slices are borrowed for the duration of the call.
 pub const Delete3pidRequest = struct {
-    /// As in `ThreePid`.
+    /// `email` or `msisdn`. Unlike `ThreePid.medium`, nothing else is accepted.
     medium: []const u8,
     address: []const u8,
     /// As `DeactivateRequest.id_server`.
@@ -318,14 +319,14 @@ pub fn get3pids(client: *HttpClient, allocator: std.mem.Allocator, session: *con
     return .{ .list = .{ .arena = doc.arena, .threepids = doc.value.threepids } };
 }
 
-/// `POST /_matrix/client/v3/account/3pid/email/requestToken`
+/// `POST /_matrix/client/v3/account/3pid/email/requestToken`. Does not send the access token.
 pub fn requestEmailToken(client: *HttpClient, allocator: std.mem.Allocator, session: *const Session, request: EmailTokenRequest, options: Options) Error!TokenOutcome {
     if (!isOpaqueId(request.client_secret) or !isText(request.email)) return .{ .failed = .invalid_request };
     if (request.next_link) |link| if (!uri.isAbsolute(link)) return .{ .failed = .invalid_request };
     return requestToken(client, allocator, session, "/_matrix/client/v3/account/3pid/email/requestToken", request, options);
 }
 
-/// `POST /_matrix/client/v3/account/3pid/msisdn/requestToken`
+/// `POST /_matrix/client/v3/account/3pid/msisdn/requestToken`. Does not send the access token.
 pub fn requestMsisdnToken(client: *HttpClient, allocator: std.mem.Allocator, session: *const Session, request: MsisdnTokenRequest, options: Options) Error!TokenOutcome {
     if (!isOpaqueId(request.client_secret) or !isText(request.phone_number)) return .{ .failed = .invalid_request };
     if (request.country.len != 2 or !std.ascii.isUpper(request.country[0]) or !std.ascii.isUpper(request.country[1])) return .{ .failed = .invalid_request };
@@ -352,7 +353,8 @@ pub fn add3pid(client: *HttpClient, allocator: std.mem.Allocator, session: *cons
 
 /// `POST /_matrix/client/v3/account/3pid/delete`
 pub fn delete3pid(client: *HttpClient, allocator: std.mem.Allocator, session: *const Session, request: Delete3pidRequest, options: Options) Error!Delete3pidOutcome {
-    if (!isText(request.medium) or !isText(request.address)) return .{ .failed = .invalid_request };
+    if (!std.mem.eql(u8, request.medium, "email") and !std.mem.eql(u8, request.medium, "msisdn")) return .{ .failed = .invalid_request };
+    if (!isText(request.address)) return .{ .failed = .invalid_request };
     if (request.id_server) |server| if (!isText(server)) return .{ .failed = .invalid_request };
     const body = try std.json.Stringify.valueAlloc(allocator, request, .{ .emit_null_optional_fields = false });
     defer allocator.free(body);
@@ -388,6 +390,7 @@ fn requestToken(client: *HttpClient, allocator: std.mem.Allocator, session: *con
         .max_body_bytes = options.max_body_bytes,
         .timeout = options.timeout,
         .response_allocator = temporary,
+        .anonymous = true,
     })) {
         .ok => |response| response,
         .failed => |reason| return .{ .failed = reason },

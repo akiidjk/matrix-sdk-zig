@@ -1,4 +1,4 @@
-//! Internal helpers for authenticated endpoints. Not part of the public module.
+//! Internal helpers for homeserver endpoints. Not part of the public module.
 const std = @import("std");
 const discovery = @import("discovery.zig");
 const HttpClient = @import("HttpClient.zig");
@@ -52,6 +52,8 @@ pub const Options = struct {
     retry: HttpClient.RetryPolicy = .none,
     /// Returns status 401 as `ok` too, because its body can be a UIA challenge.
     unauthorized_is_ok: bool = false,
+    /// Sends no credentials, for an endpoint that needs no login.
+    anonymous: bool = false,
 };
 
 pub const Error = error{ Canceled, ConcurrencyUnavailable, OutOfMemory };
@@ -64,7 +66,7 @@ pub fn Result(comptime Failure: type) type {
     };
 }
 
-/// One authenticated request without redirects, and without retries unless `options.retry` allows them.
+/// One request, authenticated unless `options.anonymous` is set, without redirects, and without retries unless `options.retry` allows them.
 /// `path` is already percent-encoded. `get` and `delete` send no body. A successful response is freed with `options.response_allocator`,
 /// or with `allocator` without one.
 pub fn send(
@@ -83,11 +85,12 @@ pub fn send(
         error.InsecureBaseUrl => return .{ .failed = .insecure_base_url },
     };
     defer allocator.free(target);
-    if (!secret.isValidToken(session.access_token)) return .{ .failed = .invalid_access_token };
-    const auth_header = try formatBearerHeader(allocator, session.access_token);
+    if (!options.anonymous and !secret.isValidToken(session.access_token)) return .{ .failed = .invalid_access_token };
+    const auth_header: []u8 = if (options.anonymous) &.{} else try formatBearerHeader(allocator, session.access_token);
     defer secret.freeSecret(allocator, auth_header);
 
-    const headers: []const HttpClient.Header = &.{.{ .name = "authorization", .value = auth_header }};
+    const credentials = [_]HttpClient.Header{.{ .name = "authorization", .value = auth_header }};
+    const headers: []const HttpClient.Header = if (options.anonymous) &.{} else &credentials;
     const post_options: HttpClient.PostOptions = .{
         .content_type = HttpClient.json_content_type,
         .max_body_bytes = options.max_body_bytes,

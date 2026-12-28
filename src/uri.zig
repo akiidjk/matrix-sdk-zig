@@ -54,7 +54,8 @@ pub fn isSafeRedirect(url: []const u8) bool {
 
 /// An `https` URL, or a loopback `http` one.
 pub fn isSecureHttp(url: []const u8) bool {
-    return isSafeRedirect(url) and std.ascii.startsWithIgnoreCase((std.Uri.parse(url) catch return false).scheme, "http");
+    const scheme = (std.Uri.parse(url) catch return false).scheme;
+    return (std.ascii.eqlIgnoreCase(scheme, "https") or std.ascii.eqlIgnoreCase(scheme, "http")) and isSafeRedirect(url);
 }
 
 /// The query of `url`, without `?` and ignoring the fragment.

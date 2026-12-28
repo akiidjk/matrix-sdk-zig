@@ -17,7 +17,10 @@ const delete_path = list_path ++ "/delete";
 const challenge = "\"flows\":[{\"stages\":[\"m.login.password\"]}],\"session\":\"synthetic-session\"}";
 
 fn handle(_: std.Io, target: []const u8, w: *std.Io.Writer, state: *TestServer) !bool {
-    if (!std.mem.eql(u8, state.lastHeader("authorization") orelse "", "Bearer " ++ token)) return error.MissingToken;
+    // Validation requests need no login, so they must not carry the token.
+    if (std.mem.endsWith(u8, target, "/requestToken")) {
+        if (state.lastHeader("authorization") != null) return error.UnexpectedCredentials;
+    } else if (!std.mem.eql(u8, state.lastHeader("authorization") orelse "", "Bearer " ++ token)) return error.MissingToken;
     const at = std.mem.find(u8, target, "/_matrix/") orelse return error.UnexpectedTarget;
     const prefix = target[0..at];
     if (std.mem.eql(u8, prefix, "/revoked")) return reply(w, "401 Unauthorized", "{\"errcode\":\"M_UNKNOWN_TOKEN\",\"error\":\"No\"}");
@@ -43,6 +46,7 @@ fn handle(_: std.Io, target: []const u8, w: *std.Io.Writer, state: *TestServer) 
     if (std.mem.eql(u8, prefix, "/bare")) return reply(w, "200 OK", "{\"sid\":\"synthetic-sid\"}");
     if (std.mem.eql(u8, prefix, "/bad-sid")) return reply(w, "200 OK", "{\"sid\":\"a b\"}");
     if (std.mem.eql(u8, prefix, "/bad-url")) return reply(w, "200 OK", "{\"sid\":\"synthetic-sid\",\"submit_url\":\"javascript:1\"}");
+    if (std.mem.eql(u8, prefix, "/odd-scheme")) return reply(w, "200 OK", "{\"sid\":\"synthetic-sid\",\"submit_url\":\"httpx://example.org/\"}");
     if (std.mem.eql(u8, prefix, "/bad-list")) return reply(w, "200 OK", "{\"threepids\":[{\"medium\":\"email\",\"address\":\"a@example.org\",\"validated_at\":\"1\",\"added_at\":2}]}");
     if (std.mem.eql(u8, target[at..], list_path)) return reply(w, "200 OK", "{\"threepids\":[{\"medium\":\"email\",\"address\":\"alice@example.org\",\"validated_at\":1,\"added_at\":2},{\"medium\":\"org.example.new\",\"address\":\"x\",\"validated_at\":3,\"added_at\":4}]}");
     if (std.mem.eql(u8, target[at..], email_path) or std.mem.eql(u8, target[at..], msisdn_path)) return reply(w, "200 OK", "{\"sid\":\"synthetic-sid\",\"submit_url\":\"https://example.org/submit\"}");
@@ -325,7 +329,7 @@ test "3PID requests send only the fields that are set" {
     var bare = try account.requestEmailToken(&f.client, gpa, &f.session, email, .{});
     defer bare.deinit(gpa);
     try std.testing.expect(bare.token.submit_url == null);
-    for ([_][]const u8{ "/bad-sid", "/bad-url", "/empty" }) |path| {
+    for ([_][]const u8{ "/bad-sid", "/bad-url", "/odd-scheme", "/empty" }) |path| {
         try f.usePath(path);
         try expectFailure(.invalid_response, try account.requestEmailToken(&f.client, gpa, &f.session, email, .{}));
         try expectFailure(.invalid_response, try account.requestMsisdnToken(&f.client, gpa, &f.session, msisdn, .{}));
@@ -355,6 +359,9 @@ test "3PID requests refuse invalid input before connecting" {
         try expectFailure(.invalid_request, try account.delete3pid(&f.client, gpa, &f.session, .{ .medium = "email", .address = bad }, .{}));
         try expectFailure(.invalid_request, try account.delete3pid(&f.client, gpa, &f.session, .{ .medium = "email", .address = "a", .id_server = bad }, .{}));
         try expectFailure(.invalid_request, try account.add3pid(&f.client, gpa, &f.session, .{ .client_secret = "s", .sid = "s", .auth = .{ .session_only = .{ .session = bad } } }, .{}));
+    }
+    for ([_][]const u8{ "org.example.new", "Email", "msisdn " }) |medium| {
+        try expectFailure(.invalid_request, try account.delete3pid(&f.client, gpa, &f.session, .{ .medium = medium, .address = "a" }, .{}));
     }
     for ([_][]const u8{ "", "gb", "GBR", "G1" }) |bad| {
         try expectFailure(.invalid_request, try account.requestMsisdnToken(&f.client, gpa, &f.session, .{ .client_secret = "s", .country = bad, .phone_number = "1", .send_attempt = 1 }, .{}));
