@@ -1,4 +1,4 @@
-//! Internal helpers for credential buffers. Not part of the public module.
+//! Helpers for credential buffers. The public module exposes only `ZeroingAllocator`.
 const std = @import("std");
 
 /// Nonempty visible ASCII (0x21..0x7e), safe to place in an `Authorization: Bearer` header.
@@ -16,7 +16,8 @@ pub fn freeSecret(allocator: std.mem.Allocator, bytes: []u8) void {
     allocator.free(bytes);
 }
 
-/// Zeroes every buffer it frees so JSON parser copies of tokens do not outlive parsing.
+/// Zeroes every buffer it frees so JSON parser copies of tokens do not outlive parsing. Its address must
+/// not change while memory from `allocator` is in use.
 pub const ZeroingAllocator = struct {
     child: std.mem.Allocator,
 

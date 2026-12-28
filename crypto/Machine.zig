@@ -230,6 +230,9 @@ pub const Machine = opaque {
     pub const receiveRoomVerificationEvent = verification.receiveRoomVerificationEvent;
     pub const verificationState = verification.verificationState;
     pub const verificationAction = verification.verificationAction;
+    pub const setQrMethods = verification.setQrMethods;
+    pub const verificationQrCode = verification.verificationQrCode;
+    pub const scanVerificationQrCode = verification.scanVerificationQrCode;
 
     pub const backupInfo = backup.backupInfo;
     pub const verifyBackup = backup.verifyBackup;

@@ -28,6 +28,8 @@ fn handle(_: std.Io, target: []const u8, w: *std.Io.Writer, state: *TestServer) 
     if (std.mem.eql(u8, prefix, "/revoked")) return reply(w, "401 Unauthorized", "{\"errcode\":\"M_UNKNOWN_TOKEN\",\"error\":\"No\"}");
     if (std.mem.eql(u8, prefix, "/forbidden")) return reply(w, "403 Forbidden", "{\"errcode\":\"M_FORBIDDEN\",\"error\":\"No\"}");
     if (std.mem.eql(u8, prefix, "/missing")) return reply(w, "404 Not Found", "{\"errcode\":\"M_NOT_FOUND\",\"error\":\"No\"}");
+    if (std.mem.eql(u8, prefix, "/old")) return reply(w, "404 Not Found", "{\"errcode\":\"M_UNRECOGNIZED\",\"error\":\"No\"}");
+    if (std.mem.eql(u8, prefix, "/lost")) return reply(w, "404 Not Found", "oops");
     if (std.mem.eql(u8, prefix, "/limited") or (std.mem.eql(u8, prefix, "/flaky") and flaky_attempts.fetchAdd(1, .acq_rel) == 0))
         return reply(w, "429 Too Many Requests", "{\"errcode\":\"M_LIMIT_EXCEEDED\",\"error\":\"Slow\",\"retry_after_ms\":0}");
     if (std.mem.eql(u8, prefix, "/gateway")) return reply(w, "502 Bad Gateway", "oops");
@@ -143,12 +145,32 @@ test "get and rename encode the device ID" {
     try f.expectRequest("PUT", target, "{\"display_name\":\"My \\\"phone\\\"\"}");
 }
 
+test "exists tells a missing device from an inconclusive answer" {
+    var f: Fixture = undefined;
+    try f.init();
+    defer f.deinit();
+    for ([_][]const u8{ "", "/missing" }, [_]bool{ true, false }) |prefix, expected| {
+        try f.usePath(prefix);
+        var outcome = try devices.exists(&f.client, gpa, &f.session, "a/b", .{});
+        defer outcome.deinit(gpa);
+        try std.testing.expectEqual(expected, outcome.exists);
+    }
+    // The answer of the last one is about another device.
+    for ([_][]const u8{ "/old", "/lost", "/revoked", "/forbidden", "/limited", "/gateway", "/redirect", "/malformed", "/blank", "" }, 0..) |prefix, i| {
+        try f.usePath(prefix);
+        var outcome = try devices.exists(&f.client, gpa, &f.session, if (i == 9) "NEW" else "a/b", .{});
+        defer outcome.deinit(gpa);
+        try std.testing.expect(outcome == .failed);
+    }
+}
+
 test "devices refuses invalid input before connecting" {
     var f: Fixture = undefined;
     try f.init();
     defer f.deinit();
     for ([_][]const u8{ "", ".", "..", "a\x00b", "\xff" }) |bad| {
         try expectFailure(.invalid_request, try devices.get(&f.client, gpa, &f.session, bad, .{}));
+        try expectFailure(.invalid_request, try devices.exists(&f.client, gpa, &f.session, bad, .{}));
         try expectFailure(.invalid_request, try devices.rename(&f.client, gpa, &f.session, bad, "A", .{}));
     }
     try expectFailure(.invalid_request, try devices.rename(&f.client, gpa, &f.session, "A", "\xff", .{}));
@@ -277,7 +299,7 @@ test "devices cleans up after every allocation failure" {
     var f: Fixture = undefined;
     try f.init();
     defer f.deinit();
-    for ([_][]const u8{ "", "/uia", "/revoked", "/nameless" }) |prefix| {
+    for ([_][]const u8{ "", "/uia", "/revoked", "/missing", "/nameless" }) |prefix| {
         try f.usePath(prefix);
         try oom.sweep(struct {
             fn run(a: std.mem.Allocator, x: *Fixture) !void {
@@ -285,6 +307,8 @@ test "devices cleans up after every allocation failure" {
                 list.deinit(a);
                 var got = try devices.get(&x.client, a, &x.session, "A", .{});
                 got.deinit(a);
+                var found = try devices.exists(&x.client, a, &x.session, "a/b", .{});
+                found.deinit(a);
                 var renamed = try devices.rename(&x.client, a, &x.session, "A", "B", .{});
                 renamed.deinit(a);
                 var removed = try devices.remove(&x.client, a, &x.session, &.{"A"}, null, .{});

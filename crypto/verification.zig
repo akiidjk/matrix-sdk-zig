@@ -1,4 +1,4 @@
-//! Types and synchronous `Machine` functions for cross-signing, trust, and SAS verification.
+//! Types and synchronous `Machine` functions for cross-signing, trust, and verification with SAS or QR codes.
 //! With a `Client`, use its functions of the same name: they serialize with its other operations.
 //!
 //! Functions returning `requests_json` change state first, and the machine does not return that JSON
@@ -10,6 +10,7 @@ const Machine = @import("Machine.zig").Machine;
 const Client = @import("Client.zig");
 const endpoints = @import("endpoints.zig");
 const input = c.Input.from;
+const freeSecret = @import("backup.zig").freeSecret;
 
 const MachineError = Machine.Error || std.mem.Allocator.Error;
 
@@ -118,6 +119,50 @@ pub const Action = enum(u32) {
     cancel = 5,
     /// The user reported that the short authentication strings differ.
     mismatch = 6,
+    /// In `qr_scanned`, the user confirmed that the other device reports a successful scan.
+    confirm_scanning = 7,
+};
+
+/// How this device can take part in QR code verification. SAS is always offered.
+pub const QrMethods = struct {
+    /// It can display a code.
+    show: bool = false,
+    /// It has a camera and can decode the raw bytes of a code.
+    scan: bool = false,
+};
+
+/// A QR code to display. Its payload holds the secret of the flow.
+pub const QrCode = struct {
+    payload: []u8,
+    /// One byte for each module, row by row from the top left: 1 is dark, 0 is light.
+    modules: []u8,
+    /// Modules in a row and in a column. Leave a light border of four modules around them.
+    width: usize,
+
+    /// Encodes any payload of up to 2953 bytes, such as `matrix.qr_login.QrData`, as raw bytes.
+    pub fn init(allocator: std.mem.Allocator, payload: []const u8) MachineError!QrCode {
+        var out: c.Bytes = undefined;
+        try c.check(c.matrix_crypto_qr_code_modules(input(payload), &out, null));
+        defer c.freeBytes(&out);
+        const modules = try allocator.dupe(u8, c.slice(out));
+        errdefer freeSecret(allocator, modules);
+        return .{ .payload = try allocator.dupe(u8, payload), .modules = modules, .width = std.math.sqrt(modules.len) };
+    }
+
+    pub fn deinit(self: *QrCode, allocator: std.mem.Allocator) void {
+        freeSecret(allocator, self.payload);
+        freeSecret(allocator, self.modules);
+        self.* = undefined;
+    }
+
+    pub fn isDark(self: QrCode, x: usize, y: usize) bool {
+        std.debug.assert(x < self.width);
+        return self.modules[y * self.width + x] != 0;
+    }
+
+    pub fn format(self: QrCode, writer: *std.Io.Writer) std.Io.Writer.Error!void {
+        try writer.print("QrCode{{ .width = {d}, .payload = <redacted> }}", .{self.width});
+    }
 };
 
 pub const Emoji = struct { index: u8, symbol: []const u8, description: []const u8 };
@@ -142,13 +187,18 @@ pub const State = struct {
     emojis: ?[7]Emoji,
     decimals: ?[3]u16,
     cancel_info: ?CancelInfo,
+    /// Whether `verificationQrCode` is possible.
+    can_show_qr: bool = false,
+    /// Whether `scanVerificationQrCode` is possible.
+    can_scan_qr: bool = false,
 
     pub const Phase = enum {
         /// We sent a request and wait for `ready`.
         requested,
         /// Answer with `accept_request`.
         received,
-        /// Either side can use `start_sas`.
+        /// Either side can use `start_sas`, or a QR code if `can_show_qr` or `can_scan_qr` is set.
+        /// The flow stays here while this device shows its code.
         ready,
         started,
         /// Answer with `accept_sas`.
@@ -156,6 +206,11 @@ pub const State = struct {
         accepted,
         /// Compare `emojis` or `decimals`, then `confirm` or `mismatch`.
         keys_exchanged,
+        /// The other side scanned our code. Ask the user whether that device reports success, then
+        /// `confirm_scanning` or `cancel`.
+        qr_scanned,
+        /// We scanned the code of the other side. Show success and wait for its user to confirm.
+        qr_reciprocated,
         /// Confirmed here, waiting for the other side.
         confirmed,
         done,
@@ -179,6 +234,31 @@ pub const Request = struct {
         allocator.free(self.flow_id);
         allocator.free(self.requests_json);
         self.* = undefined;
+    }
+};
+
+/// The answer to a scanned QR code.
+pub const QrScan = struct {
+    result: Result,
+    /// Contains the secret of the code. Zero every copy, also those of a JSON parser, for example with
+    /// `matrix.ZeroingAllocator`. `deinit` zeroes this one.
+    requests_json: []u8,
+
+    pub const Result = enum {
+        /// Show success and wait for the user of the other device to confirm.
+        accepted,
+        /// The code belongs to this flow, but its keys differ from ours, so someone can be intercepting
+        /// it. The flow is cancelled with `m.key_mismatch`. Warn the user.
+        key_mismatch,
+    };
+
+    pub fn deinit(self: *QrScan, allocator: std.mem.Allocator) void {
+        freeSecret(allocator, self.requests_json);
+        self.* = undefined;
+    }
+
+    pub fn format(self: QrScan, w: *std.Io.Writer) std.Io.Writer.Error!void {
+        try w.print("QrScan{{ .result = {t}, [REDACTED] }}", .{self.result});
     }
 };
 
@@ -236,7 +316,7 @@ pub fn setUserTrust(machine: *Machine, allocator: std.mem.Allocator, user_id: []
     return c.copyBytes(allocator, &out);
 }
 
-/// Requests to-device SAS verification of one device, or of all our other cross-signed devices
+/// Requests to-device verification of one device, or of all our other cross-signed devices
 /// when `device_id` is null and `user_id` is our own. A device that has not queried our device keys
 /// yet ignores the request. A second request to a user with a flow in progress cancels both flows.
 pub fn requestVerification(machine: *Machine, allocator: std.mem.Allocator, user_id: []const u8, device_id: ?[]const u8) MachineError!Request {
@@ -281,6 +361,33 @@ pub fn verificationAction(machine: *Machine, allocator: std.mem.Allocator, user_
     var out: c.Bytes = undefined;
     try c.check(c.matrix_crypto_machine_verification_action(c.handle(machine), input(user_id), input(flow_id), @backingInt(action), &out, null));
     return c.copyBytes(allocator, &out);
+}
+
+/// Offers QR codes in the requests that this machine makes or accepts from now on. Not stored, and
+/// off at first.
+pub fn setQrMethods(machine: *Machine, methods: QrMethods) Machine.Error!void {
+    const flags = @as(u32, @intFromBool(methods.show)) | @as(u32, @intFromBool(methods.scan)) << 1;
+    return c.check(c.matrix_crypto_machine_set_qr_methods(c.handle(machine), flags, null));
+}
+
+/// The code of a flow in `ready`, for the other device to scan. Repeated calls return the same
+/// code. Returns `error.InvalidState` unless `State.can_show_qr` is set and both devices have the
+/// cross-signing keys that the code compares.
+pub fn verificationQrCode(machine: *Machine, allocator: std.mem.Allocator, user_id: []const u8, flow_id: []const u8) MachineError!QrCode {
+    var out: c.Bytes = undefined;
+    try c.check(c.matrix_crypto_machine_verification_qr_code(c.handle(machine), input(user_id), input(flow_id), &out, null));
+    defer c.freeBytes(&out);
+    return .init(allocator, c.slice(out));
+}
+
+/// Takes the raw bytes of a scanned code, at most 2953. The flow stays in `ready` after
+/// `error.InvalidArgument`, for a code that is malformed or of another flow, so the user can scan
+/// again. Send the requests of `QrScan` whatever its result is.
+pub fn scanVerificationQrCode(machine: *Machine, allocator: std.mem.Allocator, user_id: []const u8, flow_id: []const u8, payload: []const u8) MachineError!QrScan {
+    var out: c.Bytes = undefined;
+    var key_mismatch: u8 = 0;
+    try c.check(c.matrix_crypto_machine_scan_qr_code(c.handle(machine), input(user_id), input(flow_id), input(payload), &key_mismatch, &out, null));
+    return .{ .result = if (key_mismatch != 0) .key_mismatch else .accepted, .requests_json = try c.copyBytes(allocator, &out) };
 }
 
 fn parse(comptime T: type, allocator: std.mem.Allocator, out: *c.Bytes) MachineError!std.json.Parsed(T) {

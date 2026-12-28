@@ -9,10 +9,18 @@ const gpa = std.testing.allocator;
 const token = "synthetic-token";
 const password_path = "/_matrix/client/v3/account/password";
 const deactivate_path = "/_matrix/client/v3/account/deactivate";
+const list_path = "/_matrix/client/v3/account/3pid";
+const email_path = list_path ++ "/email/requestToken";
+const msisdn_path = list_path ++ "/msisdn/requestToken";
+const add_path = list_path ++ "/add";
+const delete_path = list_path ++ "/delete";
 const challenge = "\"flows\":[{\"stages\":[\"m.login.password\"]}],\"session\":\"synthetic-session\"}";
 
 fn handle(_: std.Io, target: []const u8, w: *std.Io.Writer, state: *TestServer) !bool {
-    if (!std.mem.eql(u8, state.lastHeader("authorization") orelse "", "Bearer " ++ token)) return error.MissingToken;
+    // Validation requests need no login, so they must not carry the token.
+    if (std.mem.endsWith(u8, target, "/requestToken")) {
+        if (state.lastHeader("authorization") != null) return error.UnexpectedCredentials;
+    } else if (!std.mem.eql(u8, state.lastHeader("authorization") orelse "", "Bearer " ++ token)) return error.MissingToken;
     const at = std.mem.find(u8, target, "/_matrix/") orelse return error.UnexpectedTarget;
     const prefix = target[0..at];
     if (std.mem.eql(u8, prefix, "/revoked")) return reply(w, "401 Unauthorized", "{\"errcode\":\"M_UNKNOWN_TOKEN\",\"error\":\"No\"}");
@@ -35,6 +43,15 @@ fn handle(_: std.Io, target: []const u8, w: *std.Io.Writer, state: *TestServer) 
         if (std.mem.find(u8, body, "\"auth\"") == null) return reply(w, "401 Unauthorized", "{" ++ challenge);
         if (std.mem.find(u8, body, "wrong") != null) return reply(w, "401 Unauthorized", "{\"errcode\":\"M_FORBIDDEN\",\"error\":\"Invalid password\"," ++ challenge);
     }
+    if (std.mem.eql(u8, prefix, "/bare")) return reply(w, "200 OK", "{\"sid\":\"synthetic-sid\"}");
+    if (std.mem.eql(u8, prefix, "/bad-sid")) return reply(w, "200 OK", "{\"sid\":\"a b\"}");
+    if (std.mem.eql(u8, prefix, "/bad-url")) return reply(w, "200 OK", "{\"sid\":\"synthetic-sid\",\"submit_url\":\"javascript:1\"}");
+    if (std.mem.eql(u8, prefix, "/odd-scheme")) return reply(w, "200 OK", "{\"sid\":\"synthetic-sid\",\"submit_url\":\"httpx://example.org/\"}");
+    if (std.mem.eql(u8, prefix, "/bad-list")) return reply(w, "200 OK", "{\"threepids\":[{\"medium\":\"email\",\"address\":\"a@example.org\",\"validated_at\":\"1\",\"added_at\":2}]}");
+    if (std.mem.eql(u8, target[at..], list_path)) return reply(w, "200 OK", "{\"threepids\":[{\"medium\":\"email\",\"address\":\"alice@example.org\",\"validated_at\":1,\"added_at\":2},{\"medium\":\"org.example.new\",\"address\":\"x\",\"validated_at\":3,\"added_at\":4}]}");
+    if (std.mem.eql(u8, target[at..], email_path) or std.mem.eql(u8, target[at..], msisdn_path)) return reply(w, "200 OK", "{\"sid\":\"synthetic-sid\",\"submit_url\":\"https://example.org/submit\"}");
+    if (std.mem.eql(u8, target[at..], add_path)) return reply(w, "200 OK", "{}");
+    if (std.mem.eql(u8, target[at..], delete_path)) return reply(w, "200 OK", "{\"id_server_unbind_result\":\"success\"}");
     if (std.mem.eql(u8, target[at..], password_path)) return reply(w, "200 OK", "{}");
     if (std.mem.eql(u8, target[at..], deactivate_path)) return reply(w, "200 OK", "{\"id_server_unbind_result\":\"success\"}");
     return error.UnexpectedTarget;
@@ -73,6 +90,11 @@ const Fixture = struct {
         const session = try self.newSession(prefix);
         self.session.deinit(gpa);
         self.session = session;
+    }
+
+    fn expectGet(self: *Fixture, target: []const u8) !void {
+        try std.testing.expectEqualStrings("GET", self.server.lastMethod());
+        try std.testing.expectEqualStrings(target, self.server.lastTarget());
     }
 
     fn expectPost(self: *Fixture, target: []const u8, body: []const u8) !void {
@@ -248,4 +270,157 @@ test "formatting a password request hides the password" {
     var buf: [128]u8 = undefined;
     const request: account.PasswordRequest = .{ .new_password = "synthetic-new" };
     try std.testing.expect(std.mem.find(u8, try std.fmt.bufPrint(&buf, "{f}", .{request}), "synthetic-new") == null);
+}
+
+const email: account.EmailTokenRequest = .{ .client_secret = "synthetic.secret", .email = "alice@example.org", .send_attempt = 1 };
+const msisdn: account.MsisdnTokenRequest = .{ .client_secret = "synthetic.secret", .country = "GB", .phone_number = "07700900001", .send_attempt = 2 };
+const add: account.Add3pidRequest = .{ .client_secret = "synthetic.secret", .sid = "synthetic-sid" };
+const delete: account.Delete3pidRequest = .{ .medium = "email", .address = "alice@example.org" };
+
+test "get3pids lists every medium with its timestamps" {
+    var f: Fixture = undefined;
+    try f.init();
+    defer f.deinit();
+    var outcome = try account.get3pids(&f.client, gpa, &f.session, .{});
+    defer outcome.deinit(gpa);
+    try f.expectGet(list_path);
+    const found = outcome.list.threepids;
+    try std.testing.expectEqual(2, found.len);
+    try std.testing.expectEqualStrings("email", found[0].medium);
+    try std.testing.expectEqualStrings("alice@example.org", found[0].address);
+    try std.testing.expectEqual(1, found[0].validated_at);
+    try std.testing.expectEqual(2, found[0].added_at);
+    try std.testing.expectEqualStrings("org.example.new", found[1].medium);
+
+    try f.usePath("/empty");
+    var none = try account.get3pids(&f.client, gpa, &f.session, .{});
+    defer none.deinit(gpa);
+    try std.testing.expectEqual(0, none.list.threepids.len);
+    for ([_][]const u8{ "/bad-list", "/malformed" }) |path| {
+        try f.usePath(path);
+        try expectFailure(.invalid_response, try account.get3pids(&f.client, gpa, &f.session, .{}));
+    }
+}
+
+test "3PID requests send only the fields that are set" {
+    var f: Fixture = undefined;
+    try f.init();
+    defer f.deinit();
+    var by_email = try account.requestEmailToken(&f.client, gpa, &f.session, email, .{});
+    defer by_email.deinit(gpa);
+    try f.expectPost(email_path, "{\"client_secret\":\"synthetic.secret\",\"email\":\"alice@example.org\",\"send_attempt\":1}");
+    try std.testing.expectEqualStrings("synthetic-sid", by_email.token.sid);
+    try std.testing.expectEqualStrings("https://example.org/submit", by_email.token.submit_url.?);
+    var linked = msisdn;
+    linked.next_link = "https://example.org/next";
+    var by_phone = try account.requestMsisdnToken(&f.client, gpa, &f.session, linked, .{});
+    defer by_phone.deinit(gpa);
+    try f.expectPost(msisdn_path, "{\"client_secret\":\"synthetic.secret\",\"country\":\"GB\",\"phone_number\":\"07700900001\",\"send_attempt\":2,\"next_link\":\"https://example.org/next\"}");
+    var added = try account.add3pid(&f.client, gpa, &f.session, add, .{});
+    defer added.deinit(gpa);
+    try std.testing.expect(added == .added);
+    try f.expectPost(add_path, "{\"client_secret\":\"synthetic.secret\",\"sid\":\"synthetic-sid\"}");
+    var deleted = try account.delete3pid(&f.client, gpa, &f.session, delete, .{});
+    defer deleted.deinit(gpa);
+    try std.testing.expectEqual(.success, deleted.deleted.id_server_unbind_result);
+    try f.expectPost(delete_path, "{\"medium\":\"email\",\"address\":\"alice@example.org\"}");
+
+    try f.usePath("/bare");
+    var bare = try account.requestEmailToken(&f.client, gpa, &f.session, email, .{});
+    defer bare.deinit(gpa);
+    try std.testing.expect(bare.token.submit_url == null);
+    for ([_][]const u8{ "/bad-sid", "/bad-url", "/odd-scheme", "/empty" }) |path| {
+        try f.usePath(path);
+        try expectFailure(.invalid_response, try account.requestEmailToken(&f.client, gpa, &f.session, email, .{}));
+        try expectFailure(.invalid_response, try account.requestMsisdnToken(&f.client, gpa, &f.session, msisdn, .{}));
+    }
+    try f.usePath("/partial");
+    var partial = try account.delete3pid(&f.client, gpa, &f.session, .{ .medium = "msisdn", .address = "447700900001", .id_server = "id.example" }, .{});
+    defer partial.deinit(gpa);
+    try std.testing.expectEqual(.@"no-support", partial.deleted.id_server_unbind_result);
+    try f.expectPost("/partial" ++ delete_path, "{\"medium\":\"msisdn\",\"address\":\"447700900001\",\"id_server\":\"id.example\"}");
+}
+
+test "3PID requests refuse invalid input before connecting" {
+    var f: Fixture = undefined;
+    try f.init();
+    defer f.deinit();
+    for ([_][]const u8{ "", "a b", "a/b", "\xff", &@as([256]u8, @splat('a')) }) |bad| {
+        try expectFailure(.invalid_request, try account.requestEmailToken(&f.client, gpa, &f.session, .{ .client_secret = bad, .email = "a@b", .send_attempt = 1 }, .{}));
+        try expectFailure(.invalid_request, try account.requestMsisdnToken(&f.client, gpa, &f.session, .{ .client_secret = bad, .country = "GB", .phone_number = "1", .send_attempt = 1 }, .{}));
+        try expectFailure(.invalid_request, try account.add3pid(&f.client, gpa, &f.session, .{ .client_secret = bad, .sid = "s" }, .{}));
+        try expectFailure(.invalid_request, try account.add3pid(&f.client, gpa, &f.session, .{ .client_secret = "s", .sid = bad }, .{}));
+    }
+    for ([_][]const u8{ "", "a\x00b", "\xff" }) |bad| {
+        try expectFailure(.invalid_request, try account.requestEmailToken(&f.client, gpa, &f.session, .{ .client_secret = "s", .email = bad, .send_attempt = 1 }, .{}));
+        try expectFailure(.invalid_request, try account.requestEmailToken(&f.client, gpa, &f.session, .{ .client_secret = "s", .email = "a@b", .send_attempt = 1, .next_link = bad }, .{}));
+        try expectFailure(.invalid_request, try account.requestMsisdnToken(&f.client, gpa, &f.session, .{ .client_secret = "s", .country = "GB", .phone_number = bad, .send_attempt = 1 }, .{}));
+        try expectFailure(.invalid_request, try account.delete3pid(&f.client, gpa, &f.session, .{ .medium = bad, .address = "a" }, .{}));
+        try expectFailure(.invalid_request, try account.delete3pid(&f.client, gpa, &f.session, .{ .medium = "email", .address = bad }, .{}));
+        try expectFailure(.invalid_request, try account.delete3pid(&f.client, gpa, &f.session, .{ .medium = "email", .address = "a", .id_server = bad }, .{}));
+        try expectFailure(.invalid_request, try account.add3pid(&f.client, gpa, &f.session, .{ .client_secret = "s", .sid = "s", .auth = .{ .session_only = .{ .session = bad } } }, .{}));
+    }
+    for ([_][]const u8{ "org.example.new", "Email", "msisdn " }) |medium| {
+        try expectFailure(.invalid_request, try account.delete3pid(&f.client, gpa, &f.session, .{ .medium = medium, .address = "a" }, .{}));
+    }
+    for ([_][]const u8{ "", "gb", "GBR", "G1" }) |bad| {
+        try expectFailure(.invalid_request, try account.requestMsisdnToken(&f.client, gpa, &f.session, .{ .client_secret = "s", .country = bad, .phone_number = "1", .send_attempt = 1 }, .{}));
+    }
+    try std.testing.expectEqual(0, f.server.accepted.load(.acquire));
+}
+
+test "add3pid goes from a challenge to success" {
+    var f: Fixture = undefined;
+    try f.init();
+    defer f.deinit();
+    try f.usePath("/uia");
+    var first = try account.add3pid(&f.client, gpa, &f.session, add, .{});
+    defer first.deinit(gpa);
+    var authorized = add;
+    authorized.auth = .{ .password = .{ .user = "@alice:x", .password = "synthetic", .session = first.uia_required.session.? } };
+    var added = try account.add3pid(&f.client, gpa, &f.session, authorized, .{});
+    defer added.deinit(gpa);
+    try std.testing.expect(added == .added);
+    try f.expectPost("/uia" ++ add_path, "{\"client_secret\":\"synthetic.secret\",\"sid\":\"synthetic-sid\",\"auth\":{\"type\":\"m.login.password\",\"identifier\":{\"type\":\"m.id.user\",\"user\":\"@alice:x\"},\"password\":\"synthetic\",\"session\":\"synthetic-session\"}}");
+}
+
+test "3PID requests classify failures and clean up after every allocation failure" {
+    var f: Fixture = undefined;
+    try f.init();
+    defer f.deinit();
+    for ([_][]const u8{ "/revoked", "/limited", "/gateway", "/unauthorized", "/redirect", "/malformed" }, [_]std.meta.Tag(account.Failure){ .matrix_error, .matrix_error, .http_status, .http_status, .http_status, .invalid_response }) |path, expected| {
+        try f.usePath(path);
+        const before = f.server.requests.load(.acquire);
+        try expectFailure(expected, try account.get3pids(&f.client, gpa, &f.session, .{}));
+        try expectFailure(expected, try account.requestEmailToken(&f.client, gpa, &f.session, email, .{}));
+        try expectFailure(expected, try account.requestMsisdnToken(&f.client, gpa, &f.session, msisdn, .{}));
+        try expectFailure(expected, try account.add3pid(&f.client, gpa, &f.session, add, .{}));
+        try expectFailure(expected, try account.delete3pid(&f.client, gpa, &f.session, delete, .{}));
+        try std.testing.expectEqual(before + 5, f.server.requests.load(.acquire));
+    }
+    for ([_][]const u8{ "", "/uia", "/revoked", "/malformed" }) |prefix| {
+        try f.usePath(prefix);
+        try oom.sweep(struct {
+            fn run(a: std.mem.Allocator, x: *Fixture) !void {
+                var found = try account.get3pids(&x.client, a, &x.session, .{});
+                found.deinit(a);
+                var token_outcome = try account.requestEmailToken(&x.client, a, &x.session, email, .{});
+                token_outcome.deinit(a);
+                var added = try account.add3pid(&x.client, a, &x.session, add, .{});
+                added.deinit(a);
+                var deleted = try account.delete3pid(&x.client, a, &x.session, delete, .{});
+                deleted.deinit(a);
+            }
+        }.run, .{&f});
+    }
+}
+
+test "formatting 3PID requests and tokens hides the credentials" {
+    var buf: [256]u8 = undefined;
+    var sid = "synthetic-sid".*;
+    const issued: account.ValidationToken = .{ .sid = &sid, .submit_url = null };
+    inline for (.{ email, msisdn, add, issued }) |value| {
+        const text = try std.fmt.bufPrint(&buf, "{f}", .{value});
+        for ([_][]const u8{ "synthetic", "alice", "07700" }) |hidden| try std.testing.expect(std.mem.find(u8, text, hidden) == null);
+    }
 }

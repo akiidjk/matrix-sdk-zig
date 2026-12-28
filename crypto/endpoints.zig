@@ -837,7 +837,9 @@ pub fn isValidPathSegment(segment: []const u8) bool {
 
 pub fn isValidJsonObject(allocator: std.mem.Allocator, bytes: []const u8) std.mem.Allocator.Error!bool {
     if (!std.unicode.utf8ValidateSlice(bytes)) return false;
-    const doc = matrix.parseJson(allocator, bytes) catch |err| switch (err) {
+    // A verification request can contain the secret of a QR code.
+    var zeroing: matrix.ZeroingAllocator = .{ .child = allocator };
+    const doc = matrix.parseJson(zeroing.allocator(), bytes) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => return false,
     };

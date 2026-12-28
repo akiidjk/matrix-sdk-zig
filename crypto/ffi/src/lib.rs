@@ -1,5 +1,5 @@
 use std::{
-    cell::RefCell,
+    cell::{Cell, RefCell},
     mem,
     panic::{self, AssertUnwindSafe},
     path::Path,
@@ -99,6 +99,7 @@ impl From<MegolmError> for Code {
 type Result<T> = std::result::Result<T, Code>;
 
 #[repr(C)]
+#[derive(Clone, Copy)]
 pub struct Input {
     ptr: *const u8,
     len: usize,
@@ -106,16 +107,19 @@ pub struct Input {
 
 impl Input {
     // The C caller supplies a readable span that lives at least as long as this call.
-    fn text(&self) -> Result<&str> {
+    fn bytes(&self) -> Result<&[u8]> {
         if self.len > MAX_INPUT || !span_valid(self.ptr, self.len) {
             return Err(Code::InvalidArgument);
         }
-        let bytes = if self.len == 0 {
+        Ok(if self.len == 0 {
             &[]
         } else {
             unsafe { slice::from_raw_parts(self.ptr, self.len) }
-        };
-        str::from_utf8(bytes).map_err(|_| Code::InvalidUtf8)
+        })
+    }
+
+    fn text(&self) -> Result<&str> {
+        str::from_utf8(self.bytes()?).map_err(|_| Code::InvalidUtf8)
     }
 
     fn nonempty(&self) -> Result<&str> {
@@ -181,6 +185,7 @@ pub struct Error {
 pub struct Machine {
     // Drop the machine and its reset handle before the runtime, including on an error path.
     pending_reset: RefCell<verification::PendingReset>,
+    qr_methods: Cell<u32>,
     olm: OlmMachine,
     runtime: Runtime,
     busy: AtomicBool,
@@ -412,6 +417,7 @@ fn open(
         unsafe {
             out.write(Box::into_raw(Box::new(Machine {
                 pending_reset: RefCell::new(None),
+                qr_methods: Cell::new(0),
                 olm,
                 runtime,
                 busy: AtomicBool::new(false),

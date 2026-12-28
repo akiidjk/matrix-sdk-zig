@@ -33,6 +33,8 @@ test "parseAuthMetadata copies required and optional fields and answers capabili
     try std.testing.expectEqualStrings("https://auth.example.org/oauth2/revoke", metadata.revocation_endpoint.?);
     try std.testing.expectEqualStrings("https://auth.example.org/oauth2/registration", metadata.registration_endpoint.?);
     try std.testing.expectEqualStrings("https://auth.example.org/account?tenant=synthetic", metadata.account_management_uri.?);
+    try std.testing.expectEqualStrings("https://auth.example.org/oauth2/device", metadata.device_authorization_endpoint.?);
+    try std.testing.expect(metadata.supportsDeviceAuthorization());
     try std.testing.expect(metadata.supportsRefreshToken());
     try std.testing.expect(metadata.supportsAccountManagementAction("org.matrix.profile"));
     try std.testing.expect(!metadata.supportsAccountManagementAction("org.matrix.missing"));
@@ -48,6 +50,8 @@ test "parseAuthMetadata copies required and optional fields and answers capabili
     try std.testing.expect(minimal.revocation_endpoint == null);
     try std.testing.expect(minimal.registration_endpoint == null);
     try std.testing.expect(minimal.account_management_uri == null);
+    try std.testing.expect(minimal.device_authorization_endpoint == null);
+    try std.testing.expect(!minimal.supportsDeviceAuthorization());
     try std.testing.expect(!minimal.supportsRefreshToken());
     try std.testing.expectEqual(@as(usize, 0), minimal.account_management_actions_supported.len);
     try std.testing.expectEqual(@as(usize, 0), minimal.prompt_values_supported.len);
@@ -255,6 +259,15 @@ test "token exchange, refresh and revocation POST form bodies once without redir
         .{ .path = "/redirect", .status = 307, .code = null },
     }) |case| {
         const url = try server.url(&url_buf, case.path);
+        server.requests.store(0, .release);
+        var started = try oauth.requestDeviceAuthorization(&client, allocator, url, .{ .client_id = "c", .scope = "s" }, loopback);
+        defer started.deinit(allocator);
+        try std.testing.expectEqual(case.status, if (case.code == null) started.failed.http_status.status else started.failed.oauth_error.status);
+        var polled = try oauth.pollDeviceToken(&client, allocator, url, .{ .client_id = "c", .device_code = "synthetic_tok_device" }, loopback);
+        defer polled.deinit(allocator);
+        try std.testing.expectEqual(case.status == 429, polled == .slow_down);
+        try std.testing.expectEqual(2, server.requests.load(.acquire));
+        try std.testing.expect(server.lastHeader("authorization") == null);
         server.requests.store(0, .release);
         var tokens = try oauth.refreshOAuthToken(&client, allocator, url, refresh_request, loopback);
         defer tokens.deinit(allocator);
@@ -528,6 +541,14 @@ test "registerClient posts the metadata of a public client and reads what was re
                 "\"token_endpoint_auth_method\":\"none\",\"response_types\":[\"code\"],\"grant_types\":[\"authorization_code\",\"refresh_token\"]}",
             server.lastBody(),
         );
+    }
+    {
+        var metadata = web_client;
+        metadata.device_authorization = true;
+        var outcome = try oauth.registerClient(&client, allocator, try server.url(&url_buf, "/register"), metadata, loopback_register);
+        defer outcome.deinit(allocator);
+        try std.testing.expect(outcome == .registration);
+        try std.testing.expect(std.mem.endsWith(u8, server.lastBody(), "\"grant_types\":[\"authorization_code\",\"refresh_token\",\"urn:ietf:params:oauth:grant-type:device_code\"]}"));
     }
 }
 

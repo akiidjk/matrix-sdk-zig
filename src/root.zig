@@ -24,6 +24,7 @@ pub const HttpClient = @import("HttpClient.zig");
 pub const discovery = @import("discovery.zig");
 pub const auth = @import("auth.zig");
 pub const oauth = @import("oauth.zig");
+pub const qr_login = @import("qr_login.zig");
 pub const uia = @import("uia.zig");
 pub const send = @import("send.zig");
 pub const Outbox = @import("Outbox.zig");
@@ -53,6 +54,7 @@ pub const delayed_events = @import("delayed_events.zig");
 pub const rtc = @import("rtc.zig");
 pub const sticky = @import("sticky.zig");
 pub const media = @import("media.zig");
+pub const ZeroingAllocator = @import("secret.zig").ZeroingAllocator;
 const json = @import("json.zig");
 pub const JsonError = json.Error;
 

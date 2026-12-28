@@ -60,6 +60,13 @@ enum {
     MATRIX_CRYPTO_VERIFICATION_CONFIRM = 4,
     MATRIX_CRYPTO_VERIFICATION_CANCEL = 5,
     MATRIX_CRYPTO_VERIFICATION_MISMATCH = 6,
+    MATRIX_CRYPTO_VERIFICATION_CONFIRM_SCANNING = 7,
+};
+
+/* QR code verification methods, combined as bits. */
+enum {
+    MATRIX_CRYPTO_QR_SHOW = 1,
+    MATRIX_CRYPTO_QR_SCAN = 2,
 };
 
 typedef struct {
@@ -261,7 +268,7 @@ MatrixCryptoErrorCode matrix_crypto_machine_set_user_trust(
     MatrixCryptoBytes *out_json, MatrixCryptoError *out_error);
 
 /*
- * Requests SAS verification over to-device messages and returns {"flow_id","requests":[...]}.
+ * Requests verification over to-device messages and returns {"flow_id","requests":[...]}.
  * An empty device_id asks all our other cross-signed devices and needs our own user_id.
  */
 MatrixCryptoErrorCode matrix_crypto_machine_request_verification(
@@ -285,8 +292,9 @@ MatrixCryptoErrorCode matrix_crypto_machine_receive_room_verification_event(
 
 /*
  * State of a flow with user_id, or JSON null. "phase" is requested, received, ready, started,
- * start_received, accepted, keys_exchanged, confirmed, done or cancelled. Read the result of a
- * finished flow before the next receive_sync_changes call, which drops it.
+ * start_received, accepted, keys_exchanged, qr_scanned, qr_reciprocated, confirmed, done or
+ * cancelled. "can_show_qr" and "can_scan_qr" say which QR code functions a ready flow allows. Read
+ * the result of a finished flow before the next receive_sync_changes call, which drops it.
  */
 MatrixCryptoErrorCode matrix_crypto_machine_verification(
     MatrixCryptoMachine *machine, MatrixCryptoSlice user_id, MatrixCryptoSlice flow_id,
@@ -296,6 +304,40 @@ MatrixCryptoErrorCode matrix_crypto_machine_verification(
 MatrixCryptoErrorCode matrix_crypto_machine_verification_action(
     MatrixCryptoMachine *machine, MatrixCryptoSlice user_id, MatrixCryptoSlice flow_id,
     uint32_t action, MatrixCryptoBytes *out_json, MatrixCryptoError *out_error);
+
+/*
+ * Offers MATRIX_CRYPTO_QR_* methods next to SAS in the requests made or accepted from now on. Not
+ * stored, and 0 at first.
+ */
+MatrixCryptoErrorCode matrix_crypto_machine_set_qr_methods(
+    MatrixCryptoMachine *machine, uint32_t methods, MatrixCryptoError *out_error);
+
+/*
+ * Returns the raw payload of the QR code of a ready flow, and the same one on every call. It holds
+ * the secret of the flow: matrix_crypto_bytes_free zeroes it, zero your own copies.
+ */
+MatrixCryptoErrorCode matrix_crypto_machine_verification_qr_code(
+    MatrixCryptoMachine *machine, MatrixCryptoSlice user_id, MatrixCryptoSlice flow_id,
+    MatrixCryptoBytes *out_secret, MatrixCryptoError *out_error);
+
+/*
+ * Takes the raw payload of a scanned QR code, at most 2953 bytes, and returns an array of requests to
+ * send. A malformed code or one of another flow returns MATRIX_CRYPTO_ERR_INVALID_ARGUMENT and leaves
+ * the flow ready. If the code is of this flow but has other keys, the call succeeds, sets
+ * out_key_mismatch to 1 instead of 0, and returns the cancellation of the flow. The requests hold the
+ * secret of the flow: matrix_crypto_bytes_free zeroes them, zero your own copies.
+ */
+MatrixCryptoErrorCode matrix_crypto_machine_scan_qr_code(
+    MatrixCryptoMachine *machine, MatrixCryptoSlice user_id, MatrixCryptoSlice flow_id,
+    MatrixCryptoSlice payload, uint8_t *out_key_mismatch, MatrixCryptoBytes *out_secret,
+    MatrixCryptoError *out_error);
+
+/*
+ * Renders 1 to 2953 raw bytes as a QR code without its quiet zone: one byte for each module of a
+ * square, row by row, 1 for dark. Needs no machine.
+ */
+MatrixCryptoErrorCode matrix_crypto_qr_code_modules(
+    MatrixCryptoSlice payload, MatrixCryptoBytes *out_secret, MatrixCryptoError *out_error);
 
 /*
  * Room key backup (m.megolm_backup.v1.curve25519-aes-sha2).

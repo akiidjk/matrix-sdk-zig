@@ -67,6 +67,10 @@ pub extern fn matrix_crypto_machine_request_room_verification(machine: *Machine,
 pub extern fn matrix_crypto_machine_receive_room_verification_event(machine: *Machine, room_id: Input, event: Input, err: ?*Error) Code;
 pub extern fn matrix_crypto_machine_verification(machine: *Machine, user_id: Input, flow_id: Input, out: *Bytes, err: ?*Error) Code;
 pub extern fn matrix_crypto_machine_verification_action(machine: *Machine, user_id: Input, flow_id: Input, action: u32, out: *Bytes, err: ?*Error) Code;
+pub extern fn matrix_crypto_machine_set_qr_methods(machine: *Machine, methods: u32, err: ?*Error) Code;
+pub extern fn matrix_crypto_machine_verification_qr_code(machine: *Machine, user_id: Input, flow_id: Input, out: *Bytes, err: ?*Error) Code;
+pub extern fn matrix_crypto_machine_scan_qr_code(machine: *Machine, user_id: Input, flow_id: Input, payload: Input, out_key_mismatch: *u8, out_secret: *Bytes, err: ?*Error) Code;
+pub extern fn matrix_crypto_qr_code_modules(payload: Input, out: *Bytes, err: ?*Error) Code;
 pub extern fn matrix_crypto_backup_key_create(out: *Bytes, err: ?*Error) Code;
 pub extern fn matrix_crypto_machine_backup_info(machine: *Machine, key: Input, out: *Bytes, err: ?*Error) Code;
 pub extern fn matrix_crypto_machine_verify_backup(machine: *Machine, info: Input, out: *Bytes, err: ?*Error) Code;

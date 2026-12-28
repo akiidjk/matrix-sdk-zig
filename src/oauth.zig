@@ -1,6 +1,6 @@
 //! Matrix v1.19 native OAuth 2.0 authentication: server metadata (MSC2965, RFC 8414), the
-//! authorization code grant with PKCE (RFC 6749, RFC 7636, RFC 9207), revocation (RFC 7009) and
-//! dynamic client registration (RFC 7591).
+//! authorization code grant with PKCE (RFC 6749, RFC 7636, RFC 9207), the device authorization
+//! grant (RFC 8628), revocation (RFC 7009) and dynamic client registration (RFC 7591).
 const std = @import("std");
 const DeviceId = @import("identifiers.zig").DeviceId;
 const discovery = @import("discovery.zig");
@@ -20,6 +20,7 @@ pub const default_max_registration_bytes: usize = 64 * 1024;
 pub const form_content_type: []const u8 = "application/x-www-form-urlencoded";
 const auth_metadata_path = "/_matrix/client/v1/auth_metadata";
 const api_scope = "urn:matrix:client:api:*";
+const device_code_grant = "urn:ietf:params:oauth:grant-type:device_code";
 const device_scope_prefix = "urn:matrix:client:device:";
 
 pub const SchemePolicy = discovery.SchemePolicy;
@@ -34,6 +35,7 @@ pub const AuthMetadata = struct {
     revocation_endpoint: ?[]u8 = null,
     registration_endpoint: ?[]u8 = null,
     account_management_uri: ?[]u8 = null,
+    device_authorization_endpoint: ?[]u8 = null,
     response_types_supported: [][]u8,
     grant_types_supported: [][]u8,
     code_challenge_methods_supported: [][]u8,
@@ -47,6 +49,7 @@ pub const AuthMetadata = struct {
         if (self.revocation_endpoint) |value| allocator.free(value);
         if (self.registration_endpoint) |value| allocator.free(value);
         if (self.account_management_uri) |value| allocator.free(value);
+        if (self.device_authorization_endpoint) |value| allocator.free(value);
         freeStrings(allocator, self.response_types_supported);
         freeStrings(allocator, self.grant_types_supported);
         freeStrings(allocator, self.code_challenge_methods_supported);
@@ -57,6 +60,11 @@ pub const AuthMetadata = struct {
 
     pub fn supportsRefreshToken(self: AuthMetadata) bool {
         return contains(self.grant_types_supported, "refresh_token");
+    }
+
+    /// Whether `requestDeviceAuthorization` can work: the server names the endpoint and the grant.
+    pub fn supportsDeviceAuthorization(self: AuthMetadata) bool {
+        return self.device_authorization_endpoint != null and contains(self.grant_types_supported, device_code_grant);
     }
 
     pub fn supportsAccountManagementAction(self: AuthMetadata, action: []const u8) bool {
@@ -124,6 +132,7 @@ const RawMetadata = struct {
     revocation_endpoint: OptionalString = .{},
     registration_endpoint: OptionalString = .{},
     account_management_uri: OptionalString = .{},
+    device_authorization_endpoint: OptionalString = .{},
     response_types_supported: []const json.String,
     grant_types_supported: []const json.String,
     code_challenge_methods_supported: []const json.String,
@@ -177,6 +186,7 @@ pub fn parseAuthMetadata(
         .{ .url = raw.revocation_endpoint.value },
         .{ .url = raw.registration_endpoint.value },
         .{ .url = raw.account_management_uri.value },
+        .{ .url = raw.device_authorization_endpoint.value },
     };
     for (endpoints) |endpoint| {
         checkEndpoint(allocator, endpoint.url orelse continue, scheme_policy, endpoint.rule) catch |err| return switch (err) {
@@ -209,6 +219,7 @@ pub fn parseAuthMetadata(
     if (raw.revocation_endpoint.value) |value| out.revocation_endpoint = try allocator.dupe(u8, value);
     if (raw.registration_endpoint.value) |value| out.registration_endpoint = try allocator.dupe(u8, value);
     if (raw.account_management_uri.value) |value| out.account_management_uri = try allocator.dupe(u8, value);
+    if (raw.device_authorization_endpoint.value) |value| out.device_authorization_endpoint = try allocator.dupe(u8, value);
     out.response_types_supported = try dupeStrings(allocator, raw.response_types_supported);
     out.grant_types_supported = try dupeStrings(allocator, raw.grant_types_supported);
     out.code_challenge_methods_supported = try dupeStrings(allocator, raw.code_challenge_methods_supported);
@@ -914,7 +925,33 @@ fn requestTokens(
     fields: []const Field,
     options: TokenOptions,
 ) TokenError!TokenOutcome {
-    checkEndpoint(allocator, token_endpoint, options.scheme_policy, .allow_query) catch |err| switch (err) {
+    var zeroing: ZeroingAllocator = .{ .child = allocator };
+    var response = switch (try postForm(transport, allocator, zeroing.allocator(), token_endpoint, valid_request, fields, options)) {
+        .ok => |response| response,
+        .failed => |reason| return .{ .failed = reason },
+    };
+    defer response.deinit(zeroing.allocator());
+    const tokens = parseTokenResponse(allocator, response.body, options.max_body_bytes) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.ResponseTooLarge => return .{ .failed = .response_too_large },
+        error.InvalidTokenResponse => return .{ .failed = .invalid_response },
+    };
+    return .{ .tokens = tokens };
+}
+
+const FormResult = union(enum) { ok: HttpClient.Response, failed: TokenFailure };
+
+/// Returns a response with status 200, owned by `zeroing`.
+fn postForm(
+    transport: anytype,
+    allocator: std.mem.Allocator,
+    zeroing: std.mem.Allocator,
+    endpoint: []const u8,
+    valid_request: bool,
+    fields: []const Field,
+    options: TokenOptions,
+) TokenError!FormResult {
+    checkEndpoint(allocator, endpoint, options.scheme_policy, .allow_query) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         error.InvalidEndpoint => return .{ .failed = .invalid_endpoint },
         error.InsecureEndpoint => return .{ .failed = .insecure_endpoint },
@@ -923,21 +960,221 @@ fn requestTokens(
 
     const body = try formBody(allocator, fields);
     defer freeSecret(allocator, body);
-    var zeroing: ZeroingAllocator = .{ .child = allocator };
-    var response = transport.post(zeroing.allocator(), token_endpoint, body, .{
+    var response = transport.post(zeroing, endpoint, body, .{
         .content_type = form_content_type,
         .max_body_bytes = options.max_body_bytes,
         .timeout = options.timeout,
     }) catch |err| return .{ .failed = try requestFailure(TokenFailure, err) };
-    defer response.deinit(zeroing.allocator());
+    if (response.status == 200) return .{ .ok = response };
+    defer response.deinit(zeroing);
+    return .{ .failed = try errorResponseFailure(TokenFailure, allocator, response) };
+}
 
-    if (response.status != 200) return .{ .failed = try errorResponseFailure(TokenFailure, allocator, response) };
-    const tokens = parseTokenResponse(allocator, response.body, options.max_body_bytes) catch |err| switch (err) {
+pub const DeviceAuthorizationRequest = struct {
+    client_id: []const u8,
+    /// See `buildMatrixScope`.
+    scope: []const u8,
+};
+
+/// What the authorization server issued for one login. Release with `deinit`, which zeroes the codes.
+pub const DeviceAuthorization = struct {
+    /// Secret. Only for `pollDeviceToken`.
+    device_code: []u8,
+    /// Display it, so that the user can compare or type it on the verification page.
+    user_code: []u8,
+    /// `https`, or `http` on loopback.
+    verification_uri: []u8,
+    /// As `verification_uri`, but contains the user code.
+    verification_uri_complete: ?[]u8 = null,
+    /// Lifetime of both codes.
+    expires_in_s: u64,
+    /// Wait at least this long between two polls. Never 0.
+    interval_s: u64 = default_poll_interval_s,
+
+    pub fn deinit(self: *DeviceAuthorization, allocator: std.mem.Allocator) void {
+        freeSecret(allocator, self.device_code);
+        freeSecret(allocator, self.user_code);
+        allocator.free(self.verification_uri);
+        if (self.verification_uri_complete) |url| freeSecret(allocator, url);
+        self.* = undefined;
+    }
+
+    /// Never prints the codes. `{any}` bypasses this and prints them.
+    pub fn format(self: DeviceAuthorization, w: *std.Io.Writer) std.Io.Writer.Error!void {
+        try w.print("DeviceAuthorization{{ device_code=[REDACTED], user_code=[REDACTED], verification_uri={s}, expires_in_s={d}, interval_s={d} }}", .{
+            self.verification_uri,
+            self.expires_in_s,
+            self.interval_s,
+        });
+    }
+};
+
+const default_poll_interval_s = 5;
+
+const RawDeviceAuthorization = struct {
+    device_code: json.String,
+    user_code: json.String,
+    verification_uri: json.String,
+    verification_uri_complete: OptionalString = .{},
+    expires_in: OptionalUnsigned,
+    interval: OptionalUnsigned = .{ .value = default_poll_interval_s },
+};
+
+fn parseDeviceAuthorization(allocator: std.mem.Allocator, body: []const u8) error{ InvalidDeviceAuthorization, OutOfMemory }!DeviceAuthorization {
+    var zeroing: ZeroingAllocator = .{ .child = allocator };
+    const doc = json.parse(RawDeviceAuthorization, zeroing.allocator(), body) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
-        error.ResponseTooLarge => return .{ .failed = .response_too_large },
-        error.InvalidTokenResponse => return .{ .failed = .invalid_response },
+        else => return error.InvalidDeviceAuthorization,
     };
-    return .{ .tokens = tokens };
+    defer doc.deinit();
+    const raw = doc.value;
+    if (!isVschar(raw.device_code.bytes) or !isText(raw.user_code.bytes)) return error.InvalidDeviceAuthorization;
+    if (!uri.isSecureHttp(raw.verification_uri.bytes)) return error.InvalidDeviceAuthorization;
+    if (raw.verification_uri_complete.value) |url| if (!uri.isSecureHttp(url)) return error.InvalidDeviceAuthorization;
+
+    const device_code = try allocator.dupe(u8, raw.device_code.bytes);
+    errdefer freeSecret(allocator, device_code);
+    const user_code = try allocator.dupe(u8, raw.user_code.bytes);
+    errdefer freeSecret(allocator, user_code);
+    const verification_uri = try allocator.dupe(u8, raw.verification_uri.bytes);
+    errdefer allocator.free(verification_uri);
+    return .{
+        .device_code = device_code,
+        .user_code = user_code,
+        .verification_uri = verification_uri,
+        .verification_uri_complete = if (raw.verification_uri_complete.value) |url| try allocator.dupe(u8, url) else null,
+        .expires_in_s = raw.expires_in.value.?,
+        .interval_s = @max(1, raw.interval.value.?),
+    };
+}
+
+pub const DeviceAuthorizationOutcome = union(enum) {
+    authorization: DeviceAuthorization,
+    failed: TokenFailure,
+
+    pub fn deinit(self: *DeviceAuthorizationOutcome, allocator: std.mem.Allocator) void {
+        switch (self.*) {
+            inline else => |*value| value.deinit(allocator),
+        }
+        self.* = undefined;
+    }
+};
+
+/// Starts the device authorization grant (RFC 8628) at `AuthMetadata.device_authorization_endpoint`,
+/// for a login that the user approves on another device. `options` applies to that endpoint. The
+/// client must be registered with `ClientMetadata.device_authorization`. Same guarantees as
+/// `exchangeAuthorizationCode`.
+///
+/// Display the user code, then call `pollDeviceToken`. For `qr_login`, send the URIs to the existing
+/// device in a `Message.protocol`.
+pub fn requestDeviceAuthorization(
+    client: *HttpClient,
+    allocator: std.mem.Allocator,
+    device_authorization_endpoint: []const u8,
+    request: DeviceAuthorizationRequest,
+    options: TokenOptions,
+) TokenError!DeviceAuthorizationOutcome {
+    return requestDeviceAuthorizationWith(client, allocator, device_authorization_endpoint, request, options);
+}
+
+fn requestDeviceAuthorizationWith(
+    transport: anytype,
+    allocator: std.mem.Allocator,
+    device_authorization_endpoint: []const u8,
+    request: DeviceAuthorizationRequest,
+    options: TokenOptions,
+) TokenError!DeviceAuthorizationOutcome {
+    const valid = isVschar(request.client_id) and isVschar(request.scope);
+    var zeroing: ZeroingAllocator = .{ .child = allocator };
+    var response = switch (try postForm(transport, allocator, zeroing.allocator(), device_authorization_endpoint, valid, &.{
+        .{ .name = "client_id", .value = request.client_id },
+        .{ .name = "scope", .value = request.scope },
+    }, options)) {
+        .ok => |response| response,
+        .failed => |reason| return .{ .failed = reason },
+    };
+    defer response.deinit(zeroing.allocator());
+    return .{ .authorization = parseDeviceAuthorization(allocator, response.body) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.InvalidDeviceAuthorization => return .{ .failed = .invalid_response },
+    } };
+}
+
+/// The device code is borrowed.
+pub const DeviceTokenRequest = struct {
+    client_id: []const u8,
+    /// `DeviceAuthorization.device_code`.
+    device_code: []const u8,
+
+    /// Never prints the code. `{any}` bypasses this and prints it.
+    pub fn format(self: DeviceTokenRequest, w: *std.Io.Writer) std.Io.Writer.Error!void {
+        try w.print("DeviceTokenRequest{{ client_id={s}, device_code=[REDACTED] }}", .{self.client_id});
+    }
+};
+
+pub const DeviceTokenOutcome = union(enum) {
+    tokens: OAuthTokens,
+    /// The user has not decided yet. Poll again after the interval.
+    authorization_pending,
+    /// As `authorization_pending`, but add 5 seconds to the interval, for all later polls too.
+    slow_down,
+    /// The user refused. Do not poll again.
+    access_denied,
+    /// The codes expired. Start again with `requestDeviceAuthorization`.
+    expired_token,
+    /// After a transport failure, wait longer before the next poll. The server can have issued tokens
+    /// that got lost, which later polls then report as an `oauth_error`.
+    failed: TokenFailure,
+
+    pub fn deinit(self: *DeviceTokenOutcome, allocator: std.mem.Allocator) void {
+        switch (self.*) {
+            inline .tokens, .failed => |*value| value.deinit(allocator),
+            else => {},
+        }
+        self.* = undefined;
+    }
+};
+
+/// Asks the token endpoint once whether the user approved the login. The caller waits
+/// `DeviceAuthorization.interval_s` before each call and stops after `expires_in_s`. Same guarantees
+/// as `exchangeAuthorizationCode`.
+pub fn pollDeviceToken(
+    client: *HttpClient,
+    allocator: std.mem.Allocator,
+    token_endpoint: []const u8,
+    request: DeviceTokenRequest,
+    options: TokenOptions,
+) TokenError!DeviceTokenOutcome {
+    return pollDeviceTokenWith(client, allocator, token_endpoint, request, options);
+}
+
+fn pollDeviceTokenWith(
+    transport: anytype,
+    allocator: std.mem.Allocator,
+    token_endpoint: []const u8,
+    request: DeviceTokenRequest,
+    options: TokenOptions,
+) TokenError!DeviceTokenOutcome {
+    const valid = isVschar(request.client_id) and isVschar(request.device_code);
+    var outcome = try requestTokens(transport, allocator, token_endpoint, valid, &.{
+        .{ .name = "grant_type", .value = device_code_grant },
+        .{ .name = "device_code", .value = request.device_code },
+        .{ .name = "client_id", .value = request.client_id },
+    }, options);
+    switch (outcome) {
+        .tokens => |tokens| return .{ .tokens = tokens },
+        .failed => |reason| {
+            // Some servers answer 403 instead of 400.
+            if (reason != .oauth_error or reason.oauth_error.status >= 500) return .{ .failed = reason };
+            inline for (.{ .authorization_pending, .slow_down, .access_denied, .expired_token }) |state| {
+                if (std.mem.eql(u8, reason.oauth_error.info.err, @tagName(state))) {
+                    outcome.deinit(allocator);
+                    return state;
+                }
+            }
+            return .{ .failed = reason };
+        },
+    }
 }
 
 pub const TokenTypeHint = enum { access_token, refresh_token };
@@ -1062,6 +1299,8 @@ pub const ClientMetadata = struct {
     logo_uri: ?[]const u8 = null,
     tos_uri: ?[]const u8 = null,
     policy_uri: ?[]const u8 = null,
+    /// Also asks for the grant of `requestDeviceAuthorization`.
+    device_authorization: bool = false,
 };
 
 /// Caller-owned. The server can register less than the request asked for, and the lists are null when
@@ -1153,6 +1392,7 @@ fn registerClientWith(
     };
     if (!isValidMetadata(metadata)) return .{ .failed = .invalid_request };
 
+    const grant_types = [_][]const u8{ "authorization_code", "refresh_token", device_code_grant };
     const body = try std.json.Stringify.valueAlloc(allocator, .{
         .client_uri = metadata.client_uri,
         .client_name = metadata.client_name,
@@ -1163,7 +1403,7 @@ fn registerClientWith(
         .application_type = metadata.application_type,
         .token_endpoint_auth_method = "none",
         .response_types = [_][]const u8{"code"},
-        .grant_types = [_][]const u8{ "authorization_code", "refresh_token" },
+        .grant_types = grant_types[0..if (metadata.device_authorization) 3 else 2],
     }, .{ .emit_null_optional_fields = false });
     defer allocator.free(body);
     var zeroing: ZeroingAllocator = .{ .child = allocator };
@@ -1286,6 +1526,11 @@ const test_tokens =
     \\{"access_token":"synthetic_tok_access","token_type":"bEaReR","expires_in":299,
     \\"refresh_token":"synthetic_tok_refresh","scope":"urn:matrix:client:api:*","extra":{"a":[1]}}
 ;
+const test_device =
+    \\{"device_code":"synthetic_tok device","user_code":"\u0073ynthetic_tok_USER","verification_uri":"https://auth.example.org/link",
+    \\"verification_uri_complete":"https://auth.example.org/link?code=synthetic_tok_USER","expires_in":1200,"interval":7}
+;
+const test_poll: DeviceTokenRequest = .{ .client_id = "synthetic-client", .device_code = "synthetic_tok_device" };
 const test_endpoint = "https://auth.example.org/oauth2/token";
 const test_verifier = "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk";
 const test_challenge = "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM";
@@ -1333,7 +1578,7 @@ test "parseAuthMetadata rejects malformed, incomplete and unsafe documents" {
     try expectBadMetadata(test_metadata, "{\"issuer\"", "{\"x\":" ++ @as([200]u8, @splat('[')) ++ @as([200]u8, @splat(']')) ++ ",\"issuer\"");
     for ([_][]const u8{ "null", "\"\"", "1", "\"http://auth.example.org/r\"", "\"https://u@auth.example.org/r\"", "\"https://auth.example.org/r#f\"" }) |value| {
         var buf: [256]u8 = undefined;
-        for ([_][]const u8{ "revocation_endpoint", "registration_endpoint", "account_management_uri" }) |field| {
+        for ([_][]const u8{ "revocation_endpoint", "registration_endpoint", "account_management_uri", "device_authorization_endpoint" }) |field| {
             const replacement = try std.fmt.bufPrint(&buf, "{{\"{s}\":{s},\"issuer\"", .{ field, value });
             try expectBadMetadata(test_metadata, "{\"issuer\"", replacement);
         }
@@ -1630,6 +1875,37 @@ test "code exchange and refresh send exact form bodies once without headers" {
         try std.testing.expect(outcome == .tokens);
         try std.testing.expectEqualStrings("grant_type=refresh_token&refresh_token=r%2B%26%3D&client_id=c%20d", stub.sent());
     }
+    {
+        var stub: StubTransport = .{ .body = test_device };
+        var outcome = try requestDeviceAuthorizationWith(&stub, allocator, test_endpoint, .{ .client_id = "c d", .scope = "urn:x y" }, .{ .timeout = deadline });
+        defer outcome.deinit(allocator);
+        const issued = outcome.authorization;
+        try std.testing.expectEqualStrings("synthetic_tok device", issued.device_code);
+        try std.testing.expectEqualStrings("synthetic_tok_USER", issued.user_code);
+        try std.testing.expectEqualStrings("https://auth.example.org/link", issued.verification_uri);
+        try std.testing.expectEqualStrings("https://auth.example.org/link?code=synthetic_tok_USER", issued.verification_uri_complete.?);
+        try std.testing.expectEqual(1200, issued.expires_in_s);
+        try std.testing.expectEqual(7, issued.interval_s);
+        try std.testing.expectEqualStrings("client_id=c%20d&scope=urn%3Ax%20y", stub.sent());
+        try std.testing.expectEqualStrings(form_content_type, stub.content_type.?);
+        try std.testing.expectEqual(0, stub.headers_len);
+        try std.testing.expect(std.meta.eql(deadline, stub.timeout.?));
+        try std.testing.expectEqual(1, stub.calls);
+        var printed: [256]u8 = undefined;
+        try std.testing.expect(std.mem.find(u8, try std.fmt.bufPrint(&printed, "{f}", .{issued}), "synthetic_tok") == null);
+    }
+    {
+        var stub: StubTransport = .{ .body = test_tokens };
+        const request: DeviceTokenRequest = .{ .client_id = "c", .device_code = "synthetic_tok device" };
+        var outcome = try pollDeviceTokenWith(&stub, allocator, test_endpoint, request, .{});
+        defer outcome.deinit(allocator);
+        try std.testing.expectEqualStrings("synthetic_tok_access", outcome.tokens.access_token);
+        try std.testing.expectEqualStrings("synthetic_tok_refresh", outcome.tokens.refresh_token.?);
+        try std.testing.expectEqualStrings("grant_type=urn%3Aietf%3Aparams%3Aoauth%3Agrant-type%3Adevice_code&device_code=synthetic_tok%20device&client_id=c", stub.sent());
+        try std.testing.expectEqual(1, stub.calls);
+        var printed: [256]u8 = undefined;
+        try std.testing.expect(std.mem.find(u8, try std.fmt.bufPrint(&printed, "{f}", .{request}), "synthetic_tok") == null);
+    }
     var buf: [256]u8 = undefined;
     for ([_][]const u8{
         try std.fmt.bufPrint(&buf, "{f}", .{test_exchange}),
@@ -1681,7 +1957,101 @@ test "token requests validate everything before network I/O" {
         defer outcome.deinit(allocator);
         try std.testing.expect(outcome.failed == .insecure_endpoint);
     }
+    for (endpoints) |case| {
+        var started = try requestDeviceAuthorizationWith(&stub, allocator, case.url, .{ .client_id = "c", .scope = "s" }, .{});
+        defer started.deinit(allocator);
+        try std.testing.expectEqual(case.tag, std.meta.activeTag(started.failed));
+        var polled = try pollDeviceTokenWith(&stub, allocator, case.url, .{ .client_id = "c", .device_code = "d" }, .{});
+        defer polled.deinit(allocator);
+        try std.testing.expectEqual(case.tag, std.meta.activeTag(polled.failed));
+    }
+    for ([_][2][]const u8{ .{ "", "x" }, .{ "c", "" }, .{ "c\n", "x" }, .{ "c", "x\n" } }) |pair| {
+        var started = try requestDeviceAuthorizationWith(&stub, allocator, test_endpoint, .{ .client_id = pair[0], .scope = pair[1] }, .{});
+        defer started.deinit(allocator);
+        try std.testing.expect(started.failed == .invalid_request);
+        var polled = try pollDeviceTokenWith(&stub, allocator, test_endpoint, .{ .client_id = pair[0], .device_code = pair[1] }, .{});
+        defer polled.deinit(allocator);
+        try std.testing.expect(polled.failed == .invalid_request);
+    }
     try std.testing.expectEqual(@as(usize, 0), stub.calls);
+}
+
+test "a device token poll tells waiting from refusal, expiry and failure" {
+    const allocator = std.testing.allocator;
+    const State = std.meta.Tag(DeviceTokenOutcome);
+    for ([_]State{ .authorization_pending, .slow_down, .access_denied, .expired_token }) |state| {
+        var buf: [128]u8 = undefined;
+        const body = try std.fmt.bufPrint(&buf, "{{\"error\":\"{t}\",\"error_description\":\"Synthetic\"}}", .{state});
+        for ([_]u16{ 400, 403 }) |status| {
+            var stub: StubTransport = .{ .status = status, .body = body, .retry_after = "7" };
+            var outcome = try pollDeviceTokenWith(&stub, allocator, test_endpoint, test_poll, .{});
+            defer outcome.deinit(allocator);
+            try std.testing.expectEqual(state, std.meta.activeTag(outcome));
+            try std.testing.expectEqual(1, stub.calls);
+        }
+        var stub: StubTransport = .{ .status = 503, .body = body };
+        var outcome = try pollDeviceTokenWith(&stub, allocator, test_endpoint, test_poll, .{});
+        defer outcome.deinit(allocator);
+        try std.testing.expectEqual(503, outcome.failed.oauth_error.status);
+    }
+    const Case = struct { stub: StubTransport, expected: std.meta.Tag(TokenFailure) };
+    for ([_]Case{
+        .{ .stub = .{ .status = 400, .body = "{\"error\":\"invalid_grant\"}" }, .expected = .oauth_error },
+        .{ .stub = .{ .status = 400, .body = "oops" }, .expected = .http_status },
+        // Only an error response can mean that the user has not decided yet.
+        .{ .stub = .{ .body = "{\"error\":\"authorization_pending\"}" }, .expected = .invalid_response },
+        .{ .stub = .{ .err = error.Timeout }, .expected = .transport },
+    }) |case| {
+        var stub = case.stub;
+        var outcome = try pollDeviceTokenWith(&stub, allocator, test_endpoint, test_poll, .{});
+        defer outcome.deinit(allocator);
+        try std.testing.expectEqual(case.expected, std.meta.activeTag(outcome.failed));
+    }
+    for ([_]HttpClient.Error{ error.Canceled, error.OutOfMemory }) |err| {
+        var stub: StubTransport = .{ .err = err };
+        try std.testing.expectError(err, pollDeviceTokenWith(&stub, allocator, test_endpoint, test_poll, .{}));
+        try std.testing.expectError(err, requestDeviceAuthorizationWith(&stub, allocator, test_endpoint, .{ .client_id = "c", .scope = "s" }, .{}));
+    }
+}
+
+test "a device authorization needs its codes, a safe page and a lifetime" {
+    const allocator = std.testing.allocator;
+    const start = "{\"device_code\":\"d\",\"user_code\":\"u\",\"verification_uri\":\"https://a.example/\"";
+    const Good = struct { body: []const u8, interval_s: u64 };
+    for ([_]Good{
+        .{ .body = start ++ ",\"expires_in\":60}", .interval_s = 5 },
+        .{ .body = start ++ ",\"expires_in\":60,\"interval\":0,\"extra\":[1]}", .interval_s = 1 },
+    }) |case| {
+        var stub: StubTransport = .{ .body = case.body };
+        var outcome = try requestDeviceAuthorizationWith(&stub, allocator, test_endpoint, .{ .client_id = "c", .scope = "s" }, .{});
+        defer outcome.deinit(allocator);
+        try std.testing.expectEqual(case.interval_s, outcome.authorization.interval_s);
+        try std.testing.expect(outcome.authorization.verification_uri_complete == null);
+    }
+    for ([_][]const u8{
+        "",
+        "[]",
+        start ++ "}",
+        start ++ ",\"expires_in\":-1}",
+        start ++ ",\"expires_in\":\"60\"}",
+        start ++ ",\"expires_in\":null}",
+        start ++ ",\"expires_in\":60,\"interval\":1.5}",
+        start ++ ",\"expires_in\":60,\"expires_in\":61}",
+        start ++ ",\"expires_in\":60,\"verification_uri_complete\":\"javascript:1\"}",
+        "{\"device_code\":\"\",\"user_code\":\"u\",\"verification_uri\":\"https://a.example/\",\"expires_in\":60}",
+        "{\"device_code\":\"d\",\"user_code\":\"u\\u0007\",\"verification_uri\":\"https://a.example/\",\"expires_in\":60}",
+        "{\"device_code\":\"d\",\"user_code\":\"u\",\"verification_uri\":\"http://a.example/\",\"expires_in\":60}",
+        "{\"device_code\":\"d\",\"user_code\":\"u\",\"verification_uri\":\"httpx://a.example/\",\"expires_in\":60}",
+    }) |body| {
+        var stub: StubTransport = .{ .body = body };
+        var outcome = try requestDeviceAuthorizationWith(&stub, allocator, test_endpoint, .{ .client_id = "c", .scope = "s" }, .{});
+        defer outcome.deinit(allocator);
+        try std.testing.expect(outcome.failed == .invalid_response);
+    }
+    var refused: StubTransport = .{ .status = 400, .body = "{\"error\":\"unauthorized_client\"}" };
+    var outcome = try requestDeviceAuthorizationWith(&refused, allocator, test_endpoint, .{ .client_id = "c", .scope = "s" }, .{});
+    defer outcome.deinit(allocator);
+    try std.testing.expectEqualStrings("unauthorized_client", outcome.failed.oauth_error.info.err);
 }
 
 test "token failures keep the Retry-After header" {
@@ -1825,6 +2195,14 @@ test "OAuth secrets do not survive in allocator memory" {
         outcome.deinit(allocator);
         outcome = try refreshOAuthTokenWith(&stub, allocator, test_endpoint, test_refresh, .{});
         outcome.deinit(allocator);
+        var polled = try pollDeviceTokenWith(&stub, allocator, test_endpoint, test_poll, .{});
+        polled.deinit(allocator);
+        var device: StubTransport = .{ .body = test_device };
+        var started = try requestDeviceAuthorizationWith(&device, allocator, test_endpoint, .{ .client_id = "c", .scope = "s" }, .{});
+        started.deinit(allocator);
+        device = .{ .status = 400, .body = "{\"error\":\"authorization_pending\"}" };
+        polled = try pollDeviceTokenWith(&device, allocator, test_endpoint, test_poll, .{});
+        polled.deinit(allocator);
         var revoked = try revokeTokenWith(&stub, allocator, test_endpoint, .{ .token = "synthetic_tok_revoke" }, .{});
         revoked.deinit(allocator);
         var callback = try parseAuthorizationCallback(allocator, "zatrix:/o?code=synthetic_tok_cb&state=synthetic_tok_state", "synthetic_tok_state", null);
@@ -1890,6 +2268,18 @@ test "OAuth parsing, builders and requests clean up after every allocation failu
             var outcome = try exchangeAuthorizationCodeWith(&stub, allocator, test_endpoint, test_exchange, .{});
             defer outcome.deinit(allocator);
             try std.testing.expect(outcome == .tokens);
+        }
+    }.run);
+    try expectCleanOnOom(struct {
+        fn run(allocator: std.mem.Allocator) !void {
+            var stub: StubTransport = .{ .body = test_device };
+            var started = try requestDeviceAuthorizationWith(&stub, allocator, test_endpoint, .{ .client_id = "c", .scope = "s" }, .{});
+            defer started.deinit(allocator);
+            try std.testing.expect(started == .authorization);
+            stub = .{ .status = 400, .body = "{\"error\":\"slow_down\",\"error_description\":\"d\"}" };
+            var polled = try pollDeviceTokenWith(&stub, allocator, test_endpoint, test_poll, .{});
+            defer polled.deinit(allocator);
+            try std.testing.expect(polled == .slow_down);
         }
     }.run);
     try expectCleanOnOom(struct {

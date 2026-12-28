@@ -5,9 +5,10 @@
   "revocation_endpoint": "https://auth.example.org/oauth2/revoke",
   "registration_endpoint": "https://auth.example.org/oauth2/registration",
   "account_management_uri": "https://auth.example.org/account?tenant=synthetic",
+  "device_authorization_endpoint": "https://auth.example.org/oauth2/device",
   "response_types_supported": ["code"],
   "response_modes_supported": ["query", "fragment"],
-  "grant_types_supported": ["authorization_code", "refresh_token"],
+  "grant_types_supported": ["authorization_code", "refresh_token", "urn:ietf:params:oauth:grant-type:device_code"],
   "code_challenge_methods_supported": ["S256"],
   "account_management_actions_supported": ["org.matrix.profile", "org.matrix.sessions_list"],
   "prompt_values_supported": ["create"]

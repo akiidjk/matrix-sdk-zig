@@ -1,9 +1,14 @@
-//! Cross-signing, device and identity trust, and interactive SAS verification.
+//! Cross-signing, device and identity trust, and interactive SAS and QR code verification.
 //! Every function that changes state returns the requests the caller must send.
 use matrix_sdk_crypto::{
-    CancelInfo, CrossSigningStatus, Device, LocalTrust, OlmMachine, Sas, SasState, SignatureError,
-    UncommittedCrossSigningReset, UserIdentity, VerificationRequest, VerificationRequestState,
-    types::requests::{OutgoingRequest, UploadSigningKeysRequest},
+    CancelInfo, CrossSigningStatus, Device, LocalTrust, OlmMachine, QrVerification,
+    QrVerificationState, Sas, SasState, ScanError, SignatureError, UncommittedCrossSigningReset,
+    UserIdentity, Verification, VerificationRequest, VerificationRequestState,
+    matrix_sdk_qrcode::{
+        QrVerificationData,
+        qrcode::{Color, EcLevel, QrCode, Version, bits::Bits},
+    },
+    types::requests::{OutgoingRequest, OutgoingVerificationRequest, UploadSigningKeysRequest},
 };
 use ruma::{
     DeviceId, EventId, OwnedTransactionId, RoomId, TransactionId, UserId,
@@ -20,7 +25,7 @@ use serde::Serialize;
 use crate::{
     Bytes, Code, Error, Input, Machine, Result, boundary, encode, output, parse,
     requests::{Kind, Request, to_value},
-    with_machine,
+    valid, with_machine,
 };
 
 /// A new identity waiting for the server to accept its keys. Committing earlier would replace the
@@ -28,12 +33,28 @@ use crate::{
 /// abandoned.
 pub(crate) type PendingReset = Option<(OwnedTransactionId, UncommittedCrossSigningReset)>;
 
+/// What the largest QR code version holds.
+const MAX_QR_BYTES: usize = 2953;
+
 impl From<SignatureError> for Code {
     fn from(error: SignatureError) -> Self {
         match error {
             SignatureError::StoreError(_) => Self::Store,
             SignatureError::MissingSigningKey => Self::InvalidState,
             _ => Self::Crypto,
+        }
+    }
+}
+
+impl From<ScanError> for Code {
+    fn from(error: ScanError) -> Self {
+        match error {
+            ScanError::Store(_) => Self::Store,
+            ScanError::KeyMismatch { .. } => Self::Crypto,
+            ScanError::FlowIdMismatch { .. } => Self::InvalidArgument,
+            ScanError::MissingCrossSigningIdentity(_) | ScanError::MissingDeviceKeys(..) => {
+                Self::InvalidState
+            }
         }
     }
 }
@@ -118,6 +139,8 @@ struct StateOutput<'a> {
     emojis: Option<Vec<EmojiOutput>>,
     decimals: Option<[u16; 3]>,
     cancel_info: Option<CancelOutput>,
+    can_show_qr: bool,
+    can_scan_qr: bool,
 }
 
 impl<'a> StateOutput<'a> {
@@ -152,6 +175,33 @@ impl<'a> StateOutput<'a> {
             }),
             decimals: sas.decimals().map(|(a, b, c)| [a, b, c]),
             cancel_info: sas.cancel_info().as_ref().map(Into::into),
+            can_show_qr: false,
+            can_scan_qr: false,
+        }
+    }
+
+    fn qr(qr: &'a QrVerification) -> Self {
+        Self {
+            flow_id: qr.flow_id().as_str(),
+            other_user_id: qr.other_user_id().as_str(),
+            other_device_id: Some(qr.other_device_id().to_string()),
+            room_id: qr.room_id().map(|room| room.as_str()),
+            phase: match qr.state() {
+                // We only show a code, so the other side can still choose SAS.
+                QrVerificationState::Started => "ready",
+                QrVerificationState::Scanned => "qr_scanned",
+                QrVerificationState::Confirmed => "confirmed",
+                QrVerificationState::Reciprocated => "qr_reciprocated",
+                QrVerificationState::Done { .. } => "done",
+                QrVerificationState::Cancelled(_) => "cancelled",
+            },
+            we_started: qr.we_started(),
+            is_self_verification: qr.is_self_verification(),
+            emojis: None,
+            decimals: None,
+            cancel_info: qr.cancel_info().as_ref().map(Into::into),
+            can_show_qr: false,
+            can_scan_qr: false,
         }
     }
 
@@ -165,7 +215,7 @@ impl<'a> StateOutput<'a> {
             phase: match &state {
                 VerificationRequestState::Created { .. } => "requested",
                 VerificationRequestState::Requested { .. } => "received",
-                // A SAS flow has its own entry, so `Transitioned` is unreachable while it lives.
+                // A SAS flow has its own entry, so `Transitioned` means that we show a QR code.
                 VerificationRequestState::Ready { .. }
                 | VerificationRequestState::Transitioned { .. } => "ready",
                 VerificationRequestState::Done => "done",
@@ -179,13 +229,44 @@ impl<'a> StateOutput<'a> {
                 VerificationRequestState::Cancelled(info) => Some(info.into()),
                 _ => None,
             },
+            can_show_qr: agreed(request, &SHOW, &SCAN),
+            can_scan_qr: agreed(request, &SCAN, &SHOW),
         }
     }
 }
 
-// SAS is the only method this ABI can drive, so never advertise QR codes.
-fn methods() -> Vec<VerificationMethod> {
-    vec![VerificationMethod::SasV1]
+const SHOW: VerificationMethod = VerificationMethod::QrCodeShowV1;
+const SCAN: VerificationMethod = VerificationMethod::QrCodeScanV1;
+
+/// Every caller can compare short strings, but QR codes need a screen or a camera. So the caller
+/// enables them.
+fn methods(machine: &Machine) -> Vec<VerificationMethod> {
+    let qr = machine.qr_methods.get();
+    let mut methods = vec![VerificationMethod::SasV1];
+    if qr & 1 != 0 {
+        methods.push(SHOW);
+    }
+    if qr & 2 != 0 {
+        methods.push(SCAN);
+    }
+    if qr != 0 {
+        methods.push(VerificationMethod::ReciprocateV1);
+    }
+    methods
+}
+
+/// Whether both sides offered their half of a QR code verification.
+fn agreed(
+    request: &VerificationRequest,
+    ours: &VerificationMethod,
+    theirs: &VerificationMethod,
+) -> bool {
+    let has = |methods: Option<Vec<VerificationMethod>>, method| {
+        methods.is_some_and(|methods| {
+            methods.contains(method) && methods.contains(&VerificationMethod::ReciprocateV1)
+        })
+    };
+    has(request.our_supported_methods(), ours) && has(request.their_supported_methods(), theirs)
 }
 
 fn user(input: &Input) -> Result<&UserId> {
@@ -212,8 +293,27 @@ async fn find_device(olm: &OlmMachine, user: &UserId, device: &DeviceId) -> Resu
         .ok_or(Code::InvalidState)
 }
 
-fn find_sas(olm: &OlmMachine, user: &UserId, flow: &str) -> Option<Box<Sas>> {
-    olm.get_verification(user, flow)?.sas_v1()
+/// The QR code that we show, unless the other side scanned it already.
+fn shown_qr(flow: &Option<Verification>) -> Option<&QrVerification> {
+    match flow {
+        Some(Verification::QrV1(qr)) if matches!(qr.state(), QrVerificationState::Started) => {
+            Some(qr)
+        }
+        _ => None,
+    }
+}
+
+/// A request that neither side has moved past the choice of a method.
+fn undecided(olm: &OlmMachine, user: &UserId, flow: &str) -> Result<VerificationRequest> {
+    olm.get_verification_request(user, flow)
+        .filter(|request| {
+            request.is_ready()
+                || (matches!(
+                    request.state(),
+                    VerificationRequestState::Transitioned { .. }
+                ) && shown_qr(&olm.get_verification(user, flow)).is_some())
+        })
+        .ok_or(Code::InvalidState)
 }
 
 fn encode_requests(requests: &[OutgoingRequest]) -> Result<Vec<u8>> {
@@ -525,13 +625,13 @@ pub unsafe extern "C" fn matrix_crypto_machine_request_verification(
                 }
                 Some(id) => Ok(find_device(olm, user, id)
                     .await?
-                    .request_verification_with_methods(methods())),
+                    .request_verification_with_methods(methods(machine))),
                 // Other users have no "all my devices" to-device flow: name one or use a room.
                 None if user != olm.user_id() => Err(Code::InvalidArgument),
                 None => match find_identity(olm, user).await? {
-                    UserIdentity::Own(own) => {
-                        Ok(own.request_verification_with_methods(methods()).await?)
-                    }
+                    UserIdentity::Own(own) => Ok(own
+                        .request_verification_with_methods(methods(machine))
+                        .await?),
                     UserIdentity::Other(_) => Err(Code::InvalidState),
                 },
             }
@@ -557,7 +657,7 @@ pub unsafe extern "C" fn matrix_crypto_machine_room_verification_content(
         // Our own devices verify each other over to-device messages.
         let other = identity.other().ok_or(Code::InvalidArgument)?;
         encode(&RoomMessageEventContent::new(
-            other.verification_request_content(Some(methods())),
+            other.verification_request_content(Some(methods(machine))),
         ))
     })
 }
@@ -579,7 +679,7 @@ pub unsafe extern "C" fn matrix_crypto_machine_request_room_verification(
                 .runtime
                 .block_on(find_identity(&machine.olm, user(&user_id)?))?;
             let other = identity.other().ok_or(Code::InvalidArgument)?;
-            other.request_verification(room, event, Some(methods()));
+            other.request_verification(room, event, Some(methods(machine)));
             Ok(())
         })
     })
@@ -618,8 +718,13 @@ pub unsafe extern "C" fn matrix_crypto_machine_verification(
     output(machine, out, out_error, |machine| {
         let user = user(&user_id)?;
         let flow = flow_id.nonempty()?;
-        if let Some(sas) = find_sas(&machine.olm, user, flow) {
-            return encode(&StateOutput::sas(&sas));
+        let verification = machine.olm.get_verification(user, flow);
+        if shown_qr(&verification).is_none() {
+            match &verification {
+                Some(Verification::SasV1(sas)) => return encode(&StateOutput::sas(sas)),
+                Some(Verification::QrV1(qr)) => return encode(&StateOutput::qr(qr)),
+                _ => {}
+            }
         }
         let request = machine.olm.get_verification_request(user, flow);
         encode(&request.as_ref().map(StateOutput::request))
@@ -638,7 +743,7 @@ pub unsafe extern "C" fn matrix_crypto_machine_verification_action(
     output(machine, out, out_error, |machine| {
         let user = user(&user_id)?;
         let flow = flow_id.nonempty()?;
-        if !(1..=6).contains(&action) {
+        if !(1..=7).contains(&action) {
             return Err(Code::InvalidArgument);
         }
         let olm = &machine.olm;
@@ -646,21 +751,20 @@ pub unsafe extern "C" fn matrix_crypto_machine_verification_action(
             olm.get_verification_request(user, flow)
                 .ok_or(Code::InvalidState)
         };
-        let sas = find_sas(olm, user, flow);
+        let verification = olm.get_verification(user, flow);
+        let sas = verification.clone().and_then(Verification::sas_v1);
+        let qr = verification.and_then(Verification::qr_v1);
         let presented = |sas: &Sas| matches!(sas.state(), SasState::KeysExchanged { .. });
 
         let requests: Vec<OutgoingRequest> = match action {
             1 => request()?
-                .accept_with_methods(methods())
+                .accept_with_methods(methods(machine))
                 .into_iter()
                 .map(Into::into)
                 .collect(),
             2 => {
-                let request = request()?;
-                // Upstream would start a second SAS and cancel both.
-                if !request.is_ready() {
-                    return Err(Code::InvalidState);
-                }
+                // In another state, upstream would start a second SAS and cancel both.
+                let request = undecided(olm, user, flow)?;
                 machine
                     .runtime
                     .block_on(request.start_sas())?
@@ -683,10 +787,12 @@ pub unsafe extern "C" fn matrix_crypto_machine_verification_action(
                     .chain(signature.map(Into::into))
                     .collect()
             }
-            5 => match sas {
-                Some(sas) if sas.is_done() || sas.is_cancelled() => None,
-                Some(sas) => sas.cancel(),
-                None => {
+            5 => match (sas, qr) {
+                (Some(sas), _) if sas.is_done() || sas.is_cancelled() => None,
+                (Some(sas), _) => sas.cancel(),
+                (_, Some(qr)) if qr.is_done() || qr.is_cancelled() => None,
+                (_, Some(qr)) => qr.cancel(),
+                _ => {
                     let request = request()?;
                     if request.is_done() || request.is_cancelled() {
                         None
@@ -698,6 +804,12 @@ pub unsafe extern "C" fn matrix_crypto_machine_verification_action(
             .into_iter()
             .map(Into::into)
             .collect(),
+            7 => qr
+                .ok_or(Code::InvalidState)?
+                .confirm_scanning()
+                .into_iter()
+                .map(Into::into)
+                .collect(),
             _ => sas
                 .filter(|sas| presented(sas))
                 .ok_or(Code::InvalidState)?
@@ -711,6 +823,141 @@ pub unsafe extern "C" fn matrix_crypto_machine_verification_action(
             return Err(Code::InvalidState);
         }
         encode_requests(&requests)
+    })
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn matrix_crypto_machine_set_qr_methods(
+    machine: *mut Machine,
+    methods: u32,
+    out_error: *mut Error,
+) -> Code {
+    boundary(out_error, || {
+        with_machine(machine, |machine| {
+            if methods > 3 {
+                return Err(Code::InvalidArgument);
+            }
+            machine.qr_methods.set(methods);
+            Ok(())
+        })
+    })
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn matrix_crypto_machine_verification_qr_code(
+    machine: *mut Machine,
+    user_id: Input,
+    flow_id: Input,
+    out_secret: *mut Bytes,
+    out_error: *mut Error,
+) -> Code {
+    output(machine, out_secret, out_error, |machine| {
+        let user = user(&user_id)?;
+        let flow = flow_id.nonempty()?;
+        let olm = &machine.olm;
+        // Upstream would cancel both if it made a second code.
+        let code = if let Some(qr) = shown_qr(&olm.get_verification(user, flow)) {
+            qr.to_bytes()
+        } else {
+            let request = undecided(olm, user, flow)?;
+            if !agreed(&request, &SHOW, &SCAN) {
+                return Err(Code::InvalidState);
+            }
+            machine
+                .runtime
+                .block_on(request.generate_qr_code())?
+                .ok_or(Code::InvalidState)?
+                .to_bytes()
+        };
+        code.map_err(|_| Code::Serialization)
+    })
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn matrix_crypto_machine_scan_qr_code(
+    machine: *mut Machine,
+    user_id: Input,
+    flow_id: Input,
+    payload: Input,
+    out_key_mismatch: *mut u8,
+    out_secret: *mut Bytes,
+    out_error: *mut Error,
+) -> Code {
+    if valid(out_key_mismatch) {
+        unsafe { out_key_mismatch.write(0) };
+    }
+    output(machine, out_secret, out_error, |machine| {
+        if !valid(out_key_mismatch) {
+            return Err(Code::InvalidArgument);
+        }
+        let user = user(&user_id)?;
+        let flow = flow_id.nonempty()?;
+        let payload = payload.bytes()?;
+        if payload.len() > MAX_QR_BYTES {
+            return Err(Code::InvalidArgument);
+        }
+        let data = QrVerificationData::from_bytes(payload).map_err(|_| Code::InvalidArgument)?;
+        let request = undecided(&machine.olm, user, flow)?;
+        if !agreed(&request, &SCAN, &SHOW) {
+            return Err(Code::InvalidState);
+        }
+        let answer = match machine.runtime.block_on(request.scan_qr_code(data)) {
+            Err(ScanError::KeyMismatch { .. }) => {
+                let cancel = cancel_mismatch(machine, &request).ok_or(Code::InvalidState)?;
+                let requests = encode_requests(&[cancel.into()])?;
+                unsafe { out_key_mismatch.write(1) };
+                return Ok(requests);
+            }
+            scanned => scanned?.and_then(|qr| qr.reciprocate()),
+        };
+        encode_requests(&[answer.ok_or(Code::InvalidState)?.into()])
+    })
+}
+
+/// Upstream lets only a started verification choose its cancel code, so this starts a SAS that
+/// nobody hears about. If that fails, the flow still ends, as cancelled by the user.
+fn cancel_mismatch(
+    machine: &Machine,
+    request: &VerificationRequest,
+) -> Option<OutgoingVerificationRequest> {
+    match machine.runtime.block_on(request.start_sas()) {
+        Ok(Some((sas, _))) => sas.cancel_with_code(CancelCode::KeyMismatch),
+        _ => request.cancel(),
+    }
+}
+
+/// Encodes one segment of raw bytes in the smallest version that fits. Some scanners read the mixed
+/// segments that `QrCode::new` makes as text.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn matrix_crypto_qr_code_modules(
+    payload: Input,
+    out_secret: *mut Bytes,
+    out_error: *mut Error,
+) -> Code {
+    boundary(out_error, || {
+        if !valid(out_secret) {
+            return Err(Code::InvalidArgument);
+        }
+        unsafe { out_secret.write(Bytes::EMPTY) };
+        let payload = payload.bytes()?;
+        if payload.is_empty() || payload.len() > MAX_QR_BYTES {
+            return Err(Code::InvalidArgument);
+        }
+        let code = (1..=40)
+            .find_map(|version| {
+                let mut bits = Bits::new(Version::Normal(version));
+                bits.push_byte_data(payload).ok()?;
+                bits.push_terminator(EcLevel::L).ok()?;
+                QrCode::with_bits(bits, EcLevel::L).ok()
+            })
+            .ok_or(Code::InvalidArgument)?;
+        let modules = code
+            .into_colors()
+            .into_iter()
+            .map(|color| u8::from(color == Color::Dark))
+            .collect();
+        unsafe { out_secret.write(Bytes::owned(modules)) };
+        Ok(())
     })
 }
 
@@ -833,7 +1080,8 @@ mod tests {
         let mut out = Bytes::EMPTY;
         for (user, flow, action, expected) in [
             (user, "unknown", 5, Code::InvalidState),
-            (user, "unknown", 7, Code::InvalidArgument),
+            (user, "unknown", 7, Code::InvalidState),
+            (user, "unknown", 8, Code::InvalidArgument),
             (user, "", 5, Code::InvalidArgument),
             ("not a user", "unknown", 5, Code::InvalidArgument),
         ] {
@@ -849,6 +1097,210 @@ mod tests {
             };
             assert_eq!(code, expected);
             assert!(out.ptr.is_null());
+        }
+        assert_eq!(unsafe { matrix_crypto_machine_free(machine) }, Code::Ok);
+    }
+
+    const NOWHERE: Input = Input {
+        ptr: ptr::null(),
+        len: 1,
+    };
+
+    fn bytes(bytes: &[u8]) -> Input {
+        Input {
+            ptr: bytes.as_ptr(),
+            len: bytes.len(),
+        }
+    }
+
+    /// Looks like the output of an earlier call. The functions must not free or keep it.
+    fn stale() -> Bytes {
+        Bytes {
+            ptr: ptr::dangling_mut(),
+            len: 7,
+        }
+    }
+
+    fn open_alice() -> *mut Machine {
+        let mut machine = ptr::null_mut();
+        let code = unsafe {
+            matrix_crypto_machine_open_memory(
+                input("@alice:example.org"),
+                input("ALICE"),
+                &mut machine,
+                ptr::null_mut(),
+            )
+        };
+        assert_eq!(code, Code::Ok);
+        machine
+    }
+
+    /// The code of a self-verification of the flow "flow", padded to `len` with secret bytes.
+    fn scanned(len: usize) -> Vec<u8> {
+        let mut code = b"MATRIX\x02\x01\x00\x04flow".to_vec();
+        // The Ed25519 base point, twice.
+        code.push(0x58);
+        code.extend([0x66; 31]);
+        code.push(0x58);
+        code.extend([0x66; 31]);
+        code.resize(len, 0xa5);
+        code
+    }
+
+    #[test]
+    fn qr_methods_accept_only_known_bits() {
+        let machine = open_alice();
+        let set = |machine, methods| unsafe {
+            matrix_crypto_machine_set_qr_methods(machine, methods, ptr::null_mut())
+        };
+        for methods in 0..=3 {
+            assert_eq!(set(machine, methods), Code::Ok);
+        }
+        for methods in [4, 7, 1 << 31, u32::MAX] {
+            assert_eq!(set(machine, methods), Code::InvalidArgument);
+        }
+        assert_ne!(set(ptr::null_mut(), 1), Code::Ok);
+        assert_eq!(unsafe { matrix_crypto_machine_free(machine) }, Code::Ok);
+    }
+
+    #[test]
+    fn qr_functions_refuse_bad_pointers_and_spans() {
+        let machine = open_alice();
+        let user = input("@alice:example.org");
+        let flow = input("flow");
+        let code = scanned(100);
+        let payload = bytes(&code);
+        let mut mismatch = 9;
+        let no_out = ptr::null_mut::<Bytes>();
+        let none = ptr::null_mut();
+        unsafe {
+            assert_eq!(
+                matrix_crypto_machine_verification_qr_code(machine, user, flow, no_out, none),
+                Code::InvalidArgument
+            );
+            assert_eq!(
+                matrix_crypto_qr_code_modules(payload, no_out, none),
+                Code::InvalidArgument
+            );
+            assert_eq!(
+                matrix_crypto_machine_scan_qr_code(
+                    machine,
+                    user,
+                    flow,
+                    payload,
+                    &mut mismatch,
+                    no_out,
+                    none
+                ),
+                Code::InvalidArgument
+            );
+            assert_eq!(mismatch, 0);
+            let mut out = stale();
+            assert_eq!(
+                matrix_crypto_machine_scan_qr_code(
+                    machine,
+                    user,
+                    flow,
+                    payload,
+                    ptr::null_mut(),
+                    &mut out,
+                    none
+                ),
+                Code::InvalidArgument
+            );
+            assert!(out.ptr.is_null() && out.len == 0);
+
+            let mut out = stale();
+            assert_eq!(
+                matrix_crypto_qr_code_modules(NOWHERE, &mut out, none),
+                Code::InvalidArgument
+            );
+            assert!(out.ptr.is_null() && out.len == 0);
+            let bad_text = bytes(b"\xff");
+            for (user, flow, payload, expected) in [
+                (NOWHERE, flow, payload, Code::InvalidArgument),
+                (user, NOWHERE, payload, Code::InvalidArgument),
+                (user, flow, NOWHERE, Code::InvalidArgument),
+                (bad_text, flow, payload, Code::InvalidUtf8),
+                (user, bad_text, payload, Code::InvalidUtf8),
+                (user, input(""), payload, Code::InvalidArgument),
+            ] {
+                let mut out = stale();
+                mismatch = 9;
+                assert_eq!(
+                    matrix_crypto_machine_scan_qr_code(
+                        machine,
+                        user,
+                        flow,
+                        payload,
+                        &mut mismatch,
+                        &mut out,
+                        none
+                    ),
+                    expected
+                );
+                assert!(out.ptr.is_null() && out.len == 0);
+                assert_eq!(mismatch, 0);
+            }
+            for (user, flow, expected) in [
+                (NOWHERE, flow, Code::InvalidArgument),
+                (user, NOWHERE, Code::InvalidArgument),
+                (user, bad_text, Code::InvalidUtf8),
+                (user, flow, Code::InvalidState),
+            ] {
+                let mut out = stale();
+                assert_eq!(
+                    matrix_crypto_machine_verification_qr_code(machine, user, flow, &mut out, none),
+                    expected
+                );
+                assert!(out.ptr.is_null() && out.len == 0);
+            }
+            assert_eq!(matrix_crypto_machine_free(machine), Code::Ok);
+        }
+    }
+
+    #[test]
+    fn a_scan_is_bounded_before_it_is_decoded() {
+        let machine = open_alice();
+        for (payload, expected) in [
+            // Decodes, but nobody knows the flow.
+            (scanned(MAX_QR_BYTES), Code::InvalidState),
+            // Would decode too.
+            (scanned(MAX_QR_BYTES + 1), Code::InvalidArgument),
+            (scanned(70), Code::InvalidArgument),
+            (Vec::new(), Code::InvalidArgument),
+        ] {
+            let mut out = stale();
+            let mut mismatch = 9;
+            let code = unsafe {
+                matrix_crypto_machine_scan_qr_code(
+                    machine,
+                    input("@alice:example.org"),
+                    input("flow"),
+                    bytes(&payload),
+                    &mut mismatch,
+                    &mut out,
+                    ptr::null_mut(),
+                )
+            };
+            assert_eq!(code, expected);
+            assert!(out.ptr.is_null() && out.len == 0);
+            assert_eq!(mismatch, 0);
+        }
+        for (len, expected) in [
+            (0, Code::InvalidArgument),
+            (MAX_QR_BYTES, Code::Ok),
+            (MAX_QR_BYTES + 1, Code::InvalidArgument),
+        ] {
+            let mut out = stale();
+            let code = unsafe {
+                matrix_crypto_qr_code_modules(bytes(&vec![1; len]), &mut out, ptr::null_mut())
+            };
+            assert_eq!(code, expected);
+            // Version 40 has 177 modules on each side.
+            assert_eq!(out.len, if code == Code::Ok { 177 * 177 } else { 0 });
+            assert_eq!(out.ptr.is_null(), code != Code::Ok);
+            assert_eq!(unsafe { matrix_crypto_bytes_free(&mut out) }, Code::Ok);
         }
         assert_eq!(unsafe { matrix_crypto_machine_free(machine) }, Code::Ok);
     }
