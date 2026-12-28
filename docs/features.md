@@ -4,7 +4,7 @@
 
 | Capability | SDK | Evidence or limitation |
 | --- | --- | --- |
-| [Bot module](adr/003-bots.md) | Experimental | Import only. No handlers or runtime yet. |
+| [Bot module](adr/003-bots.md) | Experimental | `matrix_bot.run` with event handlers and `Context.reply`. Offline loopback tests cover skipped history, the filters for own events, notices and edits, every handler, forged redaction targets, failed handlers, network loss, rate limits, cancellation, replies in threads and their retries, the refusal of encrypted rooms and allocation failures. Not tested with a live homeserver. State is in memory only: events sent while the bot is stopped or left out of a limited timeline are lost. No commands, storage, encryption or other actions yet. |
 | Module import and version | Stable | Offline consumer test |
 | Identifiers, event envelopes and Matrix errors | Stable | Offline fixtures and a local Synapse 401 `M_MISSING_TOKEN` probe |
 | Raw HTTP | Stable | Loopback tests cover GET/POST reuse, single-attempt PUT and DELETE, borrowed POST bodies, JSON content types, validated custom headers and `Authorization` plaintext guards, response limits, redirects (GET only, no custom-header forwarding), deadlines, cancellation and opt-in bounded GET retries. Streaming `getStream`, `postStream` and `putStream` ([tests](../tests/http_stream.zig)) add bounded-chunk downloads/uploads, caller-thread progress callbacks, `Content-Disposition` extraction, non-2xx `error_body` isolation and retry-before-first-byte gating. Zig 0.17.1's `std.compress.flate.Decompress` reads gzip trailer CRC32 and length without verifying them. The local Synapse probe reuses one client for every request. Timed requests require concurrent `std.Io`. IPv6 literals are unsupported. |

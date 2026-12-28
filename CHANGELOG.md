@@ -4,7 +4,7 @@
 
 Additions:
 
-- Reserve the Experimental `matrix_bot` module for bot applications. It has no runtime API yet.
+- Add the Experimental `matrix_bot` module. `run` takes an access token and calls handlers for messages, reactions, removed reactions, member changes, invites and any other event, and `Context.reply` answers with a notice. It keeps its state in memory. Commands, storage and encryption are not implemented yet.
 - Add `replyContentAlloc`, `reactionContentAlloc`, `threadContentAlloc` and `editContentAlloc` to `matrix.relations`. They build event content for `SyncClient.sendEvent` and `matrix_crypto.Client.sendEncryptedEvent`, with optional HTML and mentions.
 - Add `matrix.FormattedText`, which renders text, bold, code, links, lists and mentions into plain text, escaped HTML and `m.mentions` together, for `matrix.relations.Message` and `matrix.send.TextMessage`.
 - Add `matrix.spaces.addChild` and `removeChild` to change the rooms of a Space.
