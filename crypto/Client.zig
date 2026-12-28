@@ -909,6 +909,28 @@ pub fn verificationAction(self: *Client, io: std.Io, user_id: []const u8, flow_i
     self.queue.appendAssumeCapacity(.{ .json = try self.machine.verificationAction(self.allocator, user_id, flow_id, action) });
 }
 
+/// Applies `Machine.setQrMethods` to the requests that this client sends and accepts from now on.
+pub fn setQrMethods(self: *Client, io: std.Io, methods: verification.QrMethods) (Machine.Error || error{Canceled})!void {
+    try self.lock(io);
+    defer self.release(io);
+    return self.machine.setQrMethods(methods);
+}
+
+pub fn verificationQrCode(self: *Client, io: std.Io, allocator: std.mem.Allocator, user_id: []const u8, flow_id: []const u8) StateError!verification.QrCode {
+    try self.lock(io);
+    defer self.release(io);
+    return self.machine.verificationQrCode(allocator, user_id, flow_id);
+}
+
+/// Scans a code as `Machine.scanVerificationQrCode` does and queues the resulting request. After
+/// `error.OutOfMemory`, the flow can have advanced without its request: cancel it and start again.
+pub fn scanVerificationQrCode(self: *Client, io: std.Io, user_id: []const u8, flow_id: []const u8, payload: []const u8) StateError!void {
+    try self.lock(io);
+    defer self.release(io);
+    try self.queue.ensureUnusedCapacity(self.allocator, 1);
+    self.queue.appendAssumeCapacity(.{ .json = try self.machine.scanVerificationQrCode(self.allocator, user_id, flow_id, payload) });
+}
+
 /// Creates a backup version with a new key and enables it on this device. The key is only in the
 /// crypto store until `setUpSecretStorage` stores it for recovery. If the answer to the creation is
 /// lost, the server keeps an unusable empty version, and the next call returns `.exists`.

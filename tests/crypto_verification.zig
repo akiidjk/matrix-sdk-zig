@@ -1098,6 +1098,353 @@ test "a new device verifies itself against the identity of an existing device" {
     try std.testing.expect((try new.trustOf(&devices, alice, "ALICE2")).is_cross_signed_by_owner);
 }
 
+const QrMethods = crypto.verification.QrMethods;
+
+/// Two bootstrapped users who know each other's identity.
+fn startUsers(a: *Party, b: *Party, left: QrMethods, right: QrMethods) !void {
+    try a.machine.updateTrackedUsers("[\"" ++ bob ++ "\"]");
+    try b.machine.updateTrackedUsers("[\"" ++ alice ++ "\"]");
+    try a.expectBootstrapped();
+    try b.expectBootstrapped();
+    try a.sync();
+    try b.sync();
+    try a.client.setQrMethods(std.testing.io, left);
+    try b.client.setQrMethods(std.testing.io, right);
+}
+
+/// Requests verification from `right` and brings the flow to `ready` on both sides.
+fn readyFlow(left: *Party, right: *Party, device: ?[]const u8) ![]u8 {
+    const flow = try left.client.requestVerification(std.testing.io, allocator, right.session.user_id, device);
+    errdefer allocator.free(flow);
+    try left.send();
+    try right.sync();
+    try right.act(left.session.user_id, flow, .accept_request);
+    try left.sync();
+    try left.expectPhase(right.session.user_id, flow, .ready);
+    try right.expectPhase(left.session.user_id, flow, .ready);
+    return flow;
+}
+
+fn expectQrOptions(party: *Party, user: []const u8, flow: []const u8, show: bool, scan: bool) !void {
+    const state = try party.client.verificationState(std.testing.io, allocator, user, flow);
+    defer state.deinit();
+    try std.testing.expectEqual(show, state.value.?.can_show_qr);
+    try std.testing.expectEqual(scan, state.value.?.can_scan_qr);
+}
+
+/// `scanner` scans the code of `shower`, whose user then confirms it.
+fn completeQr(shower: *Party, scanner: *Party, flow: []const u8, comptime transport: Transport) !void {
+    const sync = switch (transport) {
+        .to_device => Party.sync,
+        .room => Party.syncRoom,
+    };
+    const s = shower.session.user_id;
+    const r = scanner.session.user_id;
+    try std.testing.expectError(error.InvalidState, shower.client.verificationAction(std.testing.io, r, flow, .confirm_scanning));
+    var code = try shower.client.verificationQrCode(std.testing.io, allocator, r, flow);
+    defer code.deinit(allocator);
+    try std.testing.expectEqualStrings("MATRIX", code.payload[0..6]);
+    {
+        // The same code again, not a second one that would cancel the flow.
+        var again = try shower.client.verificationQrCode(std.testing.io, allocator, r, flow);
+        defer again.deinit(allocator);
+        try std.testing.expectEqualSlices(u8, code.payload, again.payload);
+    }
+    try shower.expectPhase(r, flow, .ready);
+
+    try scanner.client.scanVerificationQrCode(std.testing.io, s, flow, code.payload);
+    try scanner.send();
+    try scanner.expectPhase(s, flow, .qr_reciprocated);
+    try std.testing.expectError(error.InvalidState, scanner.client.scanVerificationQrCode(std.testing.io, s, flow, code.payload));
+    try sync(shower);
+    // Nothing is trusted until the user confirms that the other device shows success.
+    try shower.expectPhase(r, flow, .qr_scanned);
+    try expectQrOptions(shower, r, flow, false, false);
+    try std.testing.expectError(error.InvalidState, shower.client.verificationQrCode(std.testing.io, allocator, r, flow));
+    for ([_]crypto.verification.Action{ .start_sas, .accept_sas, .confirm, .mismatch }) |action| {
+        try std.testing.expectError(error.InvalidState, shower.client.verificationAction(std.testing.io, r, flow, action));
+    }
+    try shower.act(r, flow, .confirm_scanning);
+    try shower.expectPhase(r, flow, .confirmed);
+    try std.testing.expectError(error.InvalidState, shower.client.verificationAction(std.testing.io, r, flow, .confirm_scanning));
+    try sync(scanner);
+    try scanner.expectPhase(s, flow, .done);
+    try sync(shower);
+    try shower.expectPhase(r, flow, .done);
+}
+
+test "two users verify each other with a QR code" {
+    for ([_]Transport{ .to_device, .room }) |transport| {
+        var hub: Hub = undefined;
+        try hub.start();
+        defer hub.deinit();
+        var http = matrix.HttpClient.init(allocator, std.testing.io);
+        defer http.deinit();
+        var a = try Party.init(&hub, &http, alice, "ALICE");
+        defer a.deinit();
+        var b = try Party.init(&hub, &http, bob, "BOB");
+        defer b.deinit();
+        try startUsers(&a, &b, .{ .show = true }, .{ .scan = true });
+
+        switch (transport) {
+            .to_device => {
+                const flow = try readyFlow(&a, &b, "BOB");
+                defer allocator.free(flow);
+                try expectQrOptions(&a, bob, flow, true, false);
+                try expectQrOptions(&b, alice, flow, false, true);
+                try std.testing.expectError(error.InvalidState, b.client.verificationQrCode(std.testing.io, allocator, alice, flow));
+                try completeQr(&a, &b, flow, .to_device);
+            },
+            .room => {
+                var sent = try a.client.sendRoomVerificationRequest(std.testing.io, allocator, &http, &a.session, .{ .user_id = bob, .room_id = room_id, .transaction_id = "request-1" }, .{});
+                defer sent.deinit(allocator);
+                const flow = sent.sent.event_id;
+                try b.syncRoom();
+                try b.act(alice, flow, .accept_request);
+                try a.syncRoom();
+                try completeQr(&a, &b, flow, .room);
+            },
+        }
+        try a.sync();
+        try b.sync();
+        for ([_]*Party{ &a, &b }, [_][]const u8{ bob, alice }) |side, other| {
+            const identity = try side.client.userIdentity(std.testing.io, allocator, other);
+            defer identity.deinit();
+            try std.testing.expect(identity.value.?.is_verified);
+        }
+    }
+}
+
+test "a new device verifies itself with a QR code that either device shows" {
+    for ([_]bool{ false, true }) |new_shows| {
+        var hub: Hub = undefined;
+        try hub.start();
+        defer hub.deinit();
+        var http = matrix.HttpClient.init(allocator, std.testing.io);
+        defer http.deinit();
+        var old = try Party.init(&hub, &http, alice, "ALICE");
+        defer old.deinit();
+        var new = try Party.init(&hub, &http, alice, "ALICE2");
+        defer new.deinit();
+        try old.expectBootstrapped();
+        try std.testing.expectError(error.InvalidState, new.bootstrap(.{}));
+        try old.sync();
+        try new.sync();
+        for ([_]*Party{ &old, &new }) |party| try party.client.setQrMethods(std.testing.io, .{ .show = true, .scan = true });
+
+        const flow = try readyFlow(&new, &old, null);
+        defer allocator.free(flow);
+        try expectQrOptions(&new, alice, flow, true, true);
+        if (new_shows) try completeQr(&new, &old, flow, .to_device) else try completeQr(&old, &new, flow, .to_device);
+        for (0..2) |_| {
+            try old.sync();
+            try new.sync();
+        }
+        const identity = try new.client.userIdentity(std.testing.io, allocator, alice);
+        defer identity.deinit();
+        try std.testing.expect(identity.value.?.is_own and identity.value.?.is_verified);
+        var devices: ?std.json.Parsed([]const crypto.verification.Device) = null;
+        defer if (devices) |list| list.deinit();
+        try std.testing.expect((try old.trustOf(&devices, alice, "ALICE2")).is_cross_signing_trusted);
+    }
+}
+
+test "QR codes are offered only when both sides enabled their half" {
+    var hub: Hub = undefined;
+    try hub.start();
+    defer hub.deinit();
+    var http = matrix.HttpClient.init(allocator, std.testing.io);
+    defer http.deinit();
+    var a = try Party.init(&hub, &http, alice, "ALICE");
+    defer a.deinit();
+    var b = try Party.init(&hub, &http, bob, "BOB");
+    defer b.deinit();
+    try startUsers(&a, &b, .{}, .{ .show = true, .scan = true });
+
+    const Case = struct { methods: QrMethods, advertised: []const u8 };
+    for ([_]Case{
+        .{ .methods = .{}, .advertised = "[\"m.sas.v1\"]" },
+        .{ .methods = .{ .show = true }, .advertised = "[\"m.sas.v1\",\"m.qr_code.show.v1\",\"m.reciprocate.v1\"]" },
+        .{ .methods = .{ .scan = true }, .advertised = "[\"m.sas.v1\",\"m.qr_code.scan.v1\",\"m.reciprocate.v1\"]" },
+        .{ .methods = .{ .show = true, .scan = true }, .advertised = "[\"m.sas.v1\",\"m.qr_code.show.v1\",\"m.qr_code.scan.v1\",\"m.reciprocate.v1\"]" },
+    }) |case| {
+        try a.client.setQrMethods(std.testing.io, case.methods);
+        const content = try a.machine.roomVerificationContent(allocator, bob);
+        defer allocator.free(content);
+        try std.testing.expect(std.mem.find(u8, content, case.advertised) != null);
+
+        const flow = try readyFlow(&a, &b, "BOB");
+        defer allocator.free(flow);
+        try expectQrOptions(&a, bob, flow, case.methods.show, case.methods.scan);
+        try expectQrOptions(&b, alice, flow, case.methods.scan, case.methods.show);
+        if (!case.methods.show) try std.testing.expectError(error.InvalidState, a.client.verificationQrCode(std.testing.io, allocator, bob, flow));
+        try a.act(bob, flow, .cancel);
+        try b.sync();
+        try b.expectPhase(alice, flow, .cancelled);
+        try a.sync();
+        try b.sync();
+    }
+}
+
+test "a shown QR code leaves SAS and cancellation available" {
+    var hub: Hub = undefined;
+    try hub.start();
+    defer hub.deinit();
+    var http = matrix.HttpClient.init(allocator, std.testing.io);
+    defer http.deinit();
+    var a = try Party.init(&hub, &http, alice, "ALICE");
+    defer a.deinit();
+    var b = try Party.init(&hub, &http, bob, "BOB");
+    defer b.deinit();
+    const both: QrMethods = .{ .show = true, .scan = true };
+    try startUsers(&a, &b, both, both);
+
+    // Both sides show a code, then either of them changes to SAS.
+    for ([_]*Party{ &a, &b }, [_]*Party{ &b, &a }) |starter, other| {
+        const flow = try readyFlow(&a, &b, "BOB");
+        defer allocator.free(flow);
+        const s = starter.session.user_id;
+        const o = other.session.user_id;
+        var left = try starter.client.verificationQrCode(std.testing.io, allocator, o, flow);
+        defer left.deinit(allocator);
+        var right = try other.client.verificationQrCode(std.testing.io, allocator, s, flow);
+        defer right.deinit(allocator);
+        try starter.act(o, flow, .start_sas);
+        try starter.expectPhase(o, flow, .started);
+        try other.sync();
+        try other.expectPhase(s, flow, .start_received);
+        try other.act(s, flow, .accept_sas);
+        for (0..2) |_| {
+            try starter.sync();
+            try other.sync();
+        }
+        try expectMatchingAuthStrings(starter, other, flow);
+        try starter.act(o, flow, .mismatch);
+        try other.sync();
+        try starter.sync();
+        try other.sync();
+    }
+
+    // Cancelled before and after the scan.
+    for ([_]bool{ false, true }) |scanned| {
+        const flow = try readyFlow(&a, &b, "BOB");
+        defer allocator.free(flow);
+        var code = try a.client.verificationQrCode(std.testing.io, allocator, bob, flow);
+        defer code.deinit(allocator);
+        if (scanned) {
+            try b.client.scanVerificationQrCode(std.testing.io, alice, flow, code.payload);
+            try b.send();
+            try a.sync();
+            try a.expectPhase(bob, flow, .qr_scanned);
+        }
+        try a.act(bob, flow, .cancel);
+        try std.testing.expectError(error.InvalidState, a.client.verificationAction(std.testing.io, bob, flow, .cancel));
+        try b.sync();
+        for ([_]*Party{ &a, &b }, [_][]const u8{ bob, alice }) |side, other| {
+            const state = try side.client.verificationState(std.testing.io, allocator, other, flow);
+            defer state.deinit();
+            try std.testing.expect(state.value.?.isCancelled());
+            try std.testing.expectEqualStrings("m.user", state.value.?.cancel_info.?.code);
+            const identity = try side.client.userIdentity(std.testing.io, allocator, other);
+            defer identity.deinit();
+            try std.testing.expect(!identity.value.?.is_verified);
+        }
+        try a.sync();
+        try b.sync();
+    }
+}
+
+test "a QR code with other keys, another flow or a wrong secret verifies nothing" {
+    var hub: Hub = undefined;
+    try hub.start();
+    defer hub.deinit();
+    var http = matrix.HttpClient.init(allocator, std.testing.io);
+    defer http.deinit();
+    var a = try Party.init(&hub, &http, alice, "ALICE");
+    defer a.deinit();
+    var b = try Party.init(&hub, &http, bob, "BOB");
+    defer b.deinit();
+    try startUsers(&a, &b, .{ .show = true }, .{ .scan = true });
+
+    const flow = try readyFlow(&a, &b, "BOB");
+    defer allocator.free(flow);
+    var code = try a.client.verificationQrCode(std.testing.io, allocator, bob, flow);
+    defer code.deinit(allocator);
+    // "MATRIX", version, mode, flow ID length, flow ID, two keys, secret.
+    const flow_at = 10;
+    const keys_at = flow_at + flow.len;
+    const Case = struct { at: usize, expected: anyerror };
+    for ([_]Case{
+        .{ .at = 0, .expected = error.InvalidArgument },
+        .{ .at = 6, .expected = error.InvalidArgument },
+        .{ .at = 7, .expected = error.InvalidArgument },
+        .{ .at = flow_at, .expected = error.InvalidArgument },
+        .{ .at = keys_at, .expected = error.CryptoError },
+        .{ .at = keys_at + 32, .expected = error.CryptoError },
+    }) |case| {
+        const bad = try allocator.dupe(u8, code.payload);
+        defer allocator.free(bad);
+        // Stays valid UTF-8 in the flow ID, and outside of the known modes.
+        bad[case.at] ^= 0x10;
+        // Two of 256 corrupted keys do not decode as a curve point at all.
+        b.client.scanVerificationQrCode(std.testing.io, alice, flow, bad) catch |err| {
+            if (case.expected == error.CryptoError and err == error.InvalidArgument) continue;
+            try std.testing.expectEqual(case.expected, err);
+            continue;
+        };
+        return error.AcceptedBadCode;
+    }
+    for ([_][]const u8{ "", "MATRIX", "\xff\xfe", code.payload[0 .. keys_at + 40] }) |bad| {
+        try std.testing.expectError(error.InvalidArgument, b.client.scanVerificationQrCode(std.testing.io, alice, flow, bad));
+    }
+    try std.testing.expectError(error.InvalidState, b.client.scanVerificationQrCode(std.testing.io, alice, "unknown", code.payload));
+    // A bad scan does not end the flow, so the user can point the camera at the right code.
+    try b.expectPhase(alice, flow, .ready);
+
+    // The scanner cannot check the secret. The device that shows the code does.
+    const forged = try allocator.dupe(u8, code.payload);
+    defer allocator.free(forged);
+    forged[forged.len - 1] ^= 1;
+    try b.client.scanVerificationQrCode(std.testing.io, alice, flow, forged);
+    try b.send();
+    try a.sync();
+    try b.sync();
+    const state = try a.client.verificationState(std.testing.io, allocator, bob, flow);
+    defer state.deinit();
+    try std.testing.expect(state.value.?.isCancelled());
+    try std.testing.expectEqualStrings("m.key_mismatch", state.value.?.cancel_info.?.code);
+    const identity = try a.client.userIdentity(std.testing.io, allocator, bob);
+    defer identity.deinit();
+    try std.testing.expect(!identity.value.?.is_verified);
+}
+
+test "a QR code renders as a square of modules and never prints its secret" {
+    const payload = "MATRIX synthetic secret \x00\xff";
+    var code = try crypto.verification.QrCode.init(allocator, payload);
+    defer code.deinit(allocator);
+    try std.testing.expectEqualSlices(u8, payload, code.payload);
+    // 31 bytes fit version 2.
+    try std.testing.expectEqual(25, code.width);
+    try std.testing.expectEqual(code.width * code.width, code.modules.len);
+    // The finder patterns of three corners, with their light border.
+    const finder = "#######" ++ "#.....#" ++ "#.###.#" ++ "#.###.#" ++ "#.###.#" ++ "#.....#" ++ "#######";
+    for ([_][2]usize{ .{ 0, 0 }, .{ 18, 0 }, .{ 0, 18 } }) |corner| {
+        for (finder, 0..) |module, i| try std.testing.expectEqual(module == '#', code.isDark(corner[0] + i % 7, corner[1] + i / 7));
+    }
+    try std.testing.expect(!code.isDark(7, 0) and !code.isDark(0, 7));
+    var buffer: [256]u8 = undefined;
+    const printed = try std.fmt.bufPrint(&buffer, "{f}", .{code});
+    try std.testing.expect(std.mem.find(u8, printed, "synthetic") == null);
+
+    const largest: [2953]u8 = @splat(0xff);
+    var big = try crypto.verification.QrCode.init(allocator, &largest);
+    defer big.deinit(allocator);
+    try std.testing.expectEqual(177, big.width);
+    const larger: [2954]u8 = @splat(0xff);
+    try std.testing.expectError(error.InvalidArgument, crypto.verification.QrCode.init(allocator, &larger));
+    try std.testing.expectError(error.InvalidArgument, crypto.verification.QrCode.init(allocator, ""));
+}
+
 test "in-room verification follows the room's encryption" {
     for ([_]bool{ false, true }) |encrypted| {
         var hub: Hub = undefined;
@@ -1173,6 +1520,8 @@ test "verification calls reject invalid and unknown input" {
         try std.testing.expectError(expected, machine.requestRoomVerification(bad, room_id, "$e:example.org"));
         try std.testing.expectError(expected, machine.verificationState(allocator, bad, "flow"));
         try std.testing.expectError(expected, machine.verificationAction(allocator, bad, "flow", .cancel));
+        try std.testing.expectError(expected, machine.verificationQrCode(allocator, bad, "flow"));
+        try std.testing.expectError(expected, machine.scanVerificationQrCode(allocator, bad, "flow", "MATRIX"));
     }
     try std.testing.expectError(error.InvalidArgument, machine.verificationState(allocator, bob, ""));
     try std.testing.expectError(error.InvalidArgument, machine.requestVerification(allocator, bob, ""));
@@ -1378,6 +1727,12 @@ test "verification and bootstrap survive allocation failures without leaking" {
             try b.expectBootstrapped();
             try a.sync();
             try oom.sweep(inspect, .{&a});
+            try b.machine.updateTrackedUsers("[\"" ++ alice ++ "\"]");
+            try b.sync();
+            for ([_]*Party{ &a, &b }) |party| try party.machine.setQrMethods(.{ .show = true, .scan = true });
+            const flow = try readyFlow(&a, &b, "BOB");
+            defer allocator.free(flow);
+            try oom.sweep(showQr, .{ &a, flow });
             try oom.sweep(upload, .{ &a, client });
             for ([_]bool{ false, true }) |encrypted| {
                 h.room_encrypted = encrypted;
@@ -1401,6 +1756,11 @@ test "verification and bootstrap survive allocation failures without leaking" {
             (try party.client.verificationState(std.testing.io, alloc, bob, flow)).deinit();
             // The next request would cancel this flow and queue cancellations.
             client.verificationAction(std.testing.io, bob, flow, .cancel) catch |err| if (err != error.InvalidState) return err;
+        }
+
+        fn showQr(alloc: std.mem.Allocator, party: *Party, flow: []const u8) !void {
+            var code = try party.machine.verificationQrCode(alloc, bob, flow);
+            code.deinit(alloc);
         }
 
         fn upload(alloc: std.mem.Allocator, party: *Party, client: *matrix.HttpClient) !void {
