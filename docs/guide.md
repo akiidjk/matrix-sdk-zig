@@ -206,6 +206,41 @@ const likes = view.reactionCount(event_id, "👍");
 const thread_events = view.threadCount(event_id);
 ```
 
+`matrix.relations` builds the content of related events. Pass it to `sendEvent`, or to `matrix_crypto.Client.sendEncryptedEvent` in an encrypted room:
+
+```zig
+const content = try matrix.relations.replyContentAlloc(allocator, event_id, .{
+    .body = "Sounds good",
+    .mentions = .{ .user_ids = &.{sender} }, // Notifies the author. Leave it out for your own message.
+});
+defer allocator.free(content);
+const transaction_id = matrix.send.newTransactionId(io);
+var outcome = try client.sendEvent(allocator, .{
+    .room_id = room_id,
+    .transaction_id = &transaction_id,
+    .event_type = "m.room.message",
+    .content_json = content,
+}, .{});
+defer outcome.deinit(allocator);
+```
+
+The other builders work the same way. Send the content of a reaction as `m.reaction`, and the others as `m.room.message`:
+
+```zig
+const relations = matrix.relations;
+const reaction = try relations.reactionContentAlloc(allocator, event_id, "👍");
+defer allocator.free(reaction);
+// Use `.reply_to` instead of `.latest` to answer one message of the thread.
+const threaded = try relations.threadContentAlloc(allocator, .{ .root = root_id, .target = .{ .latest = latest_id } }, .{ .body = "Done" });
+defer allocator.free(threaded);
+const edit = try relations.editContentAlloc(allocator, .{ .event_id = event_id, .previous_mentions = .{} }, .{ .body = "Done, twice" });
+defer allocator.free(edit);
+```
+
+The builders pass HTML through unchanged. Escape untrusted text before including it in `formatted_body`.
+
+Edit only your own messages, and always pass the ID of the original event. `previous_mentions` holds the mentions of the version you replace, so that only new ones notify.
+
 ## Spaces
 
 `spaces.walk` lists the rooms below a joined Space from local state. `spaces.hierarchy` asks the server, which can also describe rooms you have not joined.
