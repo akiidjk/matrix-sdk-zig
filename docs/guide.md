@@ -25,7 +25,7 @@ fn echo(ctx: *bot.Context, message: bot.Message) !void {
 }
 ```
 
-`Handlers` also has `reaction`, `reaction_removed`, `member`, `invite` and `event`, which receives timeline events that pass the filters. Reaction removals require a known room version and a cached reaction. The bot remembers up to 4096 reactions with keys up to 256 bytes each. Handlers run one at a time. If one returns an error, the bot logs its name and continues. Copy any event data you need after the handler returns. A slow handler delays the next sync and shutdown. Pass your own state as `user_data` and read it with `ctx.userData(T)`.
+`Handlers` also has `reaction`, `reaction_removed`, `choice`, `poll_ended`, `member`, `invite` and `event`, which receives timeline events that pass the filters. Reaction removals require a known room version and a cached reaction. The bot remembers up to 4096 reactions with keys up to 256 bytes each. Handlers run one at a time. If one returns an error, the bot logs its name and continues. Copy any event data you need after the handler returns. A slow handler delays the next sync and shutdown. Pass your own state as `user_data` and read it with `ctx.userData(T)`.
 
 The bot ignores its own events, notices and edits unless `own_events`, `notices` or `edits` is set. It skips messages from before it started or joined a room. By default it accepts no [invite](#bot-invites).
 
@@ -87,7 +87,7 @@ fn chart(ctx: *bot.Context, _: struct {}) !void {
 | `upload(room_id, bytes, options)` | Uploads a file for that room and returns its source |
 | `sendMedia(room_id, content)` | Sends an uploaded image, file, audio or video to a joined room |
 
-[Room actions](#bot-room-actions) create and change rooms.
+[Room actions](#bot-room-actions) create and change rooms. `startPoll` and `offerChoices` ask the users, see [Bot polls and choices](#bot-polls-and-choices).
 
 After an edit or a reaction, `reply` and `react` refer to the original message. For HTML and mentions in `send` and `edit`, pass `text.message(.text)` of a [`matrix.FormattedText`](#send-text). `send` and `sendMedia` do not post into threads.
 
@@ -223,6 +223,60 @@ The values are compile-time constants, and the compiler refuses invalid IDs and 
 The bot must have joined the rooms that it checks. It asks the homeserver for the membership and the power levels each time, because sync leaves out members and a saved state can be old. If an answer or the state of a room is missing or malformed, or the room version is unknown, the bot denies the command. A command recovered after a restart needs the permission that the sender has then. A slow homeserver can delay the other events by up to 30 seconds per command.
 
 The bot answers a denied command with a notice, before it looks at the arguments. `!help` uses the same checks, so it hides these commands. It also calls each `allow` function whose other requirements are met, so these functions must have no side effects.
+
+### Bot polls and choices
+
+A bot can run a poll with a deadline, or let a user choose by reaction. These two commands do both:
+
+```zig
+fn lunch(ctx: *bot.Context, _: struct {}) !void {
+    try ctx.startPoll(ctx.room_id, .{
+        .question = "Lunch?",
+        .answers = &.{ .{ .id = "pizza", .text = "Pizza" }, .{ .id = "soup", .text = "Soup" } },
+    }, 10 * 60 * 1000);
+}
+
+fn pollEnded(ctx: *bot.Context, result: bot.PollResult) !void {
+    switch (result.winners.len) {
+        0 => try ctx.reply("Nobody voted."),
+        1 => try ctx.reply(result.winners[0].text),
+        else => try ctx.reply("It is a tie."),
+    }
+}
+
+fn clean(ctx: *bot.Context, _: struct {}) !void {
+    try ctx.reply("Really clean up?");
+    try ctx.offerChoices(ctx.room_id, ctx.lastEventId().?, .{
+        .keys = &.{ "✅", "❌" },
+        .user = ctx.sender,
+        .duration_ms = 60 * 1000,
+    });
+}
+
+fn chosen(ctx: *bot.Context, choice: bot.Choice) !void {
+    try ctx.reply(if (choice.index == 0) "Cleaning up." else "Canceled.");
+}
+```
+
+Set the handlers with `.handlers = .{ .poll_ended = pollEnded, .choice = chosen }`. All polls and menus share them. To tell them apart, copy `lastEventId()` of the poll, or the ID of the message with the menu, into your own state. Compare it with `ctx.event_id` in `poll_ended` and with `choice.target` in `choice`.
+
+**Polls and menus exist only in memory, with a database too.** If the bot stops before the deadline, it forgets them: the poll stays open for the users, nobody gets a result, and a later choice arrives as an ordinary `reaction`.
+
+At the deadline of a poll the bot sends the end of the poll and then calls `poll_ended`. There, `reply` answers the poll.
+
+- The latest response of each user counts, as in `matrix.polls.count`. An invalid selection cancels the previous vote. A redacted vote gives way to the one before it, for up to 8 votes per user. Redacting the poll cancels it without a result.
+- Votes sent after the deadline do not count, going by the clocks of the servers. Votes that reach the homeserver after the bot closed the poll do not count either.
+- The bot counts what sync delivers. `run` misses votes that the server leaves out of a limited timeline. `runWithStore` counts recovered votes even over `max_recovered_age_ms` while the poll is open, but stops paging through a gap at the age limit.
+- The bot ignores an end that a moderator sends. It ends the poll again at the deadline and counts the votes until then.
+- `is_closed` is false if the server refused the end of the poll. Clients then still show the poll as open.
+- The end contains an English text with the result, for clients without polls.
+- One poll counts up to 4096 voters. The bot ignores the votes of others and logs a warning. Up to 256 polls can be open.
+
+A menu takes one choice and then closes. Without `user`, the first person in the room to choose decides for all, so set `user` for anything that only one person may confirm. Reactions from other users, with other keys or after the deadline go to the `reaction` handler. After the deadline the menu closes without a call. Redacting the message closes it too. `offerChoices` sends one request per key, for up to 20 keys. If one fails, no menu is open, but the reactions sent before stay. Up to 1024 menus can be open.
+
+A deadline is also met in a quiet room, because the bot shortens its sync request. A slow handler, a failed sync or a lost connection delays it. The bot always syncs once more after the deadline, so that votes and choices sent in time are not lost.
+
+Both actions return `error.EncryptedRoom` in encrypted rooms. If a room becomes encrypted later, plaintext votes and choices no longer count, and the result is not sent to the room.
 
 ### Bot invites
 

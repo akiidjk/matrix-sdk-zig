@@ -45,6 +45,8 @@ const Homeserver = struct {
     post_errors: []const []const u8 = &.{},
     /// Answers to other `GET` requests, by exact target.
     lookups: []const State = &.{},
+    /// Until the bot has sent this many events, polls after the last batch end empty at their timeout.
+    quiet_until: usize = 0,
 
     /// `path` is `<room>/<event type>/<state key>`, percent-encoded.
     const State = struct { path: []const u8, status: []const u8 = "200 OK", content: []const u8 };
@@ -83,6 +85,12 @@ const Homeserver = struct {
                 return false;
             }
             if (since < self.batches.len) return TestServer.replyJson(w, "200 OK", self.batches[since]);
+            if (self.sends < self.quiet_until) {
+                const wait = target[std.mem.find(u8, target, "?timeout=").? + "?timeout=".len ..];
+                try io.sleep(.fromMilliseconds(try std.fmt.parseInt(i64, wait[0..std.mem.findScalar(u8, wait, '&').?], 10)), .awake);
+                var buf: [32]u8 = undefined;
+                return TestServer.replyJson(w, "200 OK", try std.fmt.bufPrint(&buf, "{{\"next_batch\":\"s{d}\"}}", .{since}));
+            }
             if (self.stall_at_end) {
                 server.stall();
                 return false;
@@ -1934,4 +1942,542 @@ test "room actions clean up after every allocation failure" {
         break;
     }
     try std.testing.expect(seen.entered.isSet());
+}
+
+/// Opens a poll for every message. The server names it `$first`, and starts it at 1000.
+fn askLunch(ctx: *bot.Context, _: bot.Message) !void {
+    try ctx.startPoll(ctx.room_id, lunch, 300);
+    try std.testing.expectEqualStrings("$first", ctx.lastEventId().?);
+}
+
+const lunch: matrix.polls.Start = .{ .question = "Lunch?", .answers = &.{ .{ .id = "p", .text = "Pizza" }, .{ .id = "s", .text = "Soup" } } };
+
+const poll_started = "{\"type\":\"org.matrix.msc3381.poll.start\",\"event_id\":\"$first\",\"sender\":\"@bot:example.org\",\"origin_server_ts\":1000,\"content\":{}}";
+
+fn vote(comptime id: []const u8, comptime user: []const u8, comptime sent: []const u8, comptime answers: []const u8) []const u8 {
+    return "{\"type\":\"org.matrix.msc3381.poll.response\",\"event_id\":\"" ++ id ++ "\",\"sender\":\"@" ++ user ++ ":example.org\",\"origin_server_ts\":" ++ sent ++
+        ",\"content\":{\"m.relates_to\":{\"rel_type\":\"m.reference\",\"event_id\":\"$first\"},\"org.matrix.msc3381.poll.response\":{\"answers\":[" ++ answers ++ "]}}}";
+}
+
+fn notePoll(ctx: *bot.Context, result: bot.PollResult) !void {
+    try Transcript.add(ctx, "{s} {s} voters={d} closed={}", .{ ctx.event_id.?, result.question, result.voters, result.is_closed });
+    for (result.answers) |answer| try Transcript.add(ctx, "{s}={d}", .{ answer.id, answer.votes });
+    for (result.winners) |answer| try Transcript.add(ctx, "winner {s}", .{answer.text});
+}
+
+/// Runs a poll of 300 ms in a room that is quiet after `votes`.
+fn expectPoll(comptime votes: []const u8, expected: []const u8, closing: []const u8) !void {
+    var home: Homeserver = .{
+        .batches = &.{ joined("s1", create("11")), joined("s2", text("$1", "x")), joined("s3", poll_started ++ votes) },
+        .send_errors = &.{sent_answer},
+        .quiet_until = 2,
+    };
+    defer home.deinit();
+    var seen: Transcript = .{};
+    defer seen.deinit();
+    const started = std.Io.Clock.awake.now(io);
+    try runAll(&home, options(.{ .message = askLunch, .poll_ended = notePoll }, &seen));
+    const took = started.durationTo(std.Io.Clock.awake.now(io)).toMilliseconds();
+    try std.testing.expect(took >= 300 and took < 10_000);
+    try std.testing.expectEqualStrings(expected, seen.lines.items);
+    try std.testing.expectEqual(2, home.sends);
+    const end = home.sent.items[std.mem.findScalar(u8, home.sent.items, '\n').? + 1 ..];
+    try std.testing.expect(std.mem.find(u8, end, "/send/org.matrix.msc3381.poll.end/") != null);
+    try std.testing.expect(std.mem.find(u8, end, "\"event_id\":\"$first\"") != null);
+    try std.testing.expect(std.mem.find(u8, end, closing) != null);
+}
+
+test "a poll ends at its deadline in a quiet room and reports the winner" {
+    try expectPoll("," ++ vote("$a", "alice", "1001", "\"s\"") ++ "," ++ vote("$b", "bob", "1002", "\"s\"") ++ "," ++ vote("$c", "carol", "1003", "\"p\""),
+        \\$first Lunch? voters=3 closed=true
+        \\p=1
+        \\s=2
+        \\winner Soup
+        \\
+    , "Top answer: Soup");
+}
+
+test "a poll reports every winner of a tie, and none without votes" {
+    try expectPoll("," ++ vote("$a", "alice", "1001", "\"s\"") ++ "," ++ vote("$b", "bob", "1002", "\"p\""),
+        \\$first Lunch? voters=2 closed=true
+        \\p=1
+        \\s=1
+        \\winner Pizza
+        \\winner Soup
+        \\
+    , "Top answers: Pizza, Soup");
+    try expectPoll("",
+        \\$first Lunch? voters=0 closed=true
+        \\p=0
+        \\s=0
+        \\
+    , "No votes.");
+}
+
+const one_pizza =
+    \\$first Lunch? voters=1 closed=true
+    \\p=1
+    \\s=0
+    \\winner Pizza
+    \\
+;
+
+test "the last vote of a user counts, also in another order and if it is malformed" {
+    const changed = comptime "," ++ vote("$b", "alice", "1002", "\"p\"") ++ "," ++ vote("$a", "alice", "1001", "\"s\"");
+    // A vote for an unknown answer or for none replaces the one of bob.
+    const spoiled = comptime "," ++ vote("$c", "bob", "1003", "\"s\"") ++ "," ++ vote("$d", "bob", "1004", "\"other\"") ++
+        "," ++ vote("$e", "carol", "1005", "\"s\"") ++ "," ++ vote("$f", "carol", "1006", "");
+    try expectPoll(changed ++ spoiled, one_pizza, "Top answer: Pizza");
+}
+
+test "votes sent after the deadline of the server do not count" {
+    // The poll started at 1000 and lasts 300 ms.
+    try expectPoll("," ++ vote("$a", "alice", "1300", "\"p\"") ++ "," ++ vote("$b", "alice", "1301", "\"s\"") ++ "," ++ vote("$c", "bob", "9000", "\"s\""), one_pizza, "Top answer: Pizza");
+}
+
+fn redaction(comptime id: []const u8, comptime outside: []const u8, comptime inside: []const u8) []const u8 {
+    return "{\"type\":\"m.room.redaction\",\"event_id\":\"" ++ id ++ "\",\"sender\":\"@alice:example.org\",\"redacts\":\"" ++ outside ++ "\",\"content\":{\"redacts\":\"" ++ inside ++ "\"}}";
+}
+
+test "a redacted vote gives way to the one before it" {
+    // In room version 11 the server does not check the outer target, so it can be forged.
+    try expectPoll("," ++ vote("$a", "alice", "1001", "\"p\"") ++ "," ++ vote("$b", "alice", "1002", "\"s\"") ++ "," ++ redaction("$r", "$a", "$b"), one_pizza, "Top answer: Pizza");
+}
+
+test "a redacted poll ends without a result" {
+    var home: Homeserver = .{
+        .batches = &.{ joined("s1", create("11")), joined("s2", text("$1", "x")), joined("s3", poll_started ++ "," ++ redaction("$r", "$x", "$first")) },
+        .send_errors = &.{sent_answer},
+        .stall_at_end = true,
+    };
+    defer home.deinit();
+    var seen: Transcript = .{};
+    defer seen.deinit();
+    try home.start();
+    var future = try io.concurrent(runBot, .{ &home, allocator, options(.{ .message = askLunch, .poll_ended = notePoll }, &seen) });
+    const quiet = home.server.stall_entered.waitTimeout(io, .{ .duration = .{ .raw = .fromSeconds(5), .clock = .awake } });
+    const result = future.cancel(io);
+    try quiet;
+    try std.testing.expectError(error.Canceled, result);
+    // Nothing is left to wait for.
+    try std.testing.expect(std.mem.find(u8, home.server.lastTarget(), "timeout=30000") != null);
+    try std.testing.expectEqualStrings("", seen.lines.items);
+}
+
+test "votes from another room or in plaintext after encryption do not count" {
+    std.testing.log_level = .err;
+    const elsewhere = "\"!other:example.org\":{\"timeline\":{\"events\":[" ++ comptime vote("$a", "alice", "1001", "\"s\"") ++ "]}}";
+    const encryption = "{\"type\":\"m.room.encryption\",\"event_id\":\"$e\",\"sender\":\"@alice:example.org\",\"state_key\":\"\",\"content\":{\"algorithm\":\"m.megolm.v1.aes-sha2\"}}";
+    var home: Homeserver = .{
+        .batches = &.{
+            joined("s1", create("11")),
+            joined("s2", text("$1", "x")),
+            batch("s3", "\"join\":{\"!room:example.org\":{\"timeline\":{\"events\":[" ++ poll_started ++ "," ++ comptime vote("$b", "bob", "1001", "\"p\"") ++ "]}}," ++ elsewhere ++ "}"),
+            joined("s4", encryption ++ "," ++ comptime vote("$c", "carol", "1002", "\"s\"")),
+            joined("s5", text("$2", "wait")),
+            joined("s6", ""),
+        },
+        .send_errors = &.{sent_answer},
+    };
+    defer home.deinit();
+    var seen: Transcript = .{};
+    defer seen.deinit();
+    try runAll(&home, options(.{ .message = askOrWait, .poll_ended = notePoll }, &seen));
+    try std.testing.expectEqualStrings(
+        \\$first Lunch? voters=1 closed=false
+        \\p=1
+        \\s=0
+        \\winner Pizza
+        \\
+    , seen.lines.items);
+    // Only the start: the result must not leak into the encrypted room.
+    try std.testing.expectEqual(1, home.sends);
+}
+
+/// Opens a poll, or for the message `wait` blocks the bot until it is over.
+fn askOrWait(ctx: *bot.Context, value: bot.Message) !void {
+    if (!std.mem.eql(u8, value.body, "wait")) return askLunch(ctx, value);
+    try ctx.io.sleep(.fromMilliseconds(400), .awake);
+}
+
+test "a slow handler does not lose votes that were sent in time" {
+    var home: Homeserver = .{
+        .batches = &.{ joined("s1", create("11")), joined("s2", text("$1", "x")), joined("s3", poll_started ++ "," ++ text("$2", "wait")), joined("s4", comptime vote("$a", "alice", "1300", "\"p\"") ++ "," ++ vote("$b", "bob", "1301", "\"s\"")) },
+        .send_errors = &.{sent_answer},
+    };
+    defer home.deinit();
+    var seen: Transcript = .{};
+    defer seen.deinit();
+    try runAll(&home, options(.{ .message = askOrWait, .poll_ended = notePoll }, &seen));
+    try std.testing.expectEqualStrings(one_pizza, seen.lines.items);
+}
+
+test "the votes that a poll keeps are bounded per user and in number of users" {
+    var arena: std.heap.ArenaAllocator = .init(allocator);
+    defer arena.deinit();
+    var events: std.Io.Writer.Allocating = .init(arena.allocator());
+    try events.writer.writeAll("{\"next_batch\":\"s3\",\"rooms\":{\"join\":{\"!room:example.org\":{\"timeline\":{\"events\":[" ++ poll_started);
+    const ballot =
+        \\,{{"type":"org.matrix.msc3381.poll.response","event_id":"${s}{d}","sender":"@{s}{d}:example.org","origin_server_ts":{d},"content":{{"m.relates_to":{{"rel_type":"m.reference","event_id":"$first"}},"org.matrix.msc3381.poll.response":{{"answers":["p"]}}}}}}
+    ;
+    // Alice votes 9 times and redacts all but the first, which the bot has forgotten by then.
+    for (0..9) |n| try events.writer.print(ballot, .{ "a", n, "alice", 0, 1001 + n });
+    for (1..9) |n| try events.writer.print(
+        \\,{{"type":"m.room.redaction","event_id":"$r{d}","sender":"@alice:example.org","content":{{"redacts":"$a{d}"}}}}
+    , .{ n, n });
+    for (0..bot.max_poll_voters) |n| try events.writer.print(ballot, .{ "b", n, "bob", n, 1100 });
+    try events.writer.writeAll("]}}}}}");
+
+    var home: Homeserver = .{ .batches = &.{ joined("s1", create("11")), joined("s2", text("$1", "x")), events.written() }, .send_errors = &.{sent_answer}, .quiet_until = 2 };
+    defer home.deinit();
+    var seen: Transcript = .{};
+    defer seen.deinit();
+    try runAll(&home, options(.{ .message = struct {
+        fn run(ctx: *bot.Context, _: bot.Message) !void {
+            try ctx.startPoll(ctx.room_id, lunch, 1000);
+        }
+    }.run, .poll_ended = notePoll }, &seen));
+    // Alice still takes one of the places.
+    const count = std.fmt.comptimePrint("{d}", .{bot.max_poll_voters - 1});
+    try std.testing.expectEqualStrings("$first Lunch? voters=" ++ count ++ " closed=true\np=" ++ count ++ "\ns=0\nwinner Pizza\n", seen.lines.items);
+}
+
+test "an invalid or excess poll is refused before any request" {
+    var home: Homeserver = .{};
+    defer home.deinit();
+    try runAction(&home, struct {
+        fn act(ctx: *bot.Context) !void {
+            try std.testing.expectError(error.InvalidRequest, ctx.startPoll(ctx.room_id, lunch, 0));
+            try std.testing.expectError(error.InvalidRequest, ctx.startPoll(ctx.room_id, .{ .question = "", .answers = lunch.answers }, 1));
+            for (0..bot.max_open_polls) |_| try ctx.startPoll(ctx.room_id, lunch, std.math.maxInt(u64));
+            try std.testing.expectError(error.TooManyOpen, ctx.startPoll(ctx.room_id, lunch, 1));
+        }
+    }.act);
+    try std.testing.expectEqual(bot.max_open_polls, home.sends);
+}
+
+test "a poll is not started in an encrypted room or one that the bot is not in" {
+    var home: Homeserver = .{ .encrypted = true };
+    defer home.deinit();
+    try runAction(&home, struct {
+        fn act(ctx: *bot.Context) !void {
+            try std.testing.expectError(error.EncryptedRoom, ctx.startPoll(ctx.room_id, lunch, 1));
+            try std.testing.expectError(error.NotJoined, ctx.startPoll("!other:example.org", lunch, 1));
+        }
+    }.act);
+    try std.testing.expectEqual(0, home.sends);
+}
+
+fn reactionTo(comptime target: []const u8, comptime id: []const u8, comptime user: []const u8, comptime sent: []const u8, comptime key: []const u8) []const u8 {
+    return "{\"type\":\"m.reaction\",\"event_id\":\"" ++ id ++ "\",\"sender\":\"@" ++ user ++ ":example.org\",\"origin_server_ts\":" ++ sent ++
+        ",\"content\":{\"m.relates_to\":{\"rel_type\":\"m.annotation\",\"event_id\":\"" ++ target ++ "\",\"key\":\"" ++ key ++ "\"}}}";
+}
+
+fn noteChoice(ctx: *bot.Context, choice: bot.Choice) !void {
+    try Transcript.add(ctx, "choice {s} {d} {s} by {s}", .{ choice.target, choice.index, choice.key, ctx.sender });
+}
+
+/// Offers `yes` and `no` on the message for 300 ms, to `user` or to everyone.
+fn offerTo(comptime user: ?[]const u8) fn (*bot.Context, bot.Message) anyerror!void {
+    return struct {
+        fn run(ctx: *bot.Context, value: bot.Message) !void {
+            if (std.mem.eql(u8, value.body, "wait")) return ctx.io.sleep(.fromMilliseconds(400), .awake);
+            try ctx.offerChoices(ctx.room_id, ctx.event_id.?, .{ .keys = &.{ "yes", "no" }, .user = user, .duration_ms = 300 });
+        }
+    }.run;
+}
+
+/// `events` arrive while the menu on `$1` is open.
+fn expectChoice(comptime user: ?[]const u8, comptime events: []const u8, own_events: bool, expected: []const u8) !void {
+    var home: Homeserver = .{ .batches = &.{ joined("s1", create("11")), joined("s2", text("$1", "x")), joined("s3", events) } };
+    defer home.deinit();
+    var seen: Transcript = .{};
+    defer seen.deinit();
+    var config = options(.{ .message = offerTo(user), .choice = noteChoice, .reaction = Transcript.reaction }, &seen);
+    config.own_events = own_events;
+    try runAll(&home, config);
+    try std.testing.expectEqualStrings(expected, seen.lines.items);
+    try expectSent(&home, room_path ++
+        \\/send/m.reaction {"m.relates_to":{"rel_type":"m.annotation","event_id":"$1","key":"yes"}}
+        \\
+    ++ room_path ++
+        \\/send/m.reaction {"m.relates_to":{"rel_type":"m.annotation","event_id":"$1","key":"no"}}
+        \\
+    );
+}
+
+test "the first choice from a menu reaches its handler once" {
+    try expectChoice(null, comptime reactionTo("$1", "$a", "bot", "1000", "yes") ++ "," ++ reactionTo("$1", "$b", "alice", "1001", "other") ++ "," ++
+        reactionTo("$2", "$c", "alice", "1001", "no") ++ "," ++ reactionTo("$1", "$d", "alice", "1002", "no") ++ "," ++ reactionTo("$1", "$e", "bob", "1003", "yes"), true,
+        \\reaction @bot:example.org yes $1
+        \\reaction @alice:example.org other $1
+        \\reaction @alice:example.org no $2
+        \\choice $1 1 no by @alice:example.org
+        \\reaction @bob:example.org yes $1
+        \\
+    );
+}
+
+test "only the named user can choose from a restricted menu" {
+    try expectChoice("@alice:example.org", comptime reactionTo("$1", "$a", "bob", "1001", "yes") ++ "," ++ reactionTo("$1", "$b", "alice", "1002", "yes"), false,
+        \\reaction @bob:example.org yes $1
+        \\choice $1 0 yes by @alice:example.org
+        \\
+    );
+}
+
+test "a choice after the deadline is an ordinary reaction" {
+    // The newest reaction of the bot is from 1000, so by the clocks of the servers the menu closes at 1300.
+    try expectChoice(null, comptime reactionTo("$1", "$a", "bot", "999", "yes") ++ "," ++ reactionTo("$1", "$b", "bot", "1000", "no") ++ "," ++
+        reactionTo("$1", "$c", "alice", "1301", "yes") ++ "," ++ reactionTo("$1", "$d", "bob", "1300", "no"), false,
+        \\reaction @alice:example.org yes $1
+        \\choice $1 1 no by @bob:example.org
+        \\
+    );
+
+    // Closed by the bot, whatever time the reaction claims. The one in the first sync after the deadline still counts.
+    inline for (.{ .{ "", comptime reactionTo("$1", "$c", "alice", "1", "yes"), "reaction @alice:example.org yes $1\n" }, .{ comptime reactionTo("$1", "$c", "alice", "1", "yes"), "", "choice $1 0 yes by @alice:example.org\n" } }) |case| {
+        var home: Homeserver = .{ .batches = &.{ joined("s1", create("11")), joined("s2", text("$1", "x")), joined("s3", text("$2", "wait")), joined("s4", case[0]), joined("s5", case[1]) } };
+        defer home.deinit();
+        var seen: Transcript = .{};
+        defer seen.deinit();
+        try runAll(&home, options(.{ .message = offerTo(null), .choice = noteChoice, .reaction = Transcript.reaction }, &seen));
+        try std.testing.expectEqualStrings(case[2], seen.lines.items);
+    }
+}
+
+test "a redaction of the message closes its menu, and one of a reaction does not" {
+    const choice = comptime reactionTo("$1", "$b", "alice", "1002", "yes");
+    try expectChoice(null, comptime redaction("$r", "$1", "$a") ++ "," ++ choice, false, "choice $1 0 yes by @alice:example.org\n");
+    try expectChoice(null, comptime redaction("$r", "$a", "$1") ++ "," ++ choice, false, "reaction @alice:example.org yes $1\n");
+}
+
+test "a choice in another room or in plaintext after encryption does not count" {
+    const choice = comptime reactionTo("$1", "$b", "alice", "1002", "yes");
+    const encryption = "{\"type\":\"m.room.encryption\",\"event_id\":\"$e\",\"sender\":\"@alice:example.org\",\"state_key\":\"\",\"content\":{\"algorithm\":\"m.megolm.v1.aes-sha2\"}}";
+    inline for (.{ "\"!other:example.org\":{\"timeline\":{\"events\":[" ++ choice ++ "]}}", "\"!room:example.org\":{\"timeline\":{\"events\":[" ++ encryption ++ "," ++ choice ++ "]}}" }) |room| {
+        var home: Homeserver = .{ .batches = &.{ joined("s1", create("11")), joined("s2", text("$1", "x")), batch("s3", "\"join\":{" ++ room ++ "}") } };
+        defer home.deinit();
+        var seen: Transcript = .{};
+        defer seen.deinit();
+        try runAll(&home, options(.{ .message = offerTo(null), .choice = noteChoice, .reaction = Transcript.reaction }, &seen));
+        try std.testing.expectEqualStrings("reaction @alice:example.org yes $1\n", seen.lines.items);
+    }
+}
+
+test "an invalid menu is refused before any request, and one that cannot be completed is not open" {
+    var home: Homeserver = .{
+        .batches = &.{ joined("s1", create("11")), joined("s2", text("$1", "x")), joined("s3", comptime reactionTo("$1", "$b", "alice", "1002", "yes")) },
+        .send_errors = &.{ sent_answer, forbidden_answer },
+    };
+    defer home.deinit();
+    var seen: Transcript = .{};
+    defer seen.deinit();
+    try runAll(&home, options(.{ .message = struct {
+        fn run(ctx: *bot.Context, _: bot.Message) !void {
+            const keys: [bot.max_choices + 1][]const u8 = @splat("x");
+            for ([_]bot.Choices{
+                .{ .keys = &.{}, .duration_ms = 1 },
+                .{ .keys = &keys, .duration_ms = 1 },
+                .{ .keys = &.{ "yes", "yes" }, .duration_ms = 1 },
+                .{ .keys = &.{""}, .duration_ms = 1 },
+                .{ .keys = &.{"\xff"}, .duration_ms = 1 },
+                .{ .keys = &.{&@as([bot.max_reaction_key_len + 1]u8, @splat('x'))}, .duration_ms = 1 },
+                .{ .keys = &.{"yes"}, .duration_ms = 0 },
+                .{ .keys = &.{"yes"}, .duration_ms = 1, .user = "alice" },
+            }) |bad| try std.testing.expectError(error.InvalidRequest, ctx.offerChoices(ctx.room_id, ctx.event_id.?, bad));
+            try std.testing.expectError(error.InvalidRequest, ctx.offerChoices(ctx.room_id, "x", .{ .keys = &.{"yes"}, .duration_ms = 1 }));
+            try std.testing.expectEqual(0, ctx.actions);
+            try std.testing.expectError(error.RequestFailed, ctx.offerChoices(ctx.room_id, ctx.event_id.?, .{ .keys = &.{ "yes", "no" }, .duration_ms = 60_000 }));
+            ctx.userData(Transcript).entered.set(ctx.io);
+        }
+    }.run, .choice = noteChoice, .reaction = Transcript.reaction }, &seen));
+    try std.testing.expect(seen.entered.isSet());
+    try std.testing.expectEqualStrings("reaction @alice:example.org yes $1\n", seen.lines.items);
+}
+
+fn announceResult(ctx: *bot.Context, result: bot.PollResult) !void {
+    try notePoll(ctx, result);
+    try ctx.reply("done");
+    try ctx.send(ctx.room_id, .{ .body = "thanks" });
+}
+
+/// The target of each `PUT`, which ends in the transaction ID.
+fn targetsAlloc(home: *const Homeserver) ![]const u8 {
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(allocator);
+    var lines = std.mem.tokenizeScalar(u8, home.sent.items, '\n');
+    while (lines.next()) |line| try out.print(allocator, "{s}\n", .{std.mem.cutScalar(u8, line, ' ').?[0]});
+    return out.toOwnedSlice(allocator);
+}
+
+test "the end of a poll is repeated like any send, and every action keeps its own transaction ID" {
+    var runs: [2][]const u8 = undefined;
+    for (&runs) |*targets| {
+        var home: Homeserver = .{
+            .batches = &.{ joined("s1", create("11")), joined("s2", text("$1", "x")), joined("s3", poll_started) },
+            .send_errors = &.{ sent_answer, sent_answer },
+            .quiet_until = 5,
+        };
+        defer home.deinit();
+        var seen: Transcript = .{};
+        defer seen.deinit();
+        var config = options(.{
+            .message = askLunch,
+            .poll_ended = announceResult,
+            .event = struct {
+                // Also runs for the start event itself.
+                fn run(ctx: *bot.Context, value: matrix.Event) !void {
+                    if (value.content != .message) try ctx.send(ctx.room_id, .{ .body = "seen" });
+                }
+            }.run,
+        }, &seen);
+        config.own_events = true;
+        try runAll(&home, config);
+        try expectSent(&home, room_path ++
+            \\/send/org.matrix.msc3381.poll.start {"org.matrix.msc1767.text":"Lunch?\n1. Pizza\n2. Soup","org.matrix.msc3381.poll.start":{"kind":"org.matrix.msc3381.poll.disclosed","max_selections":1,"question":{"org.matrix.msc1767.text":"Lunch?"},"answers":[{"id":"p","org.matrix.msc1767.text":"Pizza"},{"id":"s","org.matrix.msc1767.text":"Soup"}]}}
+            \\
+        ++ room_path ++
+            \\/send/m.room.message {"msgtype":"m.text","body":"seen","m.mentions":{}}
+            \\
+        ++ room_path ++
+            \\/send/org.matrix.msc3381.poll.end {"m.relates_to":{"rel_type":"m.reference","event_id":"$first"},"org.matrix.msc1767.text":"The poll has closed. No votes.","org.matrix.msc3381.poll.end":{}}
+            \\
+        ++ room_path ++
+            \\/send/m.room.message {"msgtype":"m.notice","body":"done","m.mentions":{},"m.relates_to":{"m.in_reply_to":{"event_id":"$first"}}}
+            \\
+        ++ room_path ++
+            \\/send/m.room.message {"msgtype":"m.text","body":"thanks","m.mentions":{}}
+            \\
+        );
+        targets.* = try targetsAlloc(&home);
+    }
+    defer for (runs) |run| allocator.free(run);
+    try std.testing.expectEqualStrings(runs[0], runs[1]);
+
+    // The server refuses the first attempt to end the poll.
+    inline for (.{ .{ "HTTP/1.1 502 Bad Gateway\r\nRetry-After: 0\r\nContent-Length: 0\r\n\r\n", 3, "true" }, .{ forbidden_answer, 2, "false" } }) |case| {
+        var home: Homeserver = .{
+            .batches = &.{ joined("s1", create("11")), joined("s2", text("$1", "x")), joined("s3", poll_started) },
+            .send_errors = &.{ sent_answer, case[0] },
+            .quiet_until = case[1],
+        };
+        defer home.deinit();
+        var seen: Transcript = .{};
+        defer seen.deinit();
+        try runAll(&home, options(.{ .message = askLunch, .poll_ended = notePoll }, &seen));
+        try std.testing.expectEqualStrings("$first Lunch? voters=0 closed=" ++ case[2] ++ "\np=0\ns=0\n", seen.lines.items);
+        try std.testing.expectEqual(case[1], home.sends);
+        var lines = std.mem.tokenizeScalar(u8, home.sent.items, '\n');
+        _ = lines.next();
+        const end = lines.next().?;
+        while (lines.next()) |again| try std.testing.expectEqualStrings(end, again);
+    }
+}
+
+test "an answer to a choice never shares its transaction ID with one to an ordinary reaction" {
+    // After a restart without the menu, the event of an interrupted `choice` handler goes to `reaction`.
+    const Answer = struct {
+        fn choice(ctx: *bot.Context, _: bot.Choice) !void {
+            try ctx.reply("chosen");
+        }
+        fn reaction(ctx: *bot.Context, _: bot.Reaction) !void {
+            try ctx.reply("other");
+        }
+        fn offer(ctx: *bot.Context, _: bot.Message) !void {
+            try ctx.offerChoices(ctx.room_id, ctx.event_id.?, .{ .keys = &.{"yes"}, .duration_ms = 60_000 });
+        }
+    };
+    var ids: std.ArrayList(u8) = .empty;
+    defer ids.deinit(allocator);
+    for ([_]bot.Handlers{ .{ .message = Answer.offer, .choice = Answer.choice }, .{ .reaction = Answer.reaction } }) |handlers| {
+        var home: Homeserver = .{ .batches = &.{ joined("s1", create("11")), joined("s2", text("$1", "x")), joined("s3", comptime reactionTo("$1", "$b", "alice", "1002", "yes")) } };
+        defer home.deinit();
+        try runAll(&home, options(handlers, null));
+        const last = home.sent.items[std.mem.find(u8, home.sent.items, "/send/m.room.message/").?..];
+        try std.testing.expect(std.mem.find(u8, last, "\"m.in_reply_to\":{\"event_id\":\"$1\"}") != null);
+        const id = std.mem.cutScalar(u8, last, ' ').?[0];
+        try std.testing.expect(std.mem.find(u8, ids.items, id) == null);
+        try ids.appendSlice(allocator, id);
+    }
+}
+
+test "cancellation at the end of a poll still delivers its result" {
+    var home: Homeserver = .{
+        .batches = &.{ joined("s1", create("11")), joined("s2", text("$1", "x")), joined("s3", poll_started) },
+        .send_errors = &.{sent_answer},
+        .quiet_until = 3,
+    };
+    defer home.deinit();
+    var seen: Transcript = .{};
+    defer seen.deinit();
+    try home.start();
+    try expectPromptStop(&home, options(.{ .message = askLunch, .poll_ended = struct {
+        fn run(ctx: *bot.Context, result: bot.PollResult) !void {
+            ctx.userData(Transcript).entered.set(ctx.io);
+            try ctx.io.sleep(.fromMilliseconds(300), .awake);
+            try announceResult(ctx, result);
+        }
+    }.run }, &seen), &seen.entered);
+    try std.testing.expectEqualStrings("$first Lunch? voters=0 closed=true\np=0\ns=0\n", seen.lines.items);
+    try std.testing.expectEqual(4, home.sends);
+}
+
+test "polls and menus clean up after every allocation failure" {
+    std.testing.log_level = .err;
+    var home: Homeserver = .{
+        .batches = &.{
+            joined("s1", create("11")),
+            joined("s2", text("$1", "x")),
+            joined("s3", poll_started ++ "," ++ comptime vote("$a", "alice", "1000", "\"s\"") ++ "," ++ vote("$b", "alice", "1000", "\"p\"") ++ "," ++ vote("$c", "bob", "1000", "\"s\"") ++ "," ++ redaction("$r", "$x", "$b") ++ "," ++ reactionTo("$1", "$d", "alice", "1000", "yes") ++ "," ++ text("$2", "wait")),
+            joined("s4", ""),
+        },
+        .send_errors = &.{sent_answer},
+    };
+    defer home.deinit();
+    try home.start();
+    var seen: Transcript = .{};
+    defer seen.deinit();
+    const config = options(.{ .message = struct {
+        fn run(ctx: *bot.Context, value: bot.Message) !void {
+            if (std.mem.eql(u8, value.body, "wait")) return ctx.io.sleep(.fromMilliseconds(5), .awake);
+            try ctx.startPoll(ctx.room_id, lunch, 1);
+            try ctx.offerChoices(ctx.room_id, ctx.event_id.?, .{ .keys = &.{ "yes", "no" }, .user = ctx.sender, .duration_ms = 60_000 });
+        }
+    }.run, .choice = noteChoice, .poll_ended = announceResult }, &seen);
+    var fail_index: usize = 0;
+    while (true) : (fail_index += 1) {
+        home.sends = 0;
+        seen.lines.clearRetainingCapacity();
+        var failing = std.testing.FailingAllocator.init(allocator, .{ .fail_index = fail_index, .resize_fail_index = 0 });
+        const result = runBot(&home, failing.allocator(), config);
+        try std.testing.expectEqual(failing.allocated_bytes, failing.freed_bytes);
+        if (failing.has_induced_failure) continue;
+        try std.testing.expectError(error.Unauthorized, result);
+        break;
+    }
+    try std.testing.expect(fail_index > 0);
+    try std.testing.expectEqualStrings("choice $1 0 yes by @alice:example.org\n$first Lunch? voters=2 closed=true\np=0\ns=2\nwinner Soup\n", seen.lines.items);
+}
+
+test "late votes cannot evict a timely vote from the bounded history" {
+    const late = comptime blk: {
+        var events: []const u8 = "";
+        for (0..8) |i| events = events ++ "," ++ vote(std.fmt.comptimePrint("$late{d}", .{i}), "alice", "1301", "\"s\"");
+        break :blk events;
+    };
+    try expectPoll("," ++ vote("$z", "alice", "1300", "\"p\"") ++ late, one_pizza, "Top answer: Pizza");
+}
+
+test "equal timestamps use the event ID even when vote history fills" {
+    const earlier = comptime blk: {
+        var events: []const u8 = "";
+        for (0..8) |i| events = events ++ "," ++ vote(std.fmt.comptimePrint("$a{d}", .{i}), "alice", "1001", "\"s\"");
+        break :blk events;
+    };
+    try expectPoll("," ++ vote("$z", "alice", "1001", "\"p\"") ++ earlier, one_pizza, "Top answer: Pizza");
+}
+
+test "an unrelated bot reaction cannot extend the menu deadline" {
+    try expectChoice(null, comptime reactionTo("$1", "$a", "bot", "1000", "yes") ++ "," ++ reactionTo("$1", "$b", "bot", "1200", "other") ++ "," ++ reactionTo("$1", "$c", "alice", "1301", "yes"), false, "reaction @alice:example.org yes $1\n");
 }
