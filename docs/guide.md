@@ -278,6 +278,48 @@ The builders pass HTML through unchanged. Use `text.message(.notice)` of a [`For
 
 Edit only your own messages, and always pass the ID of the original event. `previous_mentions` holds the mentions of the version you replace, so that only new ones notify.
 
+## Polls
+
+`matrix.polls` builds the events of a poll and counts its votes. Send the content like that of any other event, with `matrix_crypto.Client.sendEncryptedEvent` in an encrypted room:
+
+```zig
+const polls = matrix.polls;
+const content = try polls.startContentAlloc(allocator, .{
+    .question = "Which day?",
+    .answers = &.{ .{ .id = "sat", .text = "Saturday" }, .{ .id = "sun", .text = "Sunday" } },
+});
+defer allocator.free(content);
+const transaction_id = matrix.send.newTransactionId(io);
+var outcome = try client.sendEvent(allocator, .{
+    .room_id = room_id,
+    .transaction_id = &transaction_id,
+    .event_type = polls.eventType(.start, .unstable),
+    .content_json = content,
+}, .{});
+defer outcome.deinit(allocator);
+```
+
+Later, count the votes and end the poll with the result. `poll_id` is the ID of the start event:
+
+```zig
+const poll = try polls.count(allocator, events, poll_id, .{}) orelse return; // []const std.json.Value
+const text = try polls.closingTextAlloc(allocator, &poll);
+defer allocator.free(text);
+const end = try polls.endContentAlloc(allocator, .{
+    .event_id = poll_id,
+    .text = text,
+    .results = poll.answers(),
+    .format = poll.format,
+});
+defer allocator.free(end); // Send it as `polls.eventType(.end, poll.format)`.
+```
+
+`count` sees only the events you pass, decrypted if the room is encrypted. Fill gaps in the history first, or votes are missing. The poll borrows from the events. List the users who may redact messages of others in `moderators`, because they can end the poll too.
+
+To vote, send `responseContentAlloc` as `polls.eventType(.response, poll.format)`. A new vote replaces the earlier one of the same user, and an empty one takes it back.
+
+Keep the default `.unstable` format. MSC3381 reserves the stable names for a room version that does not exist yet, and Element Web and Element X send the unstable format.
+
 ## Spaces
 
 `spaces.walk` lists the rooms below a joined Space from local state. `spaces.hierarchy` asks the server, which can also describe rooms you have not joined.

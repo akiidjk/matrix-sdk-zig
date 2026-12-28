@@ -9,6 +9,7 @@ Additions:
 - Add `matrix.FormattedText`, which renders text, bold, code, links, lists and mentions into plain text, escaped HTML and `m.mentions` together, for `matrix.relations.Message` and `matrix.send.TextMessage`.
 - Add `matrix.spaces.addChild` and `removeChild` to change the rooms of a Space.
 - Add `matrix.rooms.setUserLevel` to change the power level of one user and keep all other content of `m.room.power_levels`. It refuses the creators of room version 12.
+- Add `matrix.polls` for the polls of MSC3381: content to start, vote in and end a poll, and `count` to read a poll and its votes from room events. It supports the unstable format, which Element uses, and the proposed stable one.
 - Add `matrix.rtc` for MatrixRTC calls: memberships, slots, transports and LiveKit tokens. Discovery returns the `rtc_foci` of a homeserver, and `matrix.community_events.Create.isCallRoom` recognizes a call room.
 - Add `matrix.openid.requestToken` to prove the identity of the user to another service.
 - Add `matrix.delayed_events` to schedule, restart, cancel and inspect delayed events. For encrypted rooms, add `matrix_crypto.Client.prepareEncryptedDelayedEvent`.
