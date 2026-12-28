@@ -14,16 +14,23 @@ pub fn build(b: *std.Build) void {
     options.addOption([]const u8, "version", @import("build.zig.zon").version);
     const metadata = options.createModule();
     matrix.addImport("package", metadata);
+    const matrix_bot = b.addModule("matrix_bot", .{
+        .root_source_file = b.path("bot/root.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{.{ .name = "matrix", .module = matrix }},
+    });
     const consumer = b.createModule(.{
         .root_source_file = b.path("tests/package.zig"),
         .target = target,
         .optimize = optimize,
         .imports = &.{.{ .name = "matrix", .module = matrix }},
     });
+    consumer.addImport("matrix_bot", matrix_bot);
     consumer.addImport("expected", metadata);
     const check = b.step("check", "Check formatting and compile tests and examples");
     const fmt = b.addFmt(.{
-        .paths = &.{ b.path("src"), b.path("sqlite"), b.path("crypto"), b.path("tests"), b.path("examples"), b.path("bench"), b.path("build.zig"), b.path("build.zig.zon") },
+        .paths = &.{ b.path("src"), b.path("bot"), b.path("sqlite"), b.path("crypto"), b.path("tests"), b.path("examples"), b.path("bench"), b.path("build.zig"), b.path("build.zig.zon") },
         .check = true,
     });
     check.dependOn(&fmt.step);

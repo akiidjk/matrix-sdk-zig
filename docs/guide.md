@@ -4,6 +4,10 @@ How to use each part of the SDK. For installation and a first program, see the [
 
 [Examples](#examples) · [Sync](#sync) · [Storage](#storage) · [Rooms](#rooms) · [Send text](#send-text) · [Encryption](#encryption) · [Media](#media) · [Relations](#relations) · [Spaces](#spaces) · [Room directory](#room-directory) · [Profiles](#profiles) · [Devices](#devices) · [Search, push rules and calls](#search-push-rules-and-calls) · [HTTP retries](#http-retries) · [Protocol](#protocol)
 
+## Bots
+
+The Experimental `matrix_bot` module can be imported but has no runtime yet. [ADR 3](adr/003-bots.md) shows the proposed command API. For a working sync loop today, see [Sync](#sync).
+
 ## Examples
 
 Compile all examples or run them individually:

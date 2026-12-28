@@ -4,6 +4,7 @@
 
 | Capability | SDK | Evidence or limitation |
 | --- | --- | --- |
+| [Bot module](adr/003-bots.md) | Experimental | Import only. No handlers or runtime yet. |
 | Module import and version | Stable | Offline consumer test |
 | Identifiers, event envelopes and Matrix errors | Stable | Offline fixtures and a local Synapse 401 `M_MISSING_TOKEN` probe |
 | Raw HTTP | Stable | Loopback tests cover GET/POST reuse, single-attempt PUT and DELETE, borrowed POST bodies, JSON content types, validated custom headers and `Authorization` plaintext guards, response limits, redirects (GET only, no custom-header forwarding), deadlines, cancellation and opt-in bounded GET retries. Streaming `getStream`, `postStream` and `putStream` ([tests](../tests/http_stream.zig)) add bounded-chunk downloads/uploads, caller-thread progress callbacks, `Content-Disposition` extraction, non-2xx `error_body` isolation and retry-before-first-byte gating. Zig 0.17.1's `std.compress.flate.Decompress` reads gzip trailer CRC32 and length without verifying them. The local Synapse probe reuses one client for every request. Timed requests require concurrent `std.Io`. IPv6 literals are unsupported. |
@@ -49,6 +50,8 @@
 | Sticky events | Preview | `sticky`, `SyncStore.Room.sticky` and `sticky_duration_ms` of `send.EventMessage` and `matrix_crypto.Client.RoomEvent`. Offline tests cover duplicates, redactions, expiry, conflicts, restarts, rollback and encrypted sends. Not tested with a live homeserver. |
 
 ## Compatibility
+
+**Experimental** excludes the new `matrix_bot` module name and API from SemVer until explicit promotion after use by a real bot. Stable and Preview retain the same guarantees.
 
 The public API of `matrix`, `matrix_sqlite` and `matrix_crypto` follows SemVer from 1.0:
 
