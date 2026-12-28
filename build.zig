@@ -103,6 +103,17 @@ pub fn build(b: *std.Build) void {
         test_step.dependOn(&run_store_tests.step);
         test_sqlite.dependOn(&run_store_tests.step);
 
+        const recovery_tests = b.addTest(.{ .use_llvm = use_llvm, .root_module = b.createModule(.{
+            .root_source_file = b.path("tests/bot_recovery.zig"),
+            .target = target,
+            .optimize = optimize,
+            .imports = &.{ both[0], both[1], .{ .name = "matrix_bot", .module = matrix_bot } },
+        }) });
+        check.dependOn(&recovery_tests.step);
+        const run_recovery_tests = b.addRunArtifact(recovery_tests);
+        test_step.dependOn(&run_recovery_tests.step);
+        b.step("test-bot-recovery", "Run bot tests with a SQLite database").dependOn(&run_recovery_tests.step);
+
         const crash = b.addExecutable(.{ .name = "sqlite-crash", .root_module = b.createModule(.{
             .root_source_file = b.path("tests/sqlite_crash.zig"),
             .target = target,

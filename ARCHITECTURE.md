@@ -66,6 +66,8 @@ A room seen for the first time with a limited timeline and a `prev_batch` gets a
 
 The application fills a gap by requesting pages with `messages.get`, backward from its `to` token to its `from` token, and passing each one to `Store.fillGap`. One transaction saves the events, moves the gap before them and removes it after the last page, so an interrupted recovery continues from the last saved page. Sync events and gaps take positions 2^30 apart, which leaves room to insert recovered events without renumbering. `fillGap` reports an error instead of passing an older event or gap, or accepting a page that ends at the token where it started. Recovered events never change room state or the sync checkpoint.
 
+`matrix_bot.runWithStore` saves each batch before it starts a handler and finishes all saved work before the next sync. `Store.nextBotItem` returns the first gap or event after the saved cursor, so recovered events run before the newer ones, and a start continues at the same place. `Bot.handleEvent` is the only way in for events and one call to `Store.save` commits a batch, which is where decryption and `matrix_crypto.replay.applyUpdate` belong later.
+
 Persist an outbox entry before sending. `Outbox.reconcileChanges` removes local echoes when an accepted timeline event in the same room carries their `unsigned.transaction_id` or matches an event ID already recorded by the send response. A transaction ID also confirms pending and failed entries. SQLite removes these entries in the transaction that saves the timeline and advances the checkpoint. If sync reconciles first, a subsequent attempt to mark that entry sent finds it absent.
 
 ## Relations

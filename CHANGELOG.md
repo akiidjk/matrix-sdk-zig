@@ -4,7 +4,9 @@
 
 Additions:
 
-- Add the Experimental `matrix_bot` module. `run` takes an access token and calls handlers for messages, reactions, removed reactions, member changes, invites and any other event, and `Context.reply` answers with a notice. It keeps its state in memory. Commands, storage and encryption are not implemented yet.
+- Add the Experimental `matrix_bot` module. `run` takes an access token and calls handlers for messages, reactions, removed reactions, member changes, invites and any other event, and `Context.reply` answers with a notice. It keeps its state in memory. Commands and encryption are not implemented yet.
+- Add `matrix_bot.runWithStore`, which keeps the state of a bot in a `matrix_sqlite` database. The bot resumes after a restart or crash, recovers events left out of a limited timeline and skips recovered events older than `Options.max_recovered_age_ms`, 5 minutes by default.
+- Add `startBot`, `nextBotItem`, `finishBotItem` and `markBotPartial` to `matrix_sqlite.Store`, for applications that must handle each saved event, gap and invite once across restarts. `matrix_bot.runWithStore` uses them.
 - Add `replyContentAlloc`, `reactionContentAlloc`, `threadContentAlloc` and `editContentAlloc` to `matrix.relations`. They build event content for `SyncClient.sendEvent` and `matrix_crypto.Client.sendEncryptedEvent`, with optional HTML and mentions.
 - Add `matrix.FormattedText`, which renders text, bold, code, links, lists and mentions into plain text, escaped HTML and `m.mentions` together, for `matrix.relations.Message` and `matrix.send.TextMessage`.
 - Add `matrix.spaces.addChild` and `removeChild` to change the rooms of a Space.
@@ -22,7 +24,7 @@ Additions:
 - Add `matrix.devices.exists`, which tells a missing device from an inconclusive answer.
 - Add `matrix.ZeroingAllocator` to parse data that contains secrets.
 - Add `etag` to `matrix.HttpClient.Response` and `StreamResponse`.
-- `matrix_sqlite` upgrades a database to version 5 when it opens it. Earlier SDK versions then refuse the database.
+- `matrix_sqlite` upgrades a database to version 6 when it opens it. Earlier SDK versions then refuse the database.
 
 ## [v1.4.0] - 2026-12-27
 

@@ -158,6 +158,33 @@ const migrations = [_][]const u8{
     \\  UNIQUE (room, event_id)
     \\) STRICT;
     ,
+    // For the `BotItem` functions. Every event up to `cursor`, a position of `timeline`, is finished. The
+    // one at `partial` was marked by `markBotPartial`. `bot_value` and
+    // `bot_schedule` are reserved for the data of bots: values are JSON, polls are values of one
+    // namespace, and `due_at` is in milliseconds of the wall clock.
+    \\CREATE TABLE bot_progress (
+    \\  id INTEGER PRIMARY KEY CHECK (id = 1),
+    \\  cursor INTEGER NOT NULL,
+    \\  partial INTEGER
+    \\) STRICT;
+    \\ALTER TABLE gap ADD COLUMN bot_skipped INTEGER NOT NULL DEFAULT 0;
+    \\CREATE INDEX gap_bot ON gap (position) WHERE bot_skipped = 0;
+    \\ALTER TABLE room ADD COLUMN bot_invited INTEGER NOT NULL DEFAULT 0;
+    \\CREATE TABLE bot_value (
+    \\  namespace BLOB NOT NULL,
+    \\  key BLOB NOT NULL,
+    \\  json BLOB NOT NULL,
+    \\  PRIMARY KEY (namespace, key)
+    \\) STRICT, WITHOUT ROWID;
+    \\CREATE TABLE bot_schedule (
+    \\  namespace BLOB NOT NULL,
+    \\  key BLOB NOT NULL,
+    \\  due_at INTEGER NOT NULL,
+    \\  json BLOB NOT NULL,
+    \\  PRIMARY KEY (namespace, key)
+    \\) STRICT, WITHOUT ROWID;
+    \\CREATE INDEX bot_schedule_due ON bot_schedule (due_at);
+    ,
 };
 
 /// Opens or creates the database at `path` for `account`. The content is not encrypted and never
@@ -346,7 +373,7 @@ fn saveRoom(connection: Connection, allocator: std.mem.Allocator, change: SyncSt
     const room = blk: {
         var upsert = try connection.prepare(
             \\INSERT INTO room (room_id, membership) VALUES (?, ?)
-            \\ON CONFLICT DO UPDATE SET membership = excluded.membership RETURNING id
+            \\ON CONFLICT DO UPDATE SET membership = excluded.membership, bot_invited = 0 RETURNING id
         );
         defer upsert.deinit();
         try upsert.bind(&.{ .{ .blob = change.room_id }, .{ .int = @backingInt(membershipCode(change.membership)) } });
@@ -756,6 +783,149 @@ fn positionBefore(connection: Connection, position: i64) Connection.Error!i64 {
     return select.int(0);
 }
 
+/// Work for an application that must handle each saved event once, across restarts. A store has one such
+/// application. Call `startBot` once the first batch is saved. Then, after each `save` and after `load`:
+/// take `nextBotItem`, handle it, and pass it to `finishBotItem`, until there is none. A crash before
+/// `finishBotItem` returns the same item again.
+pub const BotItem = union(enum) {
+    /// Comes before the events after it. `fillGap` replaces it with the new events and the rest of the gap.
+    gap: struct { room: Room, gap: Gap },
+    event: struct {
+        room: Room,
+        /// See `TimelineEvent.position`.
+        position: i64,
+        event: matrix.sync.RawEvent,
+        /// `markBotPartial` was called for it.
+        partial: bool,
+    },
+    /// The stripped member event that invites the account. The room has no other events yet.
+    invite: struct { room: Room, event: matrix.sync.RawEvent },
+
+    /// `key` stands for the room in this file only.
+    pub const Room = struct { key: i64, id: []const u8 };
+};
+
+pub const BotItemError = Connection.Error || error{
+    /// `nextBotItem` does not return this item now, so nothing changed. Call it again.
+    StaleItem,
+};
+
+/// The first call makes everything saved so far history, which `nextBotItem` skips, except for pending
+/// invites. Later calls do nothing. On error nothing changes.
+pub fn startBot(self: *Store) Connection.Error!void {
+    const connection = self.connection;
+    try connection.exec("BEGIN IMMEDIATE");
+    errdefer connection.rollback();
+    // Only positions of events, because the one of a deleted gap can be used again.
+    try connection.exec(
+        \\UPDATE gap SET bot_skipped = 1 WHERE NOT EXISTS (SELECT 1 FROM bot_progress);
+        \\INSERT INTO bot_progress (id, cursor)
+        \\VALUES (1, coalesce((SELECT seq FROM sqlite_sequence WHERE name = 'timeline'), 0)) ON CONFLICT DO NOTHING;
+        \\COMMIT;
+    );
+}
+
+/// The first unfinished item, or null. Gaps and events come in the order of the server, then invites.
+/// Returns nothing before `startBot`. The result is copied into `arena`, which must free all of it at once.
+pub fn nextBotItem(self: *Store, arena: std.mem.Allocator) Connection.Error!?BotItem {
+    const connection = self.connection;
+    var progress = try connection.prepare("SELECT cursor, coalesce(partial, 0) FROM bot_progress");
+    defer progress.deinit();
+    if (!try progress.step()) return null;
+    const cursor = try progress.int(0);
+    const partial = try progress.int(1);
+
+    var gap = try connection.prepare(
+        \\SELECT room, (SELECT room_id FROM room WHERE id = gap.room), position, from_token, to_token
+        \\FROM gap WHERE bot_skipped = 0 ORDER BY position, id LIMIT 1
+    );
+    defer gap.deinit();
+    var event = try connection.prepare(
+        \\SELECT room, (SELECT room_id FROM room WHERE id = timeline.room), id, json
+        \\FROM timeline WHERE id > ? ORDER BY id LIMIT 1
+    );
+    defer event.deinit();
+    try event.bind(&.{.{ .int = cursor }});
+    const has_event = try event.step();
+    if (try gap.step()) {
+        const position = try gap.int(2);
+        if (!has_event or position <= try event.int(2)) return .{ .gap = .{
+            .room = try readBotRoom(arena, gap),
+            .gap = .{
+                .position = position,
+                .from = try arena.dupe(u8, try gap.blob(3)),
+                .to = if (try gap.optionalBlob(4)) |token| try arena.dupe(u8, token) else null,
+            },
+        } };
+    }
+    if (has_event) {
+        const position = try event.int(2);
+        return .{ .event = .{
+            .room = try readBotRoom(arena, event),
+            .position = position,
+            .event = .{ .bytes = try arena.dupe(u8, try event.blob(3)) },
+            .partial = position == partial,
+        } };
+    }
+
+    var invite = try connection.prepare(
+        \\SELECT room.id, room_id, json FROM room JOIN state ON state.room = room.id
+        \\WHERE membership = ? AND bot_invited = 0 AND event_type = ? AND state_key = (SELECT user_id FROM account)
+        \\ORDER BY room.id LIMIT 1
+    );
+    defer invite.deinit();
+    try invite.bind(&.{ .{ .int = @backingInt(MembershipCode.invite) }, .{ .blob = "m.room.member" } });
+    if (!try invite.step()) return null;
+    return .{ .invite = .{ .room = try readBotRoom(arena, invite), .event = .{ .bytes = try arena.dupe(u8, try invite.blob(2)) } } };
+}
+
+fn readBotRoom(arena: std.mem.Allocator, row: Connection.Statement) Connection.Error!BotItem.Room {
+    return .{ .key = try row.int(0), .id = try arena.dupe(u8, try row.blob(1)) };
+}
+
+/// Finishes the item that `nextBotItem` returned last. It never returns, but another invite to the same
+/// room does. A finished gap stays in `gaps`. On error nothing changes.
+pub fn finishBotItem(self: *Store, item: BotItem) BotItemError!void {
+    const connection = self.connection;
+    try connection.exec("BEGIN IMMEDIATE");
+    errdefer connection.rollback();
+    try self.checkBotItem(item);
+    switch (item) {
+        .gap => |it| try runOnce(connection, "UPDATE gap SET bot_skipped = 1 WHERE room = ? AND position = ?", &.{ .{ .int = it.room.key }, .{ .int = it.gap.position } }),
+        .event => |it| try runOnce(connection, "UPDATE bot_progress SET cursor = ?, partial = NULL", &.{.{ .int = it.position }}),
+        .invite => |it| try runOnce(connection, "UPDATE room SET bot_invited = 1 WHERE id = ?", &.{.{ .int = it.room.key }}),
+    }
+    try connection.exec("COMMIT");
+}
+
+/// Sets `partial` of an event that `nextBotItem` returned last, for an application that stops halfway
+/// through it. It stays unfinished. Does nothing to a gap or invite. On error nothing changes.
+pub fn markBotPartial(self: *Store, item: BotItem) BotItemError!void {
+    const connection = self.connection;
+    try connection.exec("BEGIN IMMEDIATE");
+    errdefer connection.rollback();
+    try self.checkBotItem(item);
+    if (item == .event) try runOnce(connection, "UPDATE bot_progress SET partial = ?", &.{.{ .int = item.event.position }});
+    try connection.exec("COMMIT");
+}
+
+/// Compared inside the transaction, so a late call can neither skip work nor bring back finished work.
+fn checkBotItem(self: *Store, item: BotItem) BotItemError!void {
+    // The C allocator, which SQLite uses too, because the callers take none.
+    var arena: std.heap.ArenaAllocator = .init(std.heap.c_allocator);
+    defer arena.deinit();
+    const current = try self.nextBotItem(arena.allocator()) orelse return error.StaleItem;
+    if (std.meta.activeTag(current) != item) return error.StaleItem;
+    const same = switch (item) {
+        .gap => |it| it.room.key == current.gap.room.key and it.gap.position == current.gap.gap.position and
+            std.mem.eql(u8, it.gap.from, current.gap.gap.from) and
+            (if (it.gap.to) |to| current.gap.gap.to != null and std.mem.eql(u8, to, current.gap.gap.to.?) else current.gap.gap.to == null),
+        .event => |it| it.position == current.event.position,
+        .invite => |it| it.room.key == current.invite.room.key and std.mem.eql(u8, it.event.bytes, current.invite.event.bytes),
+    };
+    if (!same) return error.StaleItem;
+}
+
 pub const OutboxEnqueueError = Connection.Error || error{ InvalidMessage, DuplicateTransactionId };
 
 pub const OutboxTransitionError = Connection.Error || error{
@@ -1059,6 +1229,54 @@ test "version 5 adds sticky events, keeps the sync state and refuses a downgrade
     try std.testing.expectEqualStrings("s1", loaded.next_batch.?);
     try std.testing.expectEqual(0, loaded.room("!r").?.sticky.items.len);
     try std.testing.expectError(error.NewerVersion, migrate(store.connection, migrations[0..4]));
+}
+
+test "version 6 adds bot tables, keeps every row and refuses a downgrade" {
+    const allocator = std.testing.allocator;
+    var store: Store = .{ .connection = try Connection.open(":memory:", .{}) };
+    defer store.close();
+    try migrate(store.connection, migrations[0..5]);
+    try bindAccount(store.connection, .{ .user_id = "@a:x", .device_id = "D" });
+    try store.connection.exec("PRAGMA foreign_keys = ON; PRAGMA trusted_schema = OFF"); // As in `open`.
+    try store.connection.exec(
+        \\UPDATE account SET next_batch = CAST('s1' AS BLOB);
+        \\INSERT INTO account_data VALUES (CAST('n' AS BLOB), CAST('{}' AS BLOB));
+        \\INSERT INTO to_device (json) VALUES (CAST('{"n":1}' AS BLOB));
+        \\INSERT INTO room (id, room_id, membership, joined_member_count) VALUES (1, CAST('!r' AS BLOB), 0, 7), (2, CAST('!i' AS BLOB), 1, 0);
+        \\INSERT INTO state VALUES (1, CAST('n' AS BLOB), X'', CAST('{"type":"n","state_key":"","content":{}}' AS BLOB));
+        \\INSERT INTO timeline (id, room, event_id, json, seen) VALUES (1 << 30, 1, CAST('$1' AS BLOB), X'31', 1), (3 << 30, 1, CAST('$2' AS BLOB), X'32', 2);
+        \\INSERT INTO gap (room, position, from_token, to_token) VALUES (1, 2 << 30, CAST('a' AS BLOB), CAST('b' AS BLOB));
+        \\INSERT INTO outbox (transaction_id, room_id, msgtype, body, status) VALUES (CAST('t' AS BLOB), CAST('!r' AS BLOB), 0, CAST('b' AS BLOB), 0);
+        \\INSERT INTO sticky (room, event_id, sender, json, received_at, expires_at) VALUES (1, CAST('$s' AS BLOB), CAST('@b:x' AS BLOB), X'33', 1, 2);
+    );
+    try migrate(store.connection, migrations[0..migrations.len]);
+    try std.testing.expectEqual(6, try queryInt(store.connection, "PRAGMA user_version"));
+
+    var loaded = try store.load(allocator);
+    defer loaded.deinit();
+    try std.testing.expectEqualStrings("s1", loaded.next_batch.?);
+    const room = loaded.room("!r").?;
+    try std.testing.expectEqual(7, room.joined_member_count);
+    try std.testing.expect(room.stateEvent("n", "") != null);
+    try std.testing.expectEqualStrings("3", room.sticky.items[0].event.bytes);
+    try std.testing.expectEqual(1, loaded.account_data.count());
+    try std.testing.expectEqual(.invite, loaded.room("!i").?.membership);
+    var messages = try store.toDevice(allocator);
+    defer messages.deinit();
+    try std.testing.expectEqual(1, messages.items.len);
+    var events = try store.timeline(allocator, "!r", null, 10);
+    defer events.deinit();
+    try std.testing.expectEqualDeep(@as([]const TimelineEvent, &.{
+        .{ .position = 3 << 30, .event_id = "$2", .event = .{ .bytes = "2" } },
+        .{ .position = 1 << 30, .event_id = "$1", .event = .{ .bytes = "1" } },
+    }), events.items);
+    var gap_list = try store.gaps(allocator, "!r");
+    defer gap_list.deinit();
+    try std.testing.expectEqualDeep(@as([]const Gap, &.{.{ .position = 2 << 30, .from = "a", .to = "b" }}), gap_list.items);
+    var entries = try store.outbox(allocator);
+    defer entries.deinit();
+    try std.testing.expectEqualStrings("t", entries.items[0].transaction_id);
+    try std.testing.expectError(error.NewerVersion, migrate(store.connection, migrations[0..5]));
 }
 
 test "version 3 makes room in every gap and keeps the order" {

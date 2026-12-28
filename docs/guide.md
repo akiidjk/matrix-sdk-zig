@@ -33,7 +33,29 @@ The bot ignores its own events, notices and edits unless `own_events`, `notices`
 
 `run` waits and tries again when the network or the server fails. It returns when the server rejects the token or refuses a request for good. To stop it, start it with `io.concurrent` and cancel the future: `run` then returns `error.Canceled`, after an active handler has finished.
 
-The last argument is reserved for the commands of [ADR 3](adr/003-bots.md), which are not implemented yet. State is kept in memory only, so events sent while the bot is stopped are lost.
+The last argument is reserved for the commands of [ADR 3](adr/003-bots.md), which are not implemented yet. `run` keeps its state in memory only, so events sent while the bot is stopped are lost.
+
+To recover them, keep the state in a [SQLite database](#storage). Enable the `sqlite` build option, import `matrix_bot` and `matrix_sqlite`, and replace `run`:
+
+```zig
+try bot.runWithStore(allocator, io, .{
+    .base_url = url,
+    .access_token = token,
+    .handlers = .{ .message = echo },
+    .max_recovered_age_ms = 10 * 60 * 1000,
+}, .{}, matrix_sqlite.Store, "bot.db");
+```
+
+- The first run skips the history, like `run`. Later runs resume from the last saved sync, handle what is left of it and then continue.
+- When the server leaves events out of a sync, the bot fetches them and handles them in order before the newer ones. It goes back at most to its own join.
+- Recovered events older than `max_recovered_age_ms` are skipped, 5 minutes by default, so that the bot does not answer old commands. This applies to what a run finds in the database, to the first sync after a start or a failed request, and to rooms with missing events. Other live events have no age limit. The time comes from the server of the sender and can be wrong. Null recovers everything.
+- The bot records completion after the handlers return, even if a handler returned an error. A crash before that write can repeat the event, including handlers that already returned (at-least-once delivery within the age limit). A repeated `reply` reuses its transaction ID when the handler sends the same actions in the same order. Make other effects safe to repeat.
+- The bot logs a warning and skips a gap if the server refuses access, omits the pagination token, stops making progress or repeatedly returns invalid responses or server errors. Rate limits and network outages can delay recovery for longer.
+- `reaction_removed` still knows only the reactions of the current run.
+
+If the database fails, `runWithStore` returns `error.StorageFailed` and the log has the reason. The next start continues from the last saved state. A database belongs to one user and device, so a new login needs a new file or the same device ID. Only one bot may use it at a time.
+
+The database is **not encrypted**. It contains the messages of all unencrypted rooms of the bot and is never pruned. It never contains the access token. Keep it in a directory that only the user of the bot can access, on an encrypted disk if needed.
 
 ## Examples
 
