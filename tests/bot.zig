@@ -2492,3 +2492,125 @@ test "equal timestamps use the event ID even when vote history fills" {
 test "an unrelated bot reaction cannot extend the menu deadline" {
     try expectChoice(null, comptime reactionTo("$1", "$a", "bot", "1000", "yes") ++ "," ++ reactionTo("$1", "$b", "bot", "1200", "other") ++ "," ++ reactionTo("$1", "$c", "alice", "1301", "yes"), false, "reaction @alice:example.org yes $1\n");
 }
+
+const Score = struct { points: u32 = 0, last: []const u8 = "" };
+
+fn countPoint(ctx: *bot.Context, value: bot.Message) !void {
+    const scores = ctx.data("scores");
+    const before = try scores.get(Score, ctx.sender) orelse Score{};
+    try scores.put(ctx.sender, Score{ .points = before.points + 1, .last = value.body });
+    // The earlier value lasts until the handler returns, even though the write replaced it.
+    try Transcript.add(ctx, "{d} after \"{s}\"", .{ before.points, before.last });
+}
+
+fn showScore(ctx: *bot.Context, _: struct {}) !void {
+    const score = try ctx.data("scores").get(Score, ctx.sender) orelse return Transcript.add(ctx, "no score", .{});
+    try Transcript.add(ctx, "score {d} {s}", .{ score.points, score.last });
+}
+
+fn resetScore(ctx: *bot.Context, _: struct {}) !void {
+    try ctx.data("scores").delete(ctx.sender);
+    try ctx.data("scores").delete(ctx.sender); // Nothing is left, which is fine.
+}
+
+test "bot data written by a handler lasts across events and is shared with commands" {
+    std.testing.log_level = .err;
+    var home: Homeserver = .{ .batches = &.{
+        joined("s1", ""),
+        joined("s2", text("$1", "!score") ++ "," ++ text("$2", "one") ++ "," ++ text("$3", "two")),
+        joined("s3", text("$4", "!score") ++ "," ++ text("$5", "!reset") ++ "," ++ text("$6", "!score")),
+    } };
+    defer home.deinit();
+    try home.start();
+    var seen: Transcript = .{};
+    defer seen.deinit();
+    const commands = .{ .score = .{ .run = showScore }, .reset = .{ .run = resetScore } };
+    try std.testing.expectError(error.Unauthorized, runTable(&home, allocator, options(.{ .message = countPoint }, &seen), commands));
+    try std.testing.expectEqualStrings("no score\n0 after \"\"\n1 after \"one\"\nscore 2 two\nno score\n", seen.lines.items);
+}
+
+fn separateData(ctx: *bot.Context) !void {
+    // Pairs that a plain concatenation would mix up, and names that the SDK or SQL could use.
+    const pairs = [_][2][]const u8{ .{ "ab", "c" }, .{ "a", "bc" }, .{ "", "abc" }, .{ "abc", "" }, .{ "a\x00", "b" }, .{ "a", "\x00b" }, .{ "invite", "!room:example.org" }, .{ "app:a", "bc" }, .{ "';--", "\xff" } };
+    for (pairs, 0..) |pair, index| try ctx.data(pair[0]).put(pair[1], index);
+    for (pairs, 0..) |pair, index| try std.testing.expectEqual(index, try ctx.data(pair[0]).get(usize, pair[1]));
+    try ctx.data("ab").delete("c");
+    try std.testing.expectEqual(null, try ctx.data("ab").get(usize, "c"));
+    for (pairs[1..], 1..) |pair, index| try std.testing.expectEqual(index, try ctx.data(pair[0]).get(usize, pair[1]));
+}
+
+test "bot data keeps every namespace and key apart" {
+    var home: Homeserver = .{};
+    defer home.deinit();
+    try runAction(&home, separateData);
+}
+
+fn refuseData(ctx: *bot.Context) !void {
+    const data = ctx.data("values");
+    try data.put("k", "text");
+    // Present, but of another type, unlike a missing one.
+    try std.testing.expectError(error.UnreadableValue, data.get(u32, "k"));
+    try std.testing.expectEqual(null, try data.get(u32, "missing"));
+
+    // Nothing invalid replaces a value.
+    const long = try ctx.allocator.alloc(u8, bot.max_data_value_len);
+    @memset(long, 'x');
+    try std.testing.expectError(error.InvalidRequest, data.put("k", std.math.inf(f64)));
+    try std.testing.expectError(error.InvalidRequest, data.put("k", long)); // The quotes exceed the limit.
+    try std.testing.expectEqualStrings("text", (try data.get([]const u8, "k")).?);
+    try data.put("k", long[2..]);
+    try std.testing.expectEqual(long.len - 2, (try data.get([]const u8, "k")).?.len);
+
+    const key = long[0 .. bot.max_data_key_len + 1];
+    try std.testing.expectError(error.InvalidRequest, data.put(key, 1));
+    try std.testing.expectError(error.InvalidRequest, data.get(u32, key));
+    try std.testing.expectError(error.InvalidRequest, data.delete(key));
+    try std.testing.expectError(error.InvalidRequest, ctx.data(key).put("k", 1));
+    try data.put(key[1..], 1);
+
+    // Bytes that are no text survive, and so does a value of a struct that has other fields now.
+    try data.put("bytes", @as([]const u8, "\xff\x00"));
+    try std.testing.expectEqualStrings("\xff\x00", (try data.get([]const u8, "bytes")).?);
+    try data.put("struct", .{ .points = 3, .removed = true });
+    try std.testing.expectEqualDeep(Score{ .points = 3 }, (try data.get(Score, "struct")).?);
+}
+
+test "bot data tells unreadable from missing and refuses what it cannot keep" {
+    var home: Homeserver = .{};
+    defer home.deinit();
+    try runAction(&home, refuseData);
+}
+
+fn fillData(ctx: *bot.Context, _: bot.Message) !void {
+    const data = ctx.data("values");
+    try data.put("a", Score{ .points = 1, .last = "first" });
+    // A write that fails keeps the earlier value.
+    data.put("a", Score{ .points = 2, .last = "second" }) catch |err| {
+        const kept = try data.get(Score, "a");
+        if (kept.?.points != 1) return error.LostValue;
+        return err;
+    };
+    try data.put("b", 1);
+    try data.delete("b");
+    try Transcript.add(ctx, "{d} {?d}", .{ (try data.get(Score, "a")).?.points, try data.get(u8, "b") });
+}
+
+test "bot data cleans up after every allocation failure" {
+    std.testing.log_level = .err;
+    var home: Homeserver = .{ .batches = &.{ joined("s1", ""), joined("s2", text("$1", "x")) } };
+    defer home.deinit();
+    try home.start();
+    var seen: Transcript = .{};
+    defer seen.deinit();
+    var fail_index: usize = 0;
+    while (true) : (fail_index += 1) {
+        var failing = std.testing.FailingAllocator.init(allocator, .{ .fail_index = fail_index, .resize_fail_index = 0 });
+        const result = runBot(&home, failing.allocator(), options(.{ .message = fillData }, &seen));
+        try std.testing.expectEqual(failing.allocated_bytes, failing.freed_bytes);
+        if (failing.has_induced_failure) continue;
+        try std.testing.expectError(error.Unauthorized, result);
+        break;
+    }
+    try std.testing.expect(fail_index > 0);
+    try std.testing.expectStringEndsWith(seen.lines.items, "2 null\n");
+}

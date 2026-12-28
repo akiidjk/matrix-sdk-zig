@@ -3,10 +3,15 @@ const std = @import("std");
 const matrix = @import("matrix");
 const command_line = @import("commands.zig");
 const OpenPoll = @import("OpenPoll.zig");
+const Values = @import("Values.zig");
 const Member = matrix.community_events.Member;
 const log = std.log.scoped(.matrix_bot);
 
 pub const Rest = command_line.Rest;
+pub const Data = Values.Data;
+pub const DataError = Values.DataError;
+pub const max_data_key_len = Values.max_key_len;
+pub const max_data_value_len = Values.max_value_len;
 
 /// Slices and `user_data` are borrowed until `run` returns.
 pub const Options = struct {
@@ -270,6 +275,19 @@ pub const Context = struct {
     /// `Options.user_data`, which must be a `*T`.
     pub fn userData(self: *const Context, comptime T: type) *T {
         return @ptrCast(@alignCast(self.user_data.?));
+    }
+
+    /// Values of the bot that outlive the handler, as JSON: until `run` returns, or with `runWithStore` across
+    /// restarts, in a database that is **not encrypted**. Never keep tokens, passwords or keys there.
+    ///
+    /// Every room, user and handler shares a namespace, so put the room or user ID into the key, or into the
+    /// namespace, for a value of its own. Any bytes are safe as either one.
+    ///
+    ///     const notes = ctx.data("notes");
+    ///     try notes.put(ctx.room_id, Note{ .text = "tea" });
+    ///     const note: ?Note = try notes.get(Note, ctx.room_id);
+    pub fn data(self: *const Context, namespace: []const u8) Data {
+        return .{ .values = &self.bot.values, .arena = self.allocator, .namespace = namespace };
     }
 
     /// Details of the last action if a request of it failed. Valid until the next action.
@@ -898,7 +916,8 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, options: Options, comptime 
 /// Recovers what arrived while the bot was not running or was left out of a limited timeline, up to
 /// `Options.max_recovered_age_ms`. Each batch is saved before its first handler starts. A finished event
 /// is never handled again, but a crash repeats the event it interrupted, so handlers must tolerate that.
-/// The actions of `Context` that send to the timeline then repeat their transaction IDs, which the server
+/// Values of `Context.data` that the interrupted run wrote are already saved then.
+/// The actions of `Context` that send to the timeline repeat their transaction IDs, which the server
 /// recognizes. The others have none, so a repeated `Context.createRoom` makes another room unless the
 /// request has an alias.
 ///
@@ -931,12 +950,13 @@ fn runAny(allocator: std.mem.Allocator, io: std.Io, options: Options, comptime c
     defer session.deinit(allocator);
     var client = matrix.SyncClient.init(allocator, &http, &session);
     defer client.deinit();
-    var bot: Bot = .{ .allocator = allocator, .io = io, .client = &client, .options = options, .runCommand = Router(commands).runCommand };
+    var bot: Bot = .{ .allocator = allocator, .values = .{ .allocator = allocator }, .io = io, .client = &client, .options = options, .runCommand = Router(commands).runCommand };
     defer bot.deinit();
 
     var db: Store = if (durable) Store.open(io, allocator, path, .{ .user_id = who.user_id, .device_id = who.device_id orelse "" }) catch |err| return storageError(err);
     defer if (durable) db.close();
     if (durable) {
+        bot.values.database = .init(Store, &db);
         client.store = db.load(allocator) catch |err| return storageError(err);
         if (client.store.next_batch != null) {
             db.startBot() catch |err| return storageError(err);
@@ -1098,6 +1118,8 @@ const Bot = struct {
     /// Polls that wait for their deadline.
     polls: std.ArrayList(OpenPoll) = .empty,
     menus: std.ArrayList(Menu) = .empty,
+    /// For `Context.data`.
+    values: Values,
     warned_encrypted: bool = false,
     warned_voters: bool = false,
     /// `handleEvent` was canceled when only the `event` handler was left.
@@ -1167,6 +1189,12 @@ const Bot = struct {
         self.polls.deinit(self.allocator);
         for (self.menus.items) |*menu| menu.arena.deinit();
         self.menus.deinit(self.allocator);
+        self.values.deinit();
+    }
+
+    /// A handler can ignore the error of `Context.data`, and its event must not count as finished then.
+    fn checkValues(self: *const Bot) error{ StorageFailed, OutOfMemory }!void {
+        if (self.values.failure) |err| return err;
     }
 
     fn deadlineAfter(self: *const Bot, duration_ms: u64) std.Io.Timestamp {
@@ -1199,6 +1227,7 @@ const Bot = struct {
             var poll = self.polls.orderedRemove(index);
             defer poll.deinit();
             try self.closePoll(&poll);
+            try self.checkValues();
         }
     }
 
@@ -1402,6 +1431,7 @@ const Bot = struct {
                     try self.handleEvent(it.room.id, it.event, .invite, false);
                 },
             }
+            try self.checkValues();
             db.finishBotItem(item) catch |err| return storageError(err);
         }
     }
@@ -1575,6 +1605,8 @@ const Bot = struct {
             self.warned_encrypted = true;
             log.warn("received an encrypted event, which this bot cannot read or answer", .{});
         }
+        // First, because a cancellation marks the specific handler as finished.
+        try self.checkValues();
         self.io.checkCancel() catch |err| {
             self.canceled_partial = true;
             return err;

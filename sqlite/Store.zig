@@ -159,9 +159,10 @@ const migrations = [_][]const u8{
     \\) STRICT;
     ,
     // For the `BotItem` functions. Every event up to `cursor`, a position of `timeline`, is finished. The
-    // one at `partial` was marked by `markBotPartial`. `bot_value` holds the invites of `settleInvite`.
-    // Otherwise it and `bot_schedule` are reserved for the data of bots: values are JSON, polls are values
-    // of one namespace, and `due_at` is in milliseconds of the wall clock.
+    // one at `partial` was marked by `markBotPartial`. `bot_value` holds the invites of `settleInvite`
+    // and, in namespaces that start with `app:`, the values of `putBotValue`. Otherwise it and `bot_schedule`
+    // are reserved for the data of bots: values are JSON, polls are values of one namespace, and `due_at` is
+    // in milliseconds of the wall clock.
     \\CREATE TABLE bot_progress (
     \\  id INTEGER PRIMARY KEY CHECK (id = 1),
     \\  cursor INTEGER NOT NULL,
@@ -900,7 +901,8 @@ pub fn finishBotItem(self: *Store, item: BotItem) BotItemError!void {
     try connection.exec("COMMIT");
 }
 
-/// The namespace in `bot_value` of `settleInvite`. The key is the room ID and the value the sender.
+/// The namespace in `bot_value` of `settleInvite`. The key is the room ID and the value the sender. No
+/// namespace of the SDK may start with `application_prefix`.
 const settled_invites: Connection.Value = .{ .blob = "invite" };
 
 /// Records that the application has decided about the invite of `sender` to the room, apart from
@@ -929,6 +931,44 @@ const invite_sender_len = 255 * 6 + 2;
 
 fn inviteSender(buf: *[invite_sender_len]u8, sender: matrix.UserId) []const u8 {
     return std.fmt.bufPrint(buf, "{f}", .{std.json.fmt(sender.bytes, .{})}) catch unreachable;
+}
+
+/// Keeps the values of applications apart from those of the SDK, whatever namespace an application passes.
+const application_prefix = "app:";
+
+fn applicationNamespaceAlloc(allocator: std.mem.Allocator, namespace: []const u8) error{OutOfMemory}![]const u8 {
+    return std.mem.concat(allocator, u8, &.{ application_prefix, namespace });
+}
+
+/// The value of `putBotValue`, or null. The caller owns it.
+pub fn getBotValue(self: *Store, allocator: std.mem.Allocator, namespace: []const u8, key: []const u8) Connection.Error!?[]const u8 {
+    const full = try applicationNamespaceAlloc(allocator, namespace);
+    defer allocator.free(full);
+    var select = try self.connection.prepare("SELECT json FROM bot_value WHERE namespace = ? AND key = ?");
+    defer select.deinit();
+    try select.bind(&.{ .{ .blob = full }, .{ .blob = key } });
+    if (!try select.step()) return null;
+    return try allocator.dupe(u8, try select.blob(0));
+}
+
+/// Adds or replaces a value of the application, for example of a bot. Saved when it returns. `json` is not
+/// checked, and like everything in the database it is not encrypted. No namespace or key can reach what the
+/// other functions of `Store` keep. On error nothing changes.
+pub fn putBotValue(self: *Store, allocator: std.mem.Allocator, namespace: []const u8, key: []const u8, json: []const u8) Connection.Error!void {
+    const full = try applicationNamespaceAlloc(allocator, namespace);
+    defer allocator.free(full);
+    try runOnce(
+        self.connection,
+        "INSERT INTO bot_value (namespace, key, json) VALUES (?, ?, ?) ON CONFLICT DO UPDATE SET json = excluded.json",
+        &.{ .{ .blob = full }, .{ .blob = key }, .{ .blob = json } },
+    );
+}
+
+/// Does nothing if there is no such value. On error nothing changes.
+pub fn deleteBotValue(self: *Store, allocator: std.mem.Allocator, namespace: []const u8, key: []const u8) Connection.Error!void {
+    const full = try applicationNamespaceAlloc(allocator, namespace);
+    defer allocator.free(full);
+    try runOnce(self.connection, "DELETE FROM bot_value WHERE namespace = ? AND key = ?", &.{ .{ .blob = full }, .{ .blob = key } });
 }
 
 /// Sets `partial` of an event that `nextBotItem` returned last, for an application that stops halfway
