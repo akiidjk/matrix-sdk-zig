@@ -1,6 +1,8 @@
 //! Finds commands in message text and parses their arguments. Allocates only for usage errors.
 const std = @import("std");
 const matrix = @import("matrix");
+/// The largest power level that every room version accepts.
+const max_level = (1 << 53) - 1;
 const whitespace = &std.ascii.whitespace;
 
 /// As the type of the last argument, takes the rest of the line as written, quotes included. More text on
@@ -73,10 +75,7 @@ pub fn problem(comptime Context: type, comptime table: anytype) ?[]const u8 {
         const what = "command '" ++ name ++ "' ";
         if (name.len == 0 or std.mem.findAny(u8, name, whitespace) != null) return what ++ "needs a name without spaces";
         if (@typeInfo(@TypeOf(command)) != .@"struct") return what ++ "must be a struct such as .{ .run = ping }";
-        // Never ignore an unknown one: it can be a requirement such as a permission.
-        for (@typeInfo(@TypeOf(command)).@"struct".field_names) |key| {
-            if (!std.mem.eql(u8, key, "run") and !std.mem.eql(u8, key, "help")) return what ++ "has the unsupported field '" ++ key ++ "'";
-        }
+        if (fieldProblem(Context, command)) |text| return what ++ text;
         if (!@hasField(@TypeOf(command), "run")) return what ++ "needs a run function";
         const signature = what ++ "needs a run function like fn (*Context, struct { ... }) !void";
         if (@typeInfo(@TypeOf(command.run)) != .@"fn") return signature;
@@ -89,6 +88,70 @@ pub fn problem(comptime Context: type, comptime table: anytype) ?[]const u8 {
         if (argumentProblem(Args)) |text| return what ++ text;
     }
     return null;
+}
+
+fn fieldProblem(comptime Context: type, comptime command: anytype) ?[]const u8 {
+    const Field = enum { run, help, min_level, level_room, member_of, users, allow };
+    @setEvalBranchQuota(100_000);
+    for (@typeInfo(@TypeOf(command)).@"struct".field_names) |key| {
+        const value = @field(command, key);
+        // Never ignore an unknown one: it can be a requirement such as a permission.
+        switch (std.meta.stringToEnum(Field, key) orelse return "has the unsupported field '" ++ key ++ "'") {
+            .run => {},
+            .help => if (!isText(@TypeOf(value)) or !std.unicode.utf8ValidateSlice(value)) return "needs UTF-8 text in help",
+            .min_level => switch (@typeInfo(@TypeOf(value))) {
+                .int, .comptime_int => if (value > max_level or value < -max_level) return "has a min_level that no room can have",
+                else => return "needs a whole number in min_level",
+            },
+            .level_room, .member_of => {
+                if (!isText(@TypeOf(value))) return "needs a room ID in " ++ key;
+                _ = matrix.RoomId.parse(value) catch return "needs a room ID in " ++ key;
+            },
+            .users => {
+                const wrong = "needs a list of user IDs in users, such as &.{\"@user:example.org\"}";
+                for (texts(value) orelse return wrong) |user| _ = matrix.UserId.parseHistorical(user) catch return wrong;
+            },
+            .allow => {
+                const wrong = "needs a function like fn (*const Context) !bool in allow";
+                if (@typeInfo(@TypeOf(value)) != .@"fn") return wrong;
+                const function = @typeInfo(@TypeOf(value)).@"fn";
+                // A const context cannot reply, so a check never changes the transaction IDs of the handler.
+                if (function.param_types.len != 1 or function.param_types[0] != *const Context) return wrong;
+                const Return = function.return_type orelse return wrong;
+                if (@typeInfo(Return) != .error_union or @typeInfo(Return).error_union.payload != bool) return wrong;
+            },
+        }
+    }
+    if (@hasField(@TypeOf(command), "level_room") and !@hasField(@TypeOf(command), "min_level")) return "has level_room without min_level";
+    return null;
+}
+
+fn isText(comptime T: type) bool {
+    if (@typeInfo(T) != .pointer) return false;
+    const pointer = @typeInfo(T).pointer;
+    if (pointer.size == .slice) return pointer.child == u8;
+    return pointer.size == .one and @typeInfo(pointer.child) == .array and @typeInfo(pointer.child).array.child == u8;
+}
+
+/// A list such as `&.{ "a", "b" }`, whose elements have different types. Null for anything else.
+pub fn texts(comptime value: anytype) ?[]const []const u8 {
+    if (@typeInfo(@TypeOf(value)) != .pointer) return null;
+    const pointer = @typeInfo(@TypeOf(value)).pointer;
+    const is_list = pointer.size == .slice or pointer.size == .one and switch (@typeInfo(pointer.child)) {
+        .array => true,
+        // An empty one is not a tuple.
+        .@"struct" => |info| info.is_tuple or info.field_names.len == 0,
+        else => false,
+    };
+    if (!is_list) return null;
+    if (pointer.size == .one and @typeInfo(pointer.child) == .@"struct" and @typeInfo(pointer.child).@"struct".field_names.len == 0) return &.{};
+    var list: [value.len][]const u8 = undefined;
+    for (&list, 0..) |*item, i| {
+        if (!isText(@TypeOf(value[i]))) return null;
+        item.* = value[i];
+    }
+    const result = list;
+    return &result;
 }
 
 fn argumentProblem(comptime Args: type) ?[]const u8 {
@@ -202,19 +265,22 @@ const Tokens = struct {
     }
 };
 
+/// The command and its arguments, as in `create <name> [topic]`.
+pub fn syntax(comptime Args: type, comptime name: []const u8) []const u8 {
+    const info = @typeInfo(Args).@"struct";
+    var all: []const u8 = name;
+    for (info.field_names, info.field_types, info.field_attrs) |argument, T, attrs| {
+        const open, const close = if (isOptional(T, attrs)) .{ " [", "]" } else .{ " <", ">" };
+        all = all ++ open ++ argument ++ (if (Value(T) == Rest) "..." else "") ++ close;
+    }
+    return all;
+}
+
 /// Explains `failure` and how to write the command.
 pub fn usageAlloc(comptime Args: type, allocator: std.mem.Allocator, prefix: []const u8, comptime name: []const u8, failure: Failure) error{OutOfMemory}![]const u8 {
     const info = @typeInfo(Args).@"struct";
     const names = info.field_names;
     const Text = struct {
-        const syntax = text: {
-            var all: []const u8 = name;
-            for (names, info.field_types, info.field_attrs) |argument, T, attrs| {
-                const open, const close = if (isOptional(T, attrs)) .{ " [", "]" } else .{ " <", ">" };
-                all = all ++ open ++ argument ++ (if (Value(T) == Rest) "..." else "") ++ close;
-            }
-            break :text all;
-        };
         const values = list: {
             var all: [names.len][]const u8 = undefined;
             for (&all, info.field_types) |*value, T| value.* = expected(Value(T)).?;
@@ -224,7 +290,7 @@ pub fn usageAlloc(comptime Args: type, allocator: std.mem.Allocator, prefix: []c
     var out: std.Io.Writer.Allocating = .init(allocator);
     defer out.deinit();
     explain(&out.writer, names, &Text.values, failure) catch return error.OutOfMemory;
-    out.writer.print("\nUsage: {s}{s}", .{ prefix, Text.syntax }) catch return error.OutOfMemory;
+    out.writer.print("\nUsage: {s}{s}", .{ prefix, comptime syntax(Args, name) }) catch return error.OutOfMemory;
     return out.toOwnedSlice();
 }
 
@@ -358,6 +424,14 @@ fn Run(comptime Args: type) type {
 
 fn noError(_: *TestContext, _: struct {}) void {}
 
+fn Allow(comptime Context: type, comptime Return: type) type {
+    return struct {
+        fn allow(_: Context) Return {
+            return true;
+        }
+    };
+}
+
 fn expectProblem(comptime table: anytype, comptime text: []const u8) !void {
     const found = comptime problem(TestContext, table) orelse return error.TableAccepted;
     errdefer std.debug.print("problem: {s}\n", .{found});
@@ -368,8 +442,29 @@ test "a command table is checked at compile time" {
     const run = Run(struct { a: u8, b: ?Rest }).run;
     try std.testing.expectEqual(null, comptime problem(TestContext, .{}));
     try std.testing.expectEqual(null, comptime problem(TestContext, .{ .a = .{ .run = run, .help = "x" } }));
+    try std.testing.expectEqual(null, comptime problem(TestContext, .{ .a = .{
+        .run = run,
+        .min_level = 50,
+        .level_room = "!space:x.org",
+        .member_of = "!v12",
+        .users = &.{"@a:x.org"},
+        .allow = Allow(*const TestContext, anyerror!bool).allow,
+    } }));
+    try expectProblem(.{ .a = .{ .run = run, .min_level = "50" } }, "min_level");
+    try expectProblem(.{ .a = .{ .run = run, .min_level = 1 << 53 } }, "min_level");
+    try expectProblem(.{ .a = .{ .run = run, .min_level = null } }, "min_level");
+    try expectProblem(.{ .a = .{ .run = run, .level_room = "!space:x.org" } }, "level_room without min_level");
+    try expectProblem(.{ .a = .{ .run = run, .min_level = 50, .level_room = "#space:x.org" } }, "level_room");
+    try expectProblem(.{ .a = .{ .run = run, .member_of = "" } }, "member_of");
+    try expectProblem(.{ .a = .{ .run = run, .member_of = 7 } }, "member_of");
+    try expectProblem(.{ .a = .{ .run = run, .users = "@a:x.org" } }, "users");
+    try expectProblem(.{ .a = .{ .run = run, .users = &.{ "@a:x.org", "a" } } }, "users");
+    try expectProblem(.{ .a = .{ .run = run, .users = &.{7} } }, "users");
+    try expectProblem(.{ .a = .{ .run = run, .allow = true } }, "allow");
+    try expectProblem(.{ .a = .{ .run = run, .allow = Allow(*TestContext, anyerror!bool).allow } }, "allow");
+    try expectProblem(.{ .a = .{ .run = run, .allow = Allow(*const TestContext, bool).allow } }, "allow");
+    try expectProblem(.{ .a = .{ .run = run, .help = 7 } }, "help");
     // A requirement that is not enforced must never compile.
-    try expectProblem(.{ .a = .{ .run = run, .min_level = 50 } }, "unsupported field 'min_level'");
     try expectProblem(.{ .a = .{ .run = run, .permission = "ban" } }, "unsupported field 'permission'");
     try expectProblem(.{ .a = .{ .help = "x" } }, "needs a run function");
     try expectProblem(.{ .a = .{ .run = noError } }, "needs a run function like");

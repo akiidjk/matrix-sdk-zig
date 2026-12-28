@@ -102,9 +102,41 @@ If the arguments are wrong, the bot replies with the reason and the usage, witho
 
 A command starts with `Options.prefix`, `!` by default, or with a mention of the bot and a space, as in `@bot:example.org ping`. A colon or comma can follow the mention. A display name works when the formatted message starts with a matching `matrix.to` link to the bot. A leading mention takes precedence over an overlapping prefix.
 
-A message that runs a command, or gets a usage error, does not reach the `message` handler, but still reaches `event`. Unknown commands go to `message`. The filters for own events, notices and edits apply to commands too. A plaintext command in a room known to be encrypted does not run, because anyone between the sender and the bot could have written it.
+A message that runs a command, or gets a usage error, does not reach the `message` handler, but still reaches `event`. A denied command does not reach `message` either. Unknown commands do. The filters for own events, notices and edits apply to commands too. A plaintext command in a room known to be encrypted does not run, because anyone between the sender and the bot could have written it.
 
-**Everyone in the room can run every command.** Permissions are not implemented yet, and a table with a field such as `min_level` does not compile. Until then, check `ctx.sender` in the function. Nothing shows `help` yet.
+`!help` lists the commands that the sender can use, with their arguments and `help` texts. A table with its own `help` command replaces it, and a bot without commands has none.
+
+### Bot permissions
+
+Without a requirement, everyone in the room can run a command. Add requirements to its entry in the table. The sender must meet all of them:
+
+```zig
+const commands = .{
+    .create = .{ .run = create, .help = "Create a room", .min_level = 50 },
+    .archive = .{ .run = archive, .min_level = 100, .level_room = "!space:example.org" },
+    .submit = .{ .run = submit, .member_of = "!team:example.org" },
+    .stop = .{ .run = stop, .users = &.{"@alice:example.org"} },
+    .deploy = .{ .run = deploy, .allow = isOnCall },
+};
+
+fn isOnCall(ctx: *const bot.Context) !bool {
+    return ctx.userData(State).isOnCall(ctx.sender);
+}
+```
+
+| Field | The sender must |
+| --- | --- |
+| `min_level` | have joined the room and have at least this power level there. Creators pass every level from room version 12 on. |
+| `level_room` | meet `min_level` in this room, such as a Space, instead of the room of the command |
+| `member_of` | have joined this room |
+| `users` | be one of these user IDs, compared exactly |
+| `allow` | get `true` from this function, which runs last. It cannot reply. If it returns an error, the bot logs the name and denies the command. |
+
+The values are compile-time constants, and the compiler refuses invalid IDs and unknown fields. For IDs known only at run time, use `allow`.
+
+The bot must have joined the rooms that it checks. It asks the homeserver for the membership and the power levels each time, because sync leaves out members and a saved state can be old. If an answer or the state of a room is missing or malformed, or the room version is unknown, the bot denies the command. A command recovered after a restart needs the permission that the sender has then. A slow homeserver can delay the other events by up to 30 seconds per command.
+
+The bot answers a denied command with a notice, before it looks at the arguments. `!help` uses the same checks, so it hides these commands. It also calls each `allow` function whose other requirements are met, so these functions must have no side effects.
 
 ### Bot invites
 

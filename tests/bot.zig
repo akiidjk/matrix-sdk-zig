@@ -26,8 +26,15 @@ const Homeserver = struct {
     joins: usize = 0,
     /// Localparts of the rooms in the join requests, each followed by a space.
     joined_rooms: std.ArrayList(u8) = .empty,
+    /// Answers to requests for state other than encryption.
+    states: []const State = &.{},
+    /// How often the bot asked for such state.
+    state_requests: usize = 0,
     /// Target and body of each `PUT`.
     sent: std.ArrayList(u8) = .empty,
+
+    /// `path` is `<room>/<event type>/<state key>`, percent-encoded.
+    const State = struct { path: []const u8, status: []const u8 = "200 OK", content: []const u8 };
 
     fn start(self: *Homeserver) !void {
         try self.server.start(io, handle);
@@ -69,6 +76,19 @@ const Homeserver = struct {
         }
         if (std.mem.endsWith(u8, target, "/state/m.room.encryption/")) {
             if (self.encrypted) return TestServer.replyJson(w, "200 OK", "{\"algorithm\":\"m.megolm.v1.aes-sha2\"}");
+            return TestServer.replyJson(w, "404 Not Found", "{\"errcode\":\"M_NOT_FOUND\",\"error\":\"synthetic\"}");
+        }
+        const rooms_path = "/_matrix/client/v3/rooms/";
+        if (std.mem.eql(u8, server.lastMethod(), "GET") and std.mem.startsWith(u8, target, rooms_path)) {
+            self.state_requests += 1;
+            const room, const key = std.mem.cut(u8, target[rooms_path.len..], "/state/") orelse return error.UnexpectedTarget;
+            for (self.states) |state| {
+                const known_room, const known_key = std.mem.cutScalar(u8, state.path, '/').?;
+                if (std.mem.eql(u8, room, known_room) and std.mem.eql(u8, key, known_key)) return TestServer.replyJson(w, state.status, state.content);
+            }
+
+            if (std.mem.eql(u8, key, "m.room.member/%40bot%3Aexample.org"))
+                return TestServer.replyJson(w, "200 OK", membership(room_path, "bot", "join").content);
             return TestServer.replyJson(w, "404 Not Found", "{\"errcode\":\"M_NOT_FOUND\",\"error\":\"synthetic\"}");
         }
         const join_path = "/_matrix/client/v3/join/%21";
@@ -798,4 +818,265 @@ test "an empty or invalid command prefix is refused before any request" {
         try std.testing.expectError(error.InvalidPrefix, runBot(&home, allocator, config));
     }
     try std.testing.expectEqual(0, home.server.requests.load(.acquire));
+}
+
+const room_path = "%21room%3Aexample.org";
+const space_path = "%21space%3Aexample.org";
+const forbidden = "{\"errcode\":\"M_FORBIDDEN\",\"error\":\"synthetic\"}";
+const refusal = "You are not allowed to run this command, or I could not check it.";
+
+fn membership(comptime room: []const u8, comptime user: []const u8, comptime value: []const u8) Homeserver.State {
+    return .{ .path = room ++ "/m.room.member/%40" ++ user ++ "%3Aexample.org", .content = "{\"membership\":\"" ++ value ++ "\"}" };
+}
+
+fn levels(comptime room: []const u8, comptime content: []const u8) Homeserver.State {
+    return .{ .path = room ++ "/m.room.power_levels", .content = content };
+}
+
+/// A first sync that lists the room, and the Space with the section and state given.
+fn withSpace(comptime room_state: []const u8, comptime section: []const u8, comptime space_state: []const u8) []const u8 {
+    const space = "\"!space:example.org\":{\"state\":{\"events\":[" ++ space_state ++ "]}}";
+    const room = "\"!room:example.org\":{\"timeline\":{\"events\":[" ++ room_state ++ "]}}";
+    if (std.mem.eql(u8, section, "join")) return batch("s1", "\"join\":{" ++ room ++ "," ++ space ++ "}");
+    return batch("s1", "\"join\":{" ++ room ++ "},\"" ++ section ++ "\":{" ++ space ++ "}");
+}
+
+fn go(ctx: *bot.Context, _: struct {}) !void {
+    try Transcript.add(ctx, "ran", .{});
+}
+
+/// Runs `!go` and `!help` from alice after `first`. Both must agree on whether she may run it.
+fn expectAccess(comptime command: anytype, comptime first: []const u8, states: []const Homeserver.State, allowed: bool) !void {
+    std.testing.log_level = .err;
+    var home: Homeserver = .{ .states = states, .batches = &.{ first, joined("s2", text("$1", "!go") ++ "," ++ text("$2", "!help")) } };
+    defer home.deinit();
+    var seen: Transcript = .{};
+    defer seen.deinit();
+    try home.start();
+    try std.testing.expectError(error.Unauthorized, runTable(&home, allocator, options(.{ .message = Transcript.message }, &seen), .{ .go = command }));
+    try std.testing.expectEqualStrings(if (allowed) "ran\n" else "", seen.lines.items);
+    try std.testing.expectEqual(!allowed, std.mem.find(u8, home.sent.items, refusal) != null);
+    try std.testing.expectEqual(allowed, std.mem.find(u8, home.sent.items, "\\n!go") != null);
+}
+
+const alice_joined = membership(room_path, "alice", "join");
+
+test "min_level compares the current level of the sender in the room" {
+    const command = .{ .run = go, .min_level = 50 };
+    const first = comptime joined("s1", create("11"));
+    for ([_]struct { []const u8, bool }{
+        .{ "{\"users\":{\"@alice:example.org\":49}}", false },
+        .{ "{\"users\":{\"@alice:example.org\":50}}", true },
+        .{ "{\"users\":{\"@alice:example.org\":51}}", true },
+        .{ "{\"users\":{\"@alice:example.org\":-1},\"users_default\":100}", false },
+        .{ "{\"users_default\":50}", true },
+        .{ "{\"users\":{\"@bob:example.org\":100}}", false },
+        .{ "{}", false },
+        // Malformed for version 11.
+        .{ "{\"users\":{\"@alice:example.org\":\"100\"}}", false },
+        .{ "{\"users\":{\"@alice:example.org\":100},\"ban\":null}", false },
+        .{ "[]", false },
+    }) |case| try expectAccess(command, first, &.{ alice_joined, .{ .path = room_path ++ "/m.room.power_levels", .content = case[0] } }, case[1]);
+}
+
+test "min_level denies when state is missing, unreadable or of an unknown version" {
+    const command = .{ .run = go, .min_level = 50 };
+    const moderator = levels(room_path, "{\"users\":{\"@alice:example.org\":100}}");
+    const redacted = "{\"type\":\"m.room.create\",\"event_id\":\"$create\",\"sender\":\"@alice:example.org\",\"state_key\":\"\",\"content\":{\"creator\":\"@alice:example.org\"},\"unsigned\":{\"redacted_because\":{}}}";
+    try expectAccess(command, comptime joined("s1", ""), &.{ alice_joined, moderator }, false);
+    try expectAccess(command, comptime joined("s1", create("org.example.future")), &.{ alice_joined, moderator }, false);
+    try expectAccess(command, comptime joined("s1", redacted), &.{ alice_joined, moderator }, false);
+    const first = comptime joined("s1", create("11"));
+    try expectAccess(command, first, &.{alice_joined}, false);
+    try expectAccess(command, first, &.{ alice_joined, .{ .path = moderator.path, .status = "403 Forbidden", .content = forbidden } }, false);
+    // Rooms keep the level of a user who left.
+    try expectAccess(command, first, &.{moderator}, false);
+    try expectAccess(command, first, &.{ membership(room_path, "alice", "ban"), moderator }, false);
+}
+
+test "creators pass every level only from room version 12 on" {
+    const command = .{ .run = go, .min_level = 9007199254740991 };
+    const additional = "{\"type\":\"m.room.create\",\"event_id\":\"$create\",\"sender\":\"@bob:example.org\",\"state_key\":\"\",\"content\":{\"room_version\":\"12\",\"additional_creators\":[\"@alice:example.org\"]}}";
+    const malformed = "{\"type\":\"m.room.create\",\"event_id\":\"$create\",\"sender\":\"@alice:example.org\",\"state_key\":\"\",\"content\":{\"room_version\":\"12\",\"additional_creators\":[7]}}";
+    const none = levels(room_path, "{}");
+    try expectAccess(command, comptime joined("s1", create("12")), &.{alice_joined}, true);
+    try expectAccess(command, comptime joined("s1", additional), &.{alice_joined}, true);
+    try expectAccess(command, comptime joined("s1", malformed), &.{ alice_joined, none }, false);
+    try expectAccess(command, comptime joined("s1", create("11")), &.{ alice_joined, none }, false);
+    // A creator who left is not a member any more.
+    try expectAccess(command, comptime joined("s1", create("12")), &.{membership(room_path, "alice", "leave")}, false);
+}
+
+test "level_room takes the level from another room that the bot has joined" {
+    const command = .{ .run = go, .min_level = 50, .level_room = "!space:example.org" };
+    const states: []const Homeserver.State = &.{
+        membership(space_path, "alice", "join"),
+        levels(space_path, "{\"users\":{\"@alice:example.org\":50}}"),
+        alice_joined,
+        levels(room_path, "{}"),
+    };
+    try expectAccess(command, comptime withSpace(create("11"), "join", create("11")), states, true);
+    try expectAccess(command, comptime withSpace(create("11"), "join", ""), states, false);
+    // A kick after sync leaves the bot looking at historical state.
+    try expectAccess(command, comptime withSpace(create("11"), "join", create("11")), &.{
+        states[0], states[1], membership(space_path, "bot", "leave"),
+    }, false);
+    // The server still answers with the state from when the bot left.
+    try expectAccess(command, comptime withSpace(create("11"), "leave", create("11")), states, false);
+    try expectAccess(command, comptime joined("s1", create("11")), states, false);
+    // The level in the room of the command does not count.
+    try expectAccess(command, comptime withSpace(create("11"), "join", create("11")), &.{
+        membership(space_path, "alice", "join"), levels(space_path, "{}"), alice_joined, levels(room_path, "{\"users_default\":100}"),
+    }, false);
+    try expectAccess(command, comptime withSpace(create("11"), "join", create("11")), states[1..], false);
+}
+
+test "member_of asks the server, because sync leaves out members" {
+    const command = .{ .run = go, .member_of = "!space:example.org" };
+    // What sync said about alice is old.
+    const stale = "{\"type\":\"m.room.member\",\"event_id\":\"$m\",\"sender\":\"@alice:example.org\",\"state_key\":\"@alice:example.org\",\"content\":{\"membership\":\"join\"}}";
+    const first = comptime withSpace("", "join", stale);
+    try expectAccess(command, first, &.{membership(space_path, "alice", "join")}, true);
+    inline for (.{ "leave", "ban", "invite", "knock", "future" }) |value| try expectAccess(command, first, &.{membership(space_path, "alice", value)}, false);
+    try expectAccess(command, first, &.{}, false);
+    try expectAccess(command, first, &.{.{ .path = space_path ++ "/m.room.member/%40alice%3Aexample.org", .content = "{\"membership\":7}" }}, false);
+    try expectAccess(command, first, &.{.{ .path = space_path ++ "/m.room.member/%40alice%3Aexample.org", .status = "500 Internal Server Error", .content = "{}" }}, false);
+    try expectAccess(command, comptime withSpace("", "invite", stale), &.{membership(space_path, "alice", "join")}, false);
+}
+
+test "users lists who may run a command, compared exactly" {
+    const first = comptime joined("s1", "");
+    try expectAccess(.{ .run = go, .users = &.{ "@bob:example.org", "@alice:example.org" } }, first, &.{}, true);
+    try expectAccess(.{ .run = go, .users = &[_][]const u8{"@alice:example.org"} }, first, &.{}, true);
+    try expectAccess(.{ .run = go, .users = @as([]const []const u8, &.{"@alice:example.org"}) }, first, &.{}, true);
+    try expectAccess(.{ .run = go, .users = &.{ "@Alice:example.org", "@alice:example.org:8448" } }, first, &.{}, false);
+    try expectAccess(.{ .run = go, .users = &.{} }, first, &.{}, false);
+}
+
+fn yes(ctx: *const bot.Context) !bool {
+    return std.mem.eql(u8, ctx.sender, "@alice:example.org");
+}
+
+fn no(_: *const bot.Context) !bool {
+    return false;
+}
+
+fn broken(_: *const bot.Context) !bool {
+    return error.Synthetic;
+}
+
+fn unexpected(ctx: *const bot.Context) !bool {
+    try ctx.userData(Transcript).lines.print(allocator, "asked\n", .{});
+    return true;
+}
+
+test "allow decides with a function, and its error denies" {
+    const first = comptime joined("s1", "");
+    try expectAccess(.{ .run = go, .allow = yes }, first, &.{}, true);
+    try expectAccess(.{ .run = go, .allow = no }, first, &.{}, false);
+    try expectAccess(.{ .run = go, .allow = broken }, first, &.{}, false);
+}
+
+test "a command needs all of its requirements" {
+    const first = comptime withSpace(create("11"), "join", create("11"));
+    const space: []const Homeserver.State = &.{ membership(space_path, "alice", "join"), levels(space_path, "{\"users\":{\"@alice:example.org\":50}}") };
+    const all = .{ .run = go, .users = &.{"@alice:example.org"}, .member_of = "!space:example.org", .level_room = "!space:example.org", .min_level = 50, .allow = yes };
+    try expectAccess(all, first, space, true);
+    try expectAccess(all, first, space[0..1], false);
+    try expectAccess(all, first, space[1..], false);
+    try expectAccess(.{ .run = go, .users = &.{"@alice:example.org"}, .allow = no }, first, space, false);
+    // The function is asked only about a sender who meets the others.
+    try expectAccess(.{ .run = go, .users = &.{"@bob:example.org"}, .allow = unexpected }, first, space, false);
+}
+
+fn runAccess(home: *Homeserver, config: bot.Options, comptime commands: anytype) !void {
+    std.testing.log_level = .err;
+    try home.start();
+    try std.testing.expectError(error.Unauthorized, runTable(home, allocator, config, commands));
+}
+
+test "help lists the commands of the sender with their arguments, one request per fact" {
+    const commands = .{
+        .ping = .{ .run = go, .help = "Check that the bot is alive" },
+        .create = .{ .run = Commands.add, .help = "Create a room", .min_level = 50 },
+        .close = .{ .run = go, .min_level = 50 },
+        .purge = .{ .run = go, .help = "Hidden", .min_level = 51 },
+    };
+    var home: Homeserver = .{
+        .batches = &.{ joined("s1", create("11")), joined("s2", text("$1", "!help") ++ "," ++ message("$2", "@bob:example.org", "m.text", "@bot:example.org help")) },
+        .states = &.{ alice_joined, levels(room_path, "{\"users\":{\"@alice:example.org\":50}}") },
+    };
+    defer home.deinit();
+    try runAccess(&home, options(.{}, null), commands);
+    var lines = std.mem.splitScalar(u8, home.sent.items, '\n');
+    try std.testing.expect(std.mem.find(u8, lines.next().?,
+        \\"body":"Commands you can use:\n!ping: Check that the bot is alive\n!create <count> [color] [note...]: Create a room\n!close"
+    ) != null);
+    try std.testing.expect(std.mem.find(u8, lines.next().?,
+        \\"body":"Commands you can use:\n!ping: Check that the bot is alive"
+    ) != null);
+    // Three checks for alice, then only the missing membership of bob.
+    try std.testing.expectEqual(4, home.state_requests);
+}
+
+test "a denied sender never sees the usage, and wrong arguments of help get one" {
+    const commands = .{ .add = .{ .run = Commands.add, .help = "Add", .users = &.{"@bob:example.org"} } };
+    var home: Homeserver = .{ .batches = &.{ joined("s1", ""), joined("s2", text("$1", "!add hunter2") ++ "," ++ text("$2", "!help hunter2") ++ "," ++ text("$3", "!help")) } };
+    defer home.deinit();
+    try runAccess(&home, options(.{}, null), commands);
+    var lines = std.mem.splitScalar(u8, home.sent.items, '\n');
+    try std.testing.expect(std.mem.find(u8, lines.next().?, refusal) != null);
+    try std.testing.expect(std.mem.find(u8, lines.next().?, "This command takes no arguments.\\nUsage: !help\"") != null);
+    try std.testing.expect(std.mem.find(u8, lines.next().?, "There are no commands that you can use.") != null);
+    try std.testing.expect(std.mem.find(u8, home.sent.items, "hunter2") == null);
+}
+
+test "help is a normal message without commands, and a table can replace it" {
+    const batches: []const []const u8 = &.{ joined("s1", ""), joined("s2", text("$1", "!help")) };
+    inline for (.{ .{ .{}, "message @alice:example.org m.text !help edits=null\n" }, .{ .{ .help = .{ .run = go } }, "ran\n" } }) |case| {
+        var home: Homeserver = .{ .batches = batches };
+        defer home.deinit();
+        var seen: Transcript = .{};
+        defer seen.deinit();
+        try runAccess(&home, options(.{ .message = Transcript.message }, &seen), case[0]);
+        try std.testing.expectEqualStrings(case[1], seen.lines.items);
+        try std.testing.expectEqual(0, home.sends);
+    }
+}
+
+test "plaintext help in a room known to be encrypted gets no answer and no check" {
+    const encryption = "{\"type\":\"m.room.encryption\",\"event_id\":\"$enc\",\"sender\":\"@alice:example.org\",\"state_key\":\"\",\"content\":{\"algorithm\":\"m.megolm.v1.aes-sha2\"}}";
+    var home: Homeserver = .{ .batches = &.{ joined("s1", encryption), joined("s2", text("$1", "!help") ++ "," ++ text("$2", "!go")) } };
+    defer home.deinit();
+    var seen: Transcript = .{};
+    defer seen.deinit();
+    try runAccess(&home, options(.{}, &seen), .{ .go = .{ .run = go, .min_level = 0, .allow = unexpected } });
+    try std.testing.expectEqualStrings("", seen.lines.items);
+    try std.testing.expectEqual(0, home.sends + home.state_requests);
+}
+
+test "permission checks clean up after every allocation failure" {
+    std.testing.log_level = .err;
+    const commands = .{ .go = .{ .run = go, .help = "Go", .min_level = 50, .users = &.{"@alice:example.org"}, .allow = yes } };
+    var home: Homeserver = .{
+        .batches = &.{ joined("s1", create("11")), joined("s2", text("$1", "!go") ++ "," ++ text("$2", "!help")) },
+        .states = &.{ alice_joined, levels(room_path, "{\"users\":{\"@alice:example.org\":50}}") },
+    };
+    defer home.deinit();
+    try home.start();
+    var seen: Transcript = .{};
+    defer seen.deinit();
+    var fail_index: usize = 0;
+    while (true) : (fail_index += 1) {
+        seen.lines.clearRetainingCapacity();
+        var failing = std.testing.FailingAllocator.init(allocator, .{ .fail_index = fail_index, .resize_fail_index = 0 });
+        const result = runTable(&home, failing.allocator(), options(.{}, &seen), commands);
+        try std.testing.expectEqual(failing.allocated_bytes, failing.freed_bytes);
+        if (!failing.has_induced_failure) {
+            try std.testing.expectError(error.Unauthorized, result);
+            try std.testing.expectEqualStrings("ran\n", seen.lines.items);
+            break;
+        }
+        try std.testing.expectError(error.OutOfMemory, result);
+    }
 }

@@ -18,6 +18,10 @@ const Homeserver = struct {
     dropped_pages: usize = 0,
     /// Status of the answer to every join. Empty leaves it open.
     join_status: []const u8 = "200 OK",
+    /// Membership of alice and of the bot, and the power levels, in every room. Null leaves the request open.
+    alice: ?[]const u8 = "join",
+    own: []const u8 = "join",
+    levels: []const u8 = "{}",
     /// Order of the requests for sync, history, joins and sends.
     log: std.ArrayList(u8) = .empty,
 
@@ -67,6 +71,15 @@ const Homeserver = struct {
         }
         if (std.mem.endsWith(u8, target, "/state/m.room.encryption/"))
             return TestServer.replyJson(w, "404 Not Found", "{\"errcode\":\"M_NOT_FOUND\",\"error\":\"synthetic\"}");
+        if (std.mem.find(u8, target, "/state/m.room.member/")) |at| {
+            const membership = if (std.mem.find(u8, target[at..], "bot") != null) self.own else self.alice orelse {
+                server.stall();
+                return false;
+            };
+            var buf: [64]u8 = undefined;
+            return TestServer.replyJson(w, "200 OK", try std.fmt.bufPrint(&buf, "{{\"membership\":\"{s}\"}}", .{membership}));
+        }
+        if (std.mem.endsWith(u8, target, "/state/m.room.power_levels")) return TestServer.replyJson(w, "200 OK", self.levels);
         if (!std.mem.eql(u8, server.lastMethod(), "PUT")) return error.UnexpectedTarget;
         try self.log.print(allocator, "send {s}\n", .{target[std.mem.findScalarLast(u8, target, '/').? + 1 ..]});
         return TestServer.replyJson(w, "200 OK", "{\"event_id\":\"$sent\"}");
@@ -734,4 +747,102 @@ test "a command resumes like a handler and keeps its transaction ID" {
 
 fn runPing(home: *Homeserver, database: *Database, seen: *Transcript, setup: Setup) bot.RunError!void {
     return runTable(home, database, seen, setup, .{ .ping = .{ .run = slowPing } });
+}
+
+const moderator = "{\"users\":{\"@alice:example.org\":50}}";
+
+/// A first batch whose room and power levels make alice a moderator.
+const moderated = joined("s1", events("{\"type\":\"m.room.create\",\"event_id\":\"$create\",\"sender\":\"@bob:example.org\",\"state_key\":\"\",\"content\":{\"room_version\":\"11\"}}," ++
+    "{\"type\":\"m.room.power_levels\",\"event_id\":\"$levels\",\"sender\":\"@bob:example.org\",\"state_key\":\"\",\"content\":" ++ moderator ++ "}"));
+
+fn go(ctx: *bot.Context, _: struct {}) !void {
+    try ctx.userData(Transcript).lines.print(allocator, "ran ", .{});
+    try ctx.reply("done");
+}
+
+const restricted = .{ .go = .{ .run = go, .min_level = 50 } };
+
+fn runRestricted(home: *Homeserver, database: *Database, seen: *Transcript, setup: Setup) bot.RunError!void {
+    return runTable(home, database, seen, setup, restricted);
+}
+
+test "a command saved before a restart needs the permission that the sender has now" {
+    std.testing.log_level = .err;
+    for ([_]struct { alice: []const u8 = "join", own: []const u8 = "join", levels: []const u8 = moderator, expected: []const u8 = "" }{
+        .{ .expected = "ran " },
+        .{ .levels = "{}" },
+        .{ .alice = "ban" },
+        // The bot left while it was stopped, so the server answers with old state.
+        .{ .own = "leave" },
+    }) |case| {
+        var database = Database.init();
+        defer database.tmp.cleanup();
+        try database.save(moderated);
+        var idle: Homeserver = .{ .batches = &.{} };
+        try expectRun(&idle, &database, .{}, error.Unauthorized, "");
+        try database.save(joined("s2", events(commandText("a", "!go"))));
+
+        var home: Homeserver = .{ .batches = &.{}, .alice = case.alice, .own = case.own, .levels = case.levels };
+        try home.start();
+        defer home.deinit();
+        var seen: Transcript = .{};
+        defer seen.deinit();
+        try std.testing.expectError(error.Unauthorized, runRestricted(&home, &database, &seen, .{}));
+        try std.testing.expectEqualStrings(case.expected, seen.lines.items);
+    }
+}
+
+test "a denial and the command it denied never share a transaction ID" {
+    std.testing.log_level = .err;
+    var database = Database.init();
+    defer database.tmp.cleanup();
+    try database.save(moderated);
+    try database.exec("CREATE TRIGGER fail BEFORE UPDATE OF cursor ON bot_progress BEGIN SELECT RAISE(ABORT, 'test'); END");
+    var home: Homeserver = .{ .batches = &.{ "", joined("s2", events(commandText("a", "!go"))) } };
+    try home.start();
+    defer home.deinit();
+    var seen: Transcript = .{};
+    defer seen.deinit();
+    const setup: Setup = .{ .handlers = .{ .event = Transcript.replyToEvent } };
+    var ids: [3][2][]const u8 = undefined;
+    var bufs: [3][512]u8 = undefined;
+    for (&ids, &bufs, [_][]const u8{ "{}", "{}", moderator }) |*pair, *buf, levels| {
+        home.levels = levels;
+        home.log.clearRetainingCapacity();
+        try std.testing.expectError(error.StorageFailed, runRestricted(&home, &database, &seen, setup));
+        var lines = std.mem.tokenizeScalar(u8, sends(home.log.items, buf), '\n');
+        for (pair) |*id| id.* = lines.next().?;
+        try std.testing.expectEqual(null, lines.next());
+    }
+    try std.testing.expectEqualStrings("ran ", seen.lines.items);
+    try std.testing.expectEqualStrings(ids[0][0], ids[1][0]);
+    try std.testing.expect(!std.mem.eql(u8, ids[0][0], ids[2][0]));
+    // The generic handler keeps its own ID.
+    for (ids[1..]) |pair| try std.testing.expectEqualStrings(ids[0][1], pair[1]);
+    try std.testing.expect(!std.mem.eql(u8, ids[0][0], ids[0][1]) and !std.mem.eql(u8, ids[2][0], ids[2][1]));
+}
+
+test "a command canceled during its permission check runs in full after a restart" {
+    std.testing.log_level = .err;
+    var database = Database.init();
+    defer database.tmp.cleanup();
+    try database.save(moderated);
+    var home: Homeserver = .{ .batches = &.{ "", joined("s2", events(commandText("a", "!go"))) }, .levels = moderator, .alice = null };
+    try home.start();
+    defer home.deinit();
+    var seen: Transcript = .{};
+    defer seen.deinit();
+    const setup: Setup = .{ .handlers = .{ .event = Transcript.event } };
+    var future = try io.concurrent(runRestricted, .{ &home, &database, &seen, setup });
+    const entered = home.server.stall_entered.waitTimeout(io, .{ .duration = .{ .raw = .fromSeconds(5), .clock = .awake } });
+    const result = future.cancel(io);
+    try entered;
+    try std.testing.expectError(error.Canceled, result);
+    try std.testing.expectEqualStrings("", seen.lines.items);
+
+    var restarted: Homeserver = .{ .batches = &.{}, .levels = moderator };
+    try restarted.start();
+    defer restarted.deinit();
+    try std.testing.expectError(error.Unauthorized, runRestricted(&restarted, &database, &seen, setup));
+    try std.testing.expectEqualStrings("ran m.room.message ", seen.lines.items);
 }
