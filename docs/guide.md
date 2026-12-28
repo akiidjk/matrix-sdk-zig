@@ -27,7 +27,7 @@ fn echo(ctx: *bot.Context, message: bot.Message) !void {
 
 `Handlers` also has `reaction`, `reaction_removed`, `member`, `invite` and `event`, which receives timeline events that pass the filters. Reaction removals require a known room version and a cached reaction. The bot remembers up to 4096 reactions with keys up to 256 bytes each. Handlers run one at a time. If one returns an error, the bot logs its name and continues. Copy any event data you need after the handler returns. A slow handler delays the next sync and shutdown. Pass your own state as `user_data` and read it with `ctx.userData(T)`.
 
-The bot ignores its own events, notices and edits unless `own_events`, `notices` or `edits` is set. It skips messages from before it started or joined a room. It never accepts an invite by itself. To accept, call `matrix.rooms.join` with `ctx.client.http` and `ctx.client.session` in the `invite` handler.
+The bot ignores its own events, notices and edits unless `own_events`, `notices` or `edits` is set. It skips messages from before it started or joined a room. By default it accepts no [invite](#bot-invites).
 
 `reply` sends a notice in the thread of the event and repeats it after a transient failure. If it returns `error.RequestFailed`, `ctx.lastFailure()` holds the HTTP status and the Matrix error code. It sends nothing to an encrypted room and returns `error.EncryptedRoom`.
 
@@ -57,6 +57,40 @@ If the database fails, `runWithStore` returns `error.StorageFailed` and the log 
 
 The database is **not encrypted**. It contains the messages of all unencrypted rooms of the bot and is never pruned. It never contains the access token. Keep it in a directory that only the user of the bot can access, on an encrypted disk if needed.
 
+### Bot invites
+
+Set `Options.invites` to let the bot join the rooms it is invited to. The default is `.nobody`. To accept invites from some users:
+
+```zig
+.invites = .{ .users = &.{ "@alice:example.org", "@bob:example.com" } },
+```
+
+Or from everyone on one homeserver:
+
+```zig
+.invites = .{ .server = "example.org" },
+```
+
+The policy compares the full user ID of the sender, or the server name in it, exactly. Upper and lower case differ, a port is part of the name, and subdomains are other servers. An entry that is not a valid user ID or server name stops the bot at startup with `error.InvalidInvitePolicy`. Invites without a valid sender are skipped.
+
+The bot decides once about each invite:
+
+| Result | What happens when the server repeats the invite |
+| --- | --- |
+| The policy refuses it. The invite stays open, because the bot never declines it. | It stays refused, even if the policy has changed since. |
+| The bot joined. | It does not join again. |
+| The server refused the join for good, for example with status 403. | It does not try again. |
+| The outcome is unknown or can change: a network failure, an unusable answer, status 408, 429 or 5xx. | It decides again and can send another join request. |
+
+Matrix gives invites no ID, so the bot takes an invite as new only if another user sent it, or if a sync showed the bot in the room, as having left it or as knocking in between. To have an invite reconsidered, withdraw it while the bot runs and send a new one. If the same user withdraws and repeats an invite between two syncs, for example while the bot is stopped, the bot cannot tell and keeps its decision.
+
+- With a database, decisions last across restarts. Without one, every start decides again on the invites that are still open.
+- Within one decision, the bot repeats the join request only while the server limits the rate, for up to 30 seconds in total. After any other failure it logs a warning and continues without the room. It does not try again by itself, because the server may have joined the room anyway.
+- A rejected token stops the bot. With a database, the next run decides about the invite.
+- If a run with a database ends before it has decided, the next one waits for its first sync and then decides only if the invite is still open.
+
+The `invite` handler sees every valid invite and every repetition, whatever the decision, after the bot tried to join. To accept others by your own rules, keep `.nobody` and call `matrix.rooms.join` with `ctx.client.http` and `ctx.client.session` there. If you also set a policy, first check that its `allows(ctx.sender)` returns false, or the bot joins twice.
+
 ## Examples
 
 Compile all examples or run them individually:
@@ -66,11 +100,13 @@ zig build examples
 zig build example-event
 zig build example-discover -- matrix.org
 zig build example-sync -- https://matrix.example.org @alice:example.org sync.db < access-token-file
+zig build example-bot-echo -- https://matrix.example.org bot.db @alice:example.org < access-token-file
 ```
 
 - [examples/event.zig](../examples/event.zig) runs completely offline on synthetic JSON to show `parseJson` ownership, typed `Event` handling and malformed item isolation without printing message bodies.
 - [examples/discover.zig](../examples/discover.zig) accepts a Matrix server name (for example `matrix.org`), runs HTTPS homeserver discovery with a finite deadline, and prints the normalized homeserver URL and sanitized versions. Pass only the server name. Avoid entering a full Matrix user ID because `zig build` can repeat the command and its arguments on failure.
 - [examples/sync.zig](../examples/sync.zig) follows an account, saves it to a SQLite database and prints event counts. It reads the access token from stdin. Run it again with the same database to resume.
+- [examples/bot_echo.zig](../examples/bot_echo.zig) answers each text message with a notice that repeats it. After the database, pass the users who can invite the bot, or one server name for all of its users. Without them it joins no room by itself. It reads the access token from stdin and resumes from the database. Give the bot its own account and access token, and keep the token file readable only by you (`chmod 600`). It does not answer in encrypted rooms.
 
 ## Sync
 

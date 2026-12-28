@@ -10,6 +10,11 @@ pub const Options = struct {
     access_token: []const u8,
     scheme_policy: matrix.auth.SchemePolicy = .https_only,
     handlers: Handlers = .{},
+    /// Whose invites the bot accepts by itself. It leaves all others open and never declines them.
+    /// Decided once per invite. `runWithStore` remembers that across restarts, so a new policy does not
+    /// apply to an invite that an earlier run refused, even if the server repeats it. `run` decides again
+    /// on the open ones at every start.
+    invites: InvitePolicy = .nobody,
     /// See `Context.userData`.
     user_data: ?*anyopaque = null,
     /// Also handle events of the bot itself. A bot that answers its own messages never stops.
@@ -24,6 +29,36 @@ pub const Options = struct {
     max_recovered_age_ms: ?u64 = 5 * 60 * 1000,
 };
 
+pub const InvitePolicy = union(enum) {
+    nobody,
+    /// Full user IDs, compared exactly.
+    users: []const []const u8,
+    /// The users of one homeserver, given by its server name as in `@user:server`. Case and port count,
+    /// and subdomains are other servers.
+    server: []const u8,
+
+    pub fn allows(self: InvitePolicy, sender: []const u8) bool {
+        const user = matrix.UserId.parseHistorical(sender) catch return false;
+        return switch (self) {
+            .nobody => false,
+            .users => |users| for (users) |allowed| {
+                if (std.mem.eql(u8, allowed, user.bytes)) break true;
+            } else false,
+            .server => |server| std.mem.eql(u8, server, user.server.bytes),
+        };
+    }
+
+    fn validate(self: InvitePolicy) error{InvalidInvitePolicy}!void {
+        switch (self) {
+            .nobody => {},
+            .users => |users| for (users) |user| {
+                _ = matrix.UserId.parseHistorical(user) catch return error.InvalidInvitePolicy;
+            },
+            .server => |server| _ = matrix.ServerName.parse(server) catch return error.InvalidInvitePolicy,
+        }
+    }
+};
+
 /// Called one at a time, in the order of the server. The next event, the next sync and cancellation
 /// wait until a handler returns. A returned error is logged by name and does not stop the bot.
 pub const Handlers = struct {
@@ -35,7 +70,9 @@ pub const Handlers = struct {
     /// Also called for changes of a name or avatar. `unsigned.prev_content` of `Context.event` holds
     /// the previous membership.
     member: ?*const fn (*Context, Member) anyerror!void = null,
-    /// The bot was invited, possibly before it started. It never joins by itself.
+    /// The bot was invited, possibly before it started. Called for every sender, after the bot tried to
+    /// join if `Options.invites` allows it. Join only what `InvitePolicy.allows` refuses, or the bot
+    /// joins twice.
     invite: ?*const fn (*Context, Member) anyerror!void = null,
     /// Every timeline event, after its specific handler. Includes `m.room.encrypted` events.
     event: ?*const fn (*Context, matrix.Event) anyerror!void = null,
@@ -92,6 +129,8 @@ pub const RunError = error{
     InvalidBaseUrl,
     InsecureBaseUrl,
     InvalidAccessToken,
+    /// `Options.invites` holds something other than valid user IDs or a valid server name.
+    InvalidInvitePolicy,
     /// The homeserver rejected the access token.
     Unauthorized,
     /// The homeserver refused a request for good. The log includes the HTTP status when available.
@@ -244,6 +283,7 @@ pub fn runWithStore(allocator: std.mem.Allocator, io: std.Io, options: Options, 
 fn runAny(allocator: std.mem.Allocator, io: std.Io, options: Options, commands: anytype, comptime Store: type, path: []const u8) RunError!void {
     const durable = Store != void;
     if (comptime std.meta.fieldNames(@TypeOf(commands)).len != 0) @compileError("matrix_bot does not implement commands yet, pass .{}");
+    try options.invites.validate();
 
     var http = matrix.HttpClient.init(allocator, io);
     defer http.deinit();
@@ -271,7 +311,9 @@ fn runAny(allocator: std.mem.Allocator, io: std.Io, options: Options, commands: 
         client.store = db.load(allocator) catch |err| return storageError(err);
         if (client.store.next_batch != null) {
             db.startBot() catch |err| return storageError(err);
-            try bot.drain(&db, true);
+            // An earlier run can have joined without saving that. The first sync tells whether an invite
+            // is still open, so invites wait for it.
+            try bot.drain(&db, true, false);
         }
     }
 
@@ -281,6 +323,8 @@ fn runAny(allocator: std.mem.Allocator, io: std.Io, options: Options, commands: 
     while (true) {
         const first = client.store.next_batch == null;
         var outcome = try client.next(.{
+            // Waiting invites should not wait for the next event too.
+            .timeout_ms = if (resumed) 0 else 30_000,
             .filter = "{\"room\":{\"state\":{\"lazy_load_members\":true}}}",
             // The first sync of a large account is slow.
             .timeout = if (first) .{ .duration = .{ .raw = .fromSeconds(10 * 60), .clock = .awake } } else null,
@@ -297,11 +341,12 @@ fn runAny(allocator: std.mem.Allocator, io: std.Io, options: Options, commands: 
             .updated => |update| {
                 failures = 0;
                 defer resumed = false;
+                for (update.changes.rooms) |room| if (room.membership != .invite) bot.forgetInvite(room.room_id);
                 if (durable) {
                     // Before any handler and before the next sync, which makes the server forget the batch.
                     db.save(allocator, update.changes) catch |err| return storageError(err);
                     if (first) db.startBot() catch |err| return storageError(err);
-                    try bot.drain(&db, resumed);
+                    try bot.drain(&db, resumed, true);
                 } else for (update.changes.rooms) |room| try bot.handleRoom(room, first);
             },
         }
@@ -409,6 +454,9 @@ const Bot = struct {
     options: Options,
     /// Oldest first. A redaction names only the event ID of the reaction.
     reactions: std.ArrayList(KnownReaction) = .empty,
+    /// Invites that `decideInvite` joined or could not join for good, for a run without a database. By
+    /// room ID, which each value also starts with. The sender follows.
+    settled: std.array_hash_map.String([]const u8) = .empty,
     warned_encrypted: bool = false,
     /// `handleEvent` was canceled when only the `event` handler was left.
     canceled_partial: bool = false,
@@ -423,13 +471,16 @@ const Bot = struct {
     fn deinit(self: *Bot) void {
         for (self.reactions.items) |*known| known.arena.deinit();
         self.reactions.deinit(self.allocator);
+        for (self.settled.values()) |entry| self.allocator.free(entry);
+        self.settled.deinit(self.allocator);
     }
 
     fn handleRoom(self: *Bot, room: matrix.SyncStore.RoomChange, first: bool) RunError!void {
         if (room.membership == .invite) {
             for (room.state) |write| {
-                if (std.mem.eql(u8, write.key.event_type, "m.room.member") and self.isOwn(write.key.state_key))
-                    return self.handleEvent(room.room_id, write.event, .invite, false);
+                if (!std.mem.eql(u8, write.key.event_type, "m.room.member") or !self.isOwn(write.key.state_key)) continue;
+                try self.decideInvite({}, room.room_id, write.event);
+                return self.handleEvent(room.room_id, write.event, .invite, false);
             }
             return;
         }
@@ -439,8 +490,9 @@ const Bot = struct {
 
     /// Handles everything that `db` holds and that no run has finished, oldest first. `resumed` applies
     /// the age limit to all of it. Otherwise the limit applies only to rooms with a gap, because the clock
-    /// of another server can be wrong and must not hide a live event.
-    fn drain(self: *Bot, db: anytype, resumed: bool) RunError!void {
+    /// of another server can be wrong and must not hide a live event. Without `invites` it stops before
+    /// them, which come last.
+    fn drain(self: *Bot, db: anytype, resumed: bool, invites: bool) RunError!void {
         var arena: std.heap.ArenaAllocator = .init(self.allocator);
         defer arena.deinit();
         // A batch holds the gap and the events of a room together.
@@ -474,7 +526,12 @@ const Bot = struct {
                         return err;
                     };
                 },
-                .invite => |it| try self.handleEvent(it.room.id, it.event, .invite, false),
+                .invite => |it| {
+                    if (!invites) return;
+                    // Saved before the handler, which can run again without a second decision.
+                    try self.decideInvite(db, it.room.id, it.event);
+                    try self.handleEvent(it.room.id, it.event, .invite, false);
+                },
             }
             db.finishBotItem(item) catch |err| return storageError(err);
         }
@@ -650,6 +707,71 @@ const Bot = struct {
         // Its transaction IDs must not depend on what the specific handler did, which a resumed run skips.
         ctx.actions = 1 << 32;
         self.call(&ctx, "event", handlers.event, event);
+    }
+
+    /// Joins the room of an invite if the policy allows it. Decides once per invite: one that the server
+    /// repeats is decided again only if the outcome of the join is unknown. `db` is a `*Store`, or void to
+    /// remember decisions for this run only.
+    fn decideInvite(self: *Bot, db: anytype, room_id: []const u8, raw: matrix.sync.RawEvent) RunError!void {
+        const durable = @TypeOf(db) != void;
+        try self.io.checkCancel();
+        var decoded = raw.decode(self.allocator) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.InvalidEvent => return,
+        };
+        defer decoded.deinit();
+        const member = Member.parse(decoded.value) catch return;
+        const sender = member.sender orelse return;
+        if (member.membership != .invite or self.isOwn(sender.bytes)) return;
+
+        const settled = if (durable)
+            db.isInviteSettled(room_id, sender) catch |err| return storageError(err)
+        else if (self.settled.get(room_id)) |known| std.mem.eql(u8, known[room_id.len..], sender.bytes) else false;
+        if (settled) return;
+        if (!durable) self.forgetInvite(room_id);
+        if (self.options.invites.allows(sender.bytes)) {
+            if (!try self.joinRoom(room_id)) return;
+        } else if (!durable) return; // The policy stays the same during a run.
+
+        if (durable) {
+            db.settleInvite(room_id, sender) catch |err| return storageError(err);
+        } else {
+            const entry = try std.mem.concat(self.allocator, u8, &.{ room_id, sender.bytes });
+            errdefer self.allocator.free(entry);
+            try self.settled.putNoClobber(self.allocator, entry[0..room_id.len], entry);
+        }
+    }
+
+    /// Returns whether the answer is final. Repeats only a rate limited request, for up to 30 seconds in
+    /// total. The server may have acted on another failed one, and joining again could undo a kick.
+    fn joinRoom(self: *Bot, room_id: []const u8) RunError!bool {
+        const timeout = matrix.HttpClient.default_timeout.toDeadline(self.io);
+        var retries: u8 = 0;
+        while (true) : (retries +|= 1) {
+            var outcome = try matrix.rooms.join(self.client.http, self.allocator, self.client.session, .{ .room = room_id }, .{ .timeout = timeout });
+            defer outcome.deinit(self.allocator);
+            const reason = switch (outcome) {
+                .room_id => return true,
+                .failed => |reason| reason,
+            };
+            const details: RequestFailure = .init(self.io, reason);
+            if (details.status == 429) {
+                const delay = @max(details.retry_after_ms orelse 0, backoff.backoffDelayMs(retries, randomU64(self.io)));
+                if (matrix.HttpClient.sleepBeforeRetry(self.io, timeout.toTimestamp(self.io), delay, null)) |_| continue else |err| switch (err) {
+                    error.Timeout => {},
+                    error.Canceled => return error.Canceled,
+                }
+            }
+            log.warn("cannot accept an invite: {t}, status {?d}, transport {?t}", .{ reason, details.status, details.transport });
+            const status = details.status orelse return reason == .invalid_request;
+            if (status == 401) return error.Unauthorized;
+            return status != 408 and matrix.Outbox.classifyHttpStatus(status) == .terminal;
+        }
+    }
+
+    fn forgetInvite(self: *Bot, room_id: []const u8) void {
+        const known = self.settled.fetchSwapRemove(room_id) orelse return;
+        self.allocator.free(known.value);
     }
 
     fn call(self: *Bot, ctx: *Context, comptime name: []const u8, handler: anytype, value: anytype) void {
