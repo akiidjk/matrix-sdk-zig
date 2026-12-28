@@ -291,6 +291,27 @@ test "sendText refuses rooms known as encrypted or not joined before connecting"
     try std.testing.expectEqual(0, fixture.server.accepted.load(.acquire));
 }
 
+test "a room that the session created counts as joined only until the store lists it" {
+    var fixture: Fixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const store = &fixture.client.store;
+    store.deinit();
+    store.* = .init(std.testing.allocator);
+    try fixture.expectFailure(message, .not_joined);
+    var sent = try fixture.client.sendText(std.testing.allocator, message, .{ .created_room = true });
+    defer sent.deinit(std.testing.allocator);
+    try std.testing.expect(sent == .sent);
+    // The encryption check comes first.
+    try std.testing.expectEqual(2, fixture.server.requests.load(.acquire));
+
+    try step(store, null, comptime batch("s1", "leave", message.room_id, "{}"));
+    var left = try fixture.client.sendText(std.testing.allocator, message, .{ .created_room = true });
+    defer left.deinit(std.testing.allocator);
+    try std.testing.expect(left.failed == .not_joined);
+    try std.testing.expectEqual(2, fixture.server.requests.load(.acquire));
+}
+
 test "sendText refuses an encrypted room after an invite replaced its state" {
     var fixture: Fixture = undefined;
     try fixture.init();

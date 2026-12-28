@@ -87,14 +87,61 @@ fn chart(ctx: *bot.Context, _: struct {}) !void {
 | `upload(room_id, bytes, options)` | Uploads a file for that room and returns its source |
 | `sendMedia(room_id, content)` | Sends an uploaded image, file, audio or video to a joined room |
 
+[Room actions](#bot-room-actions) create and change rooms.
+
 After an edit or a reaction, `reply` and `react` refer to the original message. For HTML and mentions in `send` and `edit`, pass `text.message(.text)` of a [`matrix.FormattedText`](#send-text). `send` and `sendMedia` do not post into threads.
 
 `lastEventId()` returns the ID of the event that the last action sent. Copy it to use it after the handler. If an action returns `error.RequestFailed`, `lastFailure()` holds the HTTP status and the Matrix error code.
 
-- The bot repeats an action after a rate limit or another transient failure, for up to 30 seconds in total (5 minutes by default for uploads). It gives up at once if the server asks for a longer delay. It repeats an upload only after a rate limit, because the server may have stored it after any other failure. `matrix.rooms` functions make a single attempt.
+- The bot repeats these actions after a rate limit or another transient failure, for up to 30 seconds in total (5 minutes by default for uploads). It gives up at once if the server asks for a longer delay. It repeats an upload only after a rate limit, because the server may have stored it after any other failure. `matrix.rooms` functions make a single attempt.
 - A transaction ID depends on the event and on the number of actions before it. If a handler runs again after a crash and takes the same actions, the server recognizes them. If it takes others, the server can mistake a new message for an old one. An upload has no transaction ID, so it is stored again.
 - Encrypted rooms receive nothing: actions return `error.EncryptedRoom`, and `upload` checks the room before each attempt. If the server does not say whether the room is encrypted, they fail too. Only `redact` works there, because Matrix never encrypts redactions.
 - An `invite` handler can only `upload`. An invite has no event ID, so `reply` and `react` return `error.NotJoined` and the others `error.MissingEventId`.
+
+### Bot room actions
+
+This command creates a room. If the outcome is unknown, or the command ran before, it tells the admins which room to check:
+
+```zig
+fn create(ctx: *bot.Context, args: struct { name: []const u8 }) !void {
+    // Unique to this message, and the same if the handler runs again.
+    var digest: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(ctx.event_id.?, &digest, .{});
+    const alias = std.fmt.bytesToHex(digest, .lower);
+    const room_id = ctx.createRoom(.{ .name = args.name, .room_alias_name = &alias }) catch |err| {
+        const found = try ctx.findRoom(&alias) orelse return err;
+        return ctx.send("!admins:example.org", .{ .body = found });
+    };
+    try ctx.send(room_id, .{ .body = "Welcome" });
+    try ctx.setUserLevel(room_id, ctx.sender, 50);
+    try ctx.invite(room_id, ctx.sender);
+    try ctx.react("✅");
+}
+```
+
+| Action | Effect |
+| --- | --- |
+| `createRoom(request)`, `createSpace(request)` | Creates a room or Space from a `matrix.rooms.CreateRequest` and returns its ID |
+| `findRoom(alias_name)` | Returns the ID of the room that this alias names now, or null. The bot must have created it and be in it. |
+| `invite(room_id, user_id)` | Invites a user |
+| `kick(room_id, user_id, reason)`, `ban(room_id, user_id, reason)` | Removes a user. The reason can be null. |
+| `setName(room_id, name)`, `setTopic(room_id, topic)` | Changes the name or topic |
+| `setAvatar(room_id, source)` | Changes the avatar to an image from `upload` |
+| `setUserLevel(room_id, user_id, level)` | Changes one power level and keeps the other content |
+| `moveRoom(room_id, .{ .from = space_id, .to = space_id })` | Moves a room or Space from one Space to another |
+
+The homeserver checks whether the bot may do this. If it refuses, the action returns `error.RequestFailed`. Protect such commands with [permissions](#bot-permissions), because everyone who can run them acts with the rights of the bot.
+
+- A room works with all actions as soon as `createRoom` or `findRoom` returns its ID. If the server encrypts new rooms, messages and uploads return `error.EncryptedRoom`.
+- Only a rate limited request is repeated, except as described for `createRoom` below, for up to 30 seconds in total. After any other failure the server may have acted, and a second request could undo what someone did since.
+- `error.CreationUnknown` means that the room may exist, for example after a timeout. Do not create it again. Set `room_alias_name` and call `findRoom`. Without an alias, look for the room after the next syncs. With `invite`, `initial_state` or `power_level_content_override` in the request, any error of the server is unknown too, even a rate limit, and nothing is repeated, because Synapse applies them after it stored the room. Prefer the `invite` action.
+- A handler that runs again after a crash creates again. With an alias the server refuses that and `findRoom` returns the first room if the alias still names it. Without one there are two rooms.
+- `findRoom` proves what the alias names now, that the bot created that room, and that the bot is in it. It does not prove that this alias belonged to the room when the bot created it. Others can take an alias or point it at another room of the bot. Never invite a user or give them power because of the alias alone, and never look up an alias that a user chose for that purpose.
+- To recognize the room for certain, put your own ID of the request into `creation_content`, for example `{"org.example.request":"$event"}`. After `findRoom`, read `m.room.create` with `matrix.rooms.getState` and compare it. That content never changes, apart from a redaction, which can remove the ID.
+- `findRoom` returns `error.NotOwnRoom` if someone else created the room, or the bot is not in it. After a timeout the server can still be working, so null or this error can come too early.
+- `setUserLevel` returns `error.RoomCreator` for the creators of a room from version 12 on, whose level cannot change. It returns `error.UnknownCreators` if it cannot tell who they are. A change that someone else makes in the same moment can be lost.
+- `moveRoom` first checks that the bot is in both Spaces and that the new one is a Space. It adds the room to the new Space before it removes it from the old one. `error.PartialMove` means that the room may still be in both. Call `moveRoom` again to finish. It keeps the `m.space.parent` and the join rule of the room, so a rule that names the old Space still admits its members.
+- The server can read names, topics and avatars, also of encrypted rooms.
 
 ### Bot commands
 

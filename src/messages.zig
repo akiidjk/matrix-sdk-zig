@@ -23,7 +23,8 @@ pub const Direction = enum {
 /// its `to` token to its `from` token.
 pub const Request = struct {
     room_id: []const u8,
-    /// Nonempty `prev_batch` or `next_batch` token of a sync, or `end` of the previous page.
+    /// Nonempty `prev_batch` or `next_batch` token of a sync, or `end` of the previous page. See `getFirst`
+    /// to start without one.
     from: []const u8,
     dir: Direction,
     /// Token at which to stop. Null or empty, as `from` of a `SyncStore.Gap` can be, means none.
@@ -32,6 +33,15 @@ pub const Request = struct {
     limit: ?u32 = null,
     /// Sent unchanged. The specification allows only an inline `RoomEventFilter` JSON object here,
     /// so servers can reject the filter ID that `/sync` accepts.
+    filter: ?[]const u8 = null,
+};
+
+/// Slices are borrowed for the duration of the call. The fields are those of `Request`.
+pub const FirstRequest = struct {
+    room_id: []const u8,
+    /// `forward` starts at the first event that the user can see, `backward` at the last one.
+    dir: Direction,
+    limit: ?u32 = null,
     filter: ?[]const u8 = null,
 };
 
@@ -142,10 +152,20 @@ pub fn get(
     request: Request,
     options: Options,
 ) Error!Outcome {
-    if (!isValid(request)) return .{ .failed = .invalid_request };
+    return getPage(client, allocator, session, request, request.from, options);
+}
+
+/// Like `get`, for the first page in a direction, which needs no token. Continue with `get` from `Page.end`.
+pub fn getFirst(client: *HttpClient, allocator: std.mem.Allocator, session: *const Session, request: FirstRequest, options: Options) Error!Outcome {
+    return getPage(client, allocator, session, request, null, options);
+}
+
+/// `request` is a `Request` or `FirstRequest`.
+fn getPage(client: *HttpClient, allocator: std.mem.Allocator, session: *const Session, request: anytype, from: ?[]const u8, options: Options) Error!Outcome {
+    if (!isValid(request.room_id, from, request.filter)) return .{ .failed = .invalid_request };
     var path: std.Io.Writer.Allocating = .init(allocator);
     defer path.deinit();
-    writePath(&path.writer, request) catch return error.OutOfMemory;
+    writePath(&path.writer, request, from) catch return error.OutOfMemory;
     const target = endpoint.url(allocator, session.base_url, session.scheme_policy, path.written()) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         error.InvalidBaseUrl => return .{ .failed = .invalid_base_url },
@@ -181,21 +201,22 @@ pub fn get(
     return .{ .received = .{ .body = body, .doc = doc } };
 }
 
-fn isValid(request: Request) bool {
-    _ = identifiers.RoomId.parse(request.room_id) catch return false;
-    for ([_]?[]const u8{ request.from, request.filter }) |optional| {
+fn isValid(room_id: []const u8, from: ?[]const u8, filter: ?[]const u8) bool {
+    _ = identifiers.RoomId.parse(room_id) catch return false;
+    for ([_]?[]const u8{ from, filter }) |optional| {
         if (optional) |value| if (value.len == 0) return false;
     }
     return true;
 }
 
-fn writePath(w: *std.Io.Writer, request: Request) std.Io.Writer.Error!void {
+fn writePath(w: *std.Io.Writer, request: anytype, from: ?[]const u8) std.Io.Writer.Error!void {
     const dir = switch (request.dir) {
         .backward => "b",
         .forward => "f",
     };
-    try w.print("/_matrix/client/v3/rooms/{f}/messages?dir={s}&from={f}", .{ uri.escaped(request.room_id), dir, uri.escaped(request.from) });
-    if (request.to) |to| if (to.len != 0) try w.print("&to={f}", .{uri.escaped(to)});
+    try w.print("/_matrix/client/v3/rooms/{f}/messages?dir={s}", .{ uri.escaped(request.room_id), dir });
+    if (from) |token| try w.print("&from={f}", .{uri.escaped(token)});
+    if (@TypeOf(request) == Request) if (request.to) |to| if (to.len != 0) try w.print("&to={f}", .{uri.escaped(to)});
     if (request.limit) |limit| try w.print("&limit={d}", .{limit});
     if (request.filter) |filter| try w.print("&filter={f}", .{uri.escaped(filter)});
 }

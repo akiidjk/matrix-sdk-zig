@@ -92,6 +92,9 @@ pub const Options = struct {
     max_body_bytes: usize = default_max_body_bytes,
     /// Covers the encryption check and the send together.
     timeout: std.Io.Timeout = HttpClient.default_timeout,
+    /// This session created the room, so it counts as joined while `SyncClient.store` does not list it.
+    /// The server is still asked about encryption. What the store lists takes precedence.
+    created_room: bool = false,
 };
 
 pub const Sent = struct {
@@ -104,7 +107,7 @@ pub const Sent = struct {
 pub const Failure = union(enum) {
     /// The room has an `m.room.encryption` event, in the store or on the server.
     encrypted_room,
-    /// `SyncClient.store` does not list the room as joined.
+    /// `SyncClient.store` does not list the room as joined. See `Options.created_room`.
     not_joined,
     /// The server did not say whether the room is encrypted.
     encryption_check: CheckFailure,
@@ -179,7 +182,7 @@ pub fn newTransactionId(io: std.Io) [32]u8 {
 /// Sends one unencrypted text message as `client.session`. Never retries or follows redirects.
 ///
 /// Refuses before any network I/O unless `client.store` lists the room as joined and without
-/// encryption. The store cannot prove that a room is unencrypted, because a filter, a malformed
+/// encryption, except as `Options.created_room` allows. The store cannot prove that a room is unencrypted, because a filter, a malformed
 /// event or an incomplete restore can hide the event. So each call also asks the server, and sends
 /// only if it answers 404 `M_NOT_FOUND`. Matrix has no conditional send: a room encrypted between
 /// that answer and the send still receives plaintext.
@@ -303,7 +306,7 @@ fn sendContent(
     sticky_duration_ms: ?u64,
     options: Options,
 ) Error!Outcome {
-    if (try storeRefusal(client, room_id)) |reason| return .{ .failed = reason };
+    if (try storeRefusal(client, room_id, options.created_room)) |reason| return .{ .failed = reason };
 
     const session = client.session;
     const rooms_url = endpoint.url(allocator, session.base_url, session.scheme_policy, "/_matrix/client/v3/rooms/") catch |err| switch (err) {
@@ -328,7 +331,7 @@ fn sendContent(
         .credential_policy = credential_policy,
     })) |reason| return .{ .failed = reason };
     // A concurrent sync may have learned more during the check.
-    if (try storeRefusal(client, room_id)) |reason| return .{ .failed = reason };
+    if (try storeRefusal(client, room_id, options.created_room)) |reason| return .{ .failed = reason };
 
     const base = try roomUrl(allocator, rooms_url, room_id, send_path, transaction_id);
     defer allocator.free(base);
@@ -363,12 +366,13 @@ fn sendContent(
     return .{ .sent = .{ .event_id = try allocator.dupe(u8, event_id.bytes) } };
 }
 
-/// Null when the store lists the room as joined and knows no encryption event.
-fn storeRefusal(client: *SyncClient, room_id: []const u8) std.Io.Cancelable!?Failure {
+/// Null when the store lists the room as joined and knows no encryption event, or does not list it yet
+/// and `created` is set.
+fn storeRefusal(client: *SyncClient, room_id: []const u8, created: bool) std.Io.Cancelable!?Failure {
     const io = client.http.client.io;
     try client.store_mutex.lock(io);
     defer client.store_mutex.unlock(io);
-    const room = client.store.room(room_id) orelse return .not_joined;
+    const room = client.store.room(room_id) orelse return if (created) null else .not_joined;
     // Encryption cannot be turned off, so the event counts whatever its content.
     if (room.stateEvent("m.room.encryption", "") != null) return .encrypted_room;
     return if (room.membership == .join) null else .not_joined;
