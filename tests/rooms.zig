@@ -2,6 +2,10 @@ const std = @import("std");
 const matrix = @import("matrix");
 const account_data = matrix.account_data;
 const rooms = matrix.rooms;
+const spaces = matrix.spaces;
+const SyncStore = matrix.SyncStore;
+const batches = @import("support/sync_batches.zig");
+const fixtures = @import("support/space_rooms.zig");
 const oom = @import("support/oom.zig");
 const TestServer = @import("support/TestServer.zig");
 
@@ -14,6 +18,16 @@ const default_body = "{\"room_id\":\"!new:example.org\",\"filter_id\":\"66 6\",\
 /// A member event with a duplicate key next to a valid one.
 const dupes_body = "{\"chunk\":[{\"type\":\"m.room.member\",\"state_key\":\"@a:x\",\"state_key\":\"@c:x\"},{\"type\":\"m.room.member\",\"state_key\":\"@b:x\"}]}";
 
+/// Power levels by first path segment. Writes there succeed, except under `/levels-limited`.
+const levels_bodies = [_][2][]const u8{
+    .{ "/levels/", "{\"ban\":50,\"org.x\":{\"big\":12345678901234567890,\"list\":[1.50,null,{\"k\":\"\\u00e9\"}]},\"users\":{\"@admin:x\":100,\"@b:x\":0},\"events\":{\"m.room.name\":50,\"org.x.event\":75},\"notifications\":{\"room\":20,\"org.x\":3},\"users_default\":0}" },
+    .{ "/levels-legacy/", "{\"users\":{\"@admin:x\":\" +100 \",\"@b:x\":\"7\"},\"ban\":50.0}" },
+    .{ "/levels-empty/", "{\"ban\":60}" },
+    .{ "/levels-array/", "{\"users\":[]}" },
+    .{ "/levels-text/", "{\"users\":{\"@admin:x\":\"100\"}}" },
+    .{ "/levels-limited/", "{}" },
+};
+
 /// The first path segment selects a failure.
 fn handle(_: std.Io, target: []const u8, w: *std.Io.Writer, state: *TestServer) !bool {
     if (!std.mem.eql(u8, state.lastHeader("authorization") orelse "", "Bearer " ++ token))
@@ -21,9 +35,12 @@ fn handle(_: std.Io, target: []const u8, w: *std.Io.Writer, state: *TestServer) 
     const reads = std.mem.eql(u8, state.lastMethod(), "GET");
     if (!reads and !std.mem.eql(u8, state.lastHeader("content-type") orelse "", "application/json")) return error.UnexpectedContentType;
     if (reads and state.lastHeader("content-type") != null) return error.UnexpectedContentType;
+    if (reads) for (levels_bodies) |entry| {
+        if (std.mem.startsWith(u8, target, entry[0]) and std.mem.endsWith(u8, target, "/state/m.room.power_levels")) return TestServer.replyJson(w, "200 OK", entry[1]);
+    };
     if (std.mem.startsWith(u8, target, "/forbidden")) return TestServer.replyJson(w, "403 Forbidden", "{\"errcode\":\"M_FORBIDDEN\",\"error\":\"No\"}");
     if (std.mem.startsWith(u8, target, "/missing")) return TestServer.replyJson(w, "404 Not Found", "{\"errcode\":\"M_NOT_FOUND\",\"error\":\"No\"}");
-    if (std.mem.startsWith(u8, target, "/limited")) {
+    if (std.mem.startsWith(u8, target, "/limited") or std.mem.startsWith(u8, target, "/levels-limited")) {
         const body = "{\"errcode\":\"M_LIMIT_EXCEEDED\",\"error\":\"Slow\",\"retry_after_ms\":0}";
         try w.print("HTTP/1.1 429 Too Many Requests\r\nRetry-After: 0\r\nContent-Length: {d}\r\n\r\n{s}", .{ body.len, body });
         return true;
@@ -105,6 +122,8 @@ const Call = enum {
     members,
     get_state,
     put_state,
+    add_child,
+    remove_child,
     redact,
     get_account_data,
     set_account_data,
@@ -131,6 +150,8 @@ const Call = enum {
             .members => failure(allocator, try rooms.members(http, allocator, &session, .{ .room_id = room_id }, options)),
             .get_state => failure(allocator, try rooms.getState(http, allocator, &session, .{ .room_id = room_id, .event_type = "m.room.topic" }, options)),
             .put_state => failure(allocator, try rooms.putState(http, allocator, &session, .{ .room_id = room_id, .event_type = "m.room.topic", .content = "{}" }, options)),
+            .add_child => failure(allocator, try spaces.addChild(http, allocator, &session, .{ .space_id = room_id, .room_id = "!c", .via = &.{"x"}, .order = "a", .suggested = true }, options)),
+            .remove_child => failure(allocator, try spaces.removeChild(http, allocator, &session, .{ .space_id = room_id, .room_id = "!c" }, options)),
             .redact => failure(allocator, try rooms.redact(http, allocator, &session, .{ .room_id = room_id, .event_id = "$e", .transaction_id = "t" }, options)),
             .get_account_data => failure(allocator, try account_data.get(http, allocator, &session, "m.direct", .{ .max_body_bytes = options.max_body_bytes, .timeout = options.timeout })),
             .set_account_data => failure(allocator, try account_data.set(http, allocator, &session, "m.direct", "{}", .{ .max_body_bytes = options.max_body_bytes, .timeout = options.timeout })),
@@ -389,6 +410,185 @@ test "state is read and written under an encoded type and state key" {
     try fixture.expectRequest("PUT", room_path ++ "/state/m.space.child/%21c%3Ax", " {\"via\":[\"x\"],\"order\":1.0}");
 }
 
+test "a Space child is added with its servers and removed with an empty object" {
+    const allocator = std.testing.allocator;
+    var fixture: Fixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const http = &fixture.client;
+    const child_path = room_path ++ "/state/m.space.child/%21c%2Fd%3Ax";
+
+    var added = try spaces.addChild(http, allocator, &fixture.session, .{ .space_id = room_id, .room_id = "!c/d:x", .via = &.{ "x", "[::1]:8448" } }, .{});
+    defer added.deinit(allocator);
+    try std.testing.expectEqualStrings("$new:example.org", added.sent.event_id);
+    try fixture.expectRequest("PUT", child_path, "{\"via\":[\"x\",\"[::1]:8448\"]}");
+
+    var ordered = try spaces.addChild(http, allocator, &fixture.session, .{ .space_id = room_id, .room_id = "!hash", .via = &.{"x"}, .order = " \"~", .suggested = true }, .{});
+    defer ordered.deinit(allocator);
+    try fixture.expectRequest("PUT", room_path ++ "/state/m.space.child/%21hash", "{\"via\":[\"x\"],\"order\":\" \\\"~\",\"suggested\":true}");
+
+    var removed = try spaces.removeChild(http, allocator, &fixture.session, .{ .space_id = room_id, .room_id = "!c/d:x" }, .{});
+    defer removed.deinit(allocator);
+    try std.testing.expectEqualStrings("$new:example.org", removed.sent.event_id);
+    try fixture.expectRequest("PUT", child_path, "{}");
+    try std.testing.expectEqual(3, fixture.server.requests.load(.acquire));
+}
+
+test "invalid Space children are refused before connecting" {
+    const allocator = std.testing.allocator;
+    var fixture: Fixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const http = &fixture.client;
+    for ([_]spaces.AddChildRequest{
+        .{ .space_id = "#a:x", .room_id = "!c", .via = &.{"x"} },
+        .{ .space_id = room_id, .room_id = "#c:x", .via = &.{"x"} },
+        .{ .space_id = room_id, .room_id = "", .via = &.{"x"} },
+        .{ .space_id = room_id, .room_id = "!c", .via = &.{} },
+        .{ .space_id = room_id, .room_id = "!c", .via = &.{ "x", "not a server" } },
+        .{ .space_id = room_id, .room_id = "!c", .via = &.{"x"}, .order = "" },
+        .{ .space_id = room_id, .room_id = "!c", .via = &.{"x"}, .order = "\x1f" },
+        .{ .space_id = room_id, .room_id = "!c", .via = &.{"x"}, .order = "\x7f" },
+        .{ .space_id = room_id, .room_id = "!c", .via = &.{"x"}, .order = &@as([51]u8, @splat('a')) },
+    }) |invalid| try expectRefused(allocator, spaces.addChild(http, allocator, &fixture.session, invalid, .{}));
+    for ([_]spaces.RemoveChildRequest{
+        .{ .space_id = "#a:x", .room_id = "!c" },
+        .{ .space_id = room_id, .room_id = "" },
+        .{ .space_id = room_id, .room_id = "#c:x" },
+    }) |invalid| try expectRefused(allocator, spaces.removeChild(http, allocator, &fixture.session, invalid, .{}));
+    try std.testing.expectEqual(0, fixture.server.accepted.load(.acquire));
+}
+
+fn createEvent(comptime version: []const u8, comptime extra: []const u8) []const u8 {
+    return fixtures.event("m.room.create", "", "@owner:x", "1", "{\"room_version\":\"" ++ version ++ "\"" ++ extra ++ "}");
+}
+
+fn storeWith(comptime section: []const u8, comptime events: []const []const u8) !SyncStore {
+    var store: SyncStore = .init(std.testing.allocator);
+    errdefer store.deinit();
+    try batches.step(&store, null, comptime fixtures.batch("s1", section, &.{fixtures.room(room_id, events)}));
+    return store;
+}
+
+const levels_path = room_path ++ "/state/m.room.power_levels";
+
+test "setUserLevel changes one user and keeps everything else" {
+    const allocator = std.testing.allocator;
+    var fixture: Fixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const Case = struct { version: []const u8, path: []const u8, user: []const u8, level: i64, body: []const u8 };
+    var requests: usize = 0;
+    inline for (comptime [_]Case{
+        .{ .version = "12", .path = "/levels", .user = "@b:x", .level = 50, .body = "{\"ban\":50,\"org.x\":{\"big\":12345678901234567890,\"list\":[1.50,null,{\"k\":\"é\"}]},\"users\":{\"@admin:x\":100,\"@b:x\":50},\"events\":{\"m.room.name\":50,\"org.x.event\":75},\"notifications\":{\"room\":20,\"org.x\":3},\"users_default\":0}" },
+        .{ .version = "11", .path = "/levels-empty", .user = "@new/é:x", .level = -9007199254740991, .body = "{\"ban\":60,\"users\":{\"@new/é:x\":-9007199254740991}}" },
+        // Creators have no special level before version 12, whatever `additional_creators` says.
+        .{ .version = "11", .path = "/levels-empty", .user = "@owner:x", .level = 9007199254740991, .body = "{\"ban\":60,\"users\":{\"@owner:x\":9007199254740991}}" },
+        .{ .version = "11", .path = "/levels-empty", .user = "@second:x", .level = 1, .body = "{\"ban\":60,\"users\":{\"@second:x\":1}}" },
+        .{ .version = "1", .path = "/levels-legacy", .user = "@b:x", .level = 8, .body = "{\"users\":{\"@admin:x\":\" +100 \",\"@b:x\":8},\"ban\":50.0}" },
+    }) |case| {
+        var store = try storeWith("join", &.{createEvent(case.version, ",\"creator\":\"@owner:x\",\"additional_creators\":[\"@second:x\"]")});
+        defer store.deinit();
+        try fixture.usePath(case.path);
+        var outcome = try rooms.setUserLevel(&fixture.client, allocator, &fixture.session, &store, .{ .room_id = room_id, .user_id = case.user, .level = case.level }, .{});
+        defer outcome.deinit(allocator);
+        try std.testing.expectEqualStrings("$new:example.org", outcome.sent.event_id);
+        try fixture.expectRequest("PUT", case.path ++ levels_path, case.body);
+        requests += 2;
+        try std.testing.expectEqual(requests, fixture.server.requests.load(.acquire));
+    }
+}
+
+test "setUserLevel refuses creators, unproven creators and invalid input before connecting" {
+    const allocator = std.testing.allocator;
+    var fixture: Fixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const http = &fixture.client;
+    const Tag = std.meta.Tag(rooms.UserLevelOutcome);
+    const Case = struct { section: []const u8 = "join", events: []const []const u8, user: []const u8 = "@b:x", expected: Tag };
+    inline for (comptime [_]Case{
+        .{ .events = &.{createEvent("12", "")}, .user = "@owner:x", .expected = .creator },
+        .{ .events = &.{createEvent("12", ",\"additional_creators\":[\"@other:x\",\"@b:x\"]")}, .expected = .creator },
+        .{ .events = &.{createEvent("12", ",\"additional_creators\":\"@b:x\"")}, .expected = .unknown_creators },
+        .{ .events = &.{createEvent("org.example.next", "")}, .expected = .unknown_creators },
+        .{ .events = &.{fixtures.event("m.room.topic", "", "@owner:x", "1", "{}")}, .expected = .unknown_creators },
+        .{ .events = &.{"{\"type\":\"m.room.create\",\"state_key\":\"\",\"content\":{\"room_version\":\"12\"}}"}, .expected = .unknown_creators },
+        .{ .section = "leave", .events = &.{createEvent("12", "")}, .expected = .unknown_creators },
+    }) |case| {
+        var store = try storeWith(case.section, case.events);
+        defer store.deinit();
+        var outcome = try rooms.setUserLevel(http, allocator, &fixture.session, &store, .{ .room_id = room_id, .user_id = case.user, .level = 50 }, .{});
+        defer outcome.deinit(allocator);
+        try std.testing.expectEqual(case.expected, std.meta.activeTag(outcome));
+    }
+
+    var store = try storeWith("join", &.{createEvent("12", "")});
+    defer store.deinit();
+    var unknown = try rooms.setUserLevel(http, allocator, &fixture.session, &store, .{ .room_id = "!unknown", .user_id = "@b:x", .level = 50 }, .{});
+    defer unknown.deinit(allocator);
+    try std.testing.expect(unknown == .unknown_creators);
+    for ([_]rooms.UserLevelRequest{
+        .{ .room_id = "#a:x", .user_id = "@b:x", .level = 50 },
+        .{ .room_id = room_id, .user_id = "b", .level = 50 },
+        .{ .room_id = room_id, .user_id = "@\xff:x", .level = 50 },
+        .{ .room_id = room_id, .user_id = "@b:x", .level = 9007199254740992 },
+        .{ .room_id = room_id, .user_id = "@b:x", .level = std.math.minInt(i64) },
+    }) |invalid| try expectRefused(allocator, rooms.setUserLevel(http, allocator, &fixture.session, &store, invalid, .{}));
+    try std.testing.expectEqual(0, fixture.server.accepted.load(.acquire));
+}
+
+test "setUserLevel tells a failed read from a failed write and retries neither" {
+    const allocator = std.testing.allocator;
+    var fixture: Fixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    var store = try storeWith("join", &.{createEvent("12", "")});
+    defer store.deinit();
+    const Case = struct { path: []const u8, requests: usize = 1, outcome: std.meta.Tag(rooms.UserLevelOutcome) = .read_failed, reason: std.meta.Tag(rooms.Failure) };
+    var requests: usize = 0;
+    for ([_]Case{
+        .{ .path = "/missing", .reason = .matrix_error },
+        .{ .path = "/limited", .reason = .matrix_error },
+        .{ .path = "/drop", .reason = .transport },
+        .{ .path = "/array", .reason = .invalid_response },
+        .{ .path = "/levels-array", .reason = .invalid_response },
+        // Version 12 does not accept a level written as a string.
+        .{ .path = "/levels-text", .reason = .invalid_response },
+        .{ .path = "/levels-limited", .requests = 2, .outcome = .failed, .reason = .matrix_error },
+    }) |case| {
+        try fixture.usePath(case.path);
+        var outcome = try rooms.setUserLevel(&fixture.client, allocator, &fixture.session, &store, .{ .room_id = room_id, .user_id = "@b:x", .level = 50 }, .{});
+        defer outcome.deinit(allocator);
+        try std.testing.expectEqual(case.outcome, std.meta.activeTag(outcome));
+        const reason = switch (outcome) {
+            .read_failed, .failed => |reason| reason,
+            else => unreachable,
+        };
+        try std.testing.expectEqual(case.reason, std.meta.activeTag(reason));
+        if (std.mem.endsWith(u8, case.path, "limited")) try std.testing.expectEqualStrings("0", reason.matrix_error.retry_after.?);
+        requests += case.requests;
+        try std.testing.expectEqual(requests, fixture.server.requests.load(.acquire));
+    }
+}
+
+test "setUserLevel cleans up after every allocation failure" {
+    var fixture: Fixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    var store = try storeWith("join", &.{createEvent("12", ",\"additional_creators\":[\"@second:x\"]")});
+    defer store.deinit();
+    for ([_][]const u8{ "/levels", "/levels-empty", "/levels-array", "/levels-limited", "/limited" }) |path| {
+        try fixture.usePath(path);
+        try oom.sweep(struct {
+            fn run(allocator: std.mem.Allocator, target: *Fixture, rooms_store: *const SyncStore) !void {
+                var outcome = try rooms.setUserLevel(&target.client, allocator, &target.session, rooms_store, .{ .room_id = room_id, .user_id = "@b:x", .level = 50 }, .{});
+                outcome.deinit(allocator);
+            }
+        }.run, .{ &fixture, &store });
+    }
+}
+
 test "redact puts an encoded path and an optional reason" {
     const allocator = std.testing.allocator;
     var fixture: Fixture = undefined;
@@ -556,7 +756,7 @@ test "every endpoint classifies failures after one attempt" {
         try std.testing.expectEqualStrings("M_UNKNOWN_TOKEN", reason.matrix_error.value.errcode);
         requests += 1;
     }
-    for ([_]Call{ .create, .join, .knock, .filter, .members, .put_state, .redact, .upgrade }) |call| for ([_][]const u8{ "/wrong-type", "/wrong-id", "/long" }) |path| {
+    for ([_]Call{ .create, .join, .knock, .filter, .members, .put_state, .add_child, .remove_child, .redact, .upgrade }) |call| for ([_][]const u8{ "/wrong-type", "/wrong-id", "/long" }) |path| {
         try fixture.usePath(path);
         var reason = (try call.run(&fixture, fixture.session, allocator, .{})).?;
         defer reason.deinit();

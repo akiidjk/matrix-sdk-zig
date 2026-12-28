@@ -87,6 +87,24 @@ var created = try matrix.rooms.create(&http, allocator, &session, .{ .name = "Pl
 defer created.deinit(allocator);
 ```
 
+`setUserLevel` changes the power level of one user and keeps the rest of `m.room.power_levels`. The room must be joined and synced so the store can identify its creators. The SDK reads the latest levels from the server before writing. If the event is missing, the read fails and the SDK leaves the room unchanged. A concurrent change between the read and write can be lost.
+
+```zig
+var promoted = try matrix.rooms.setUserLevel(&http, allocator, &session, &client.store, .{
+    .room_id = room_id,
+    .user_id = "@bob:example.org",
+    .level = 50,
+}, .{});
+defer promoted.deinit(allocator);
+switch (promoted) {
+    .sent => {}, // The store follows with the next sync.
+    .creator => std.log.info("creators already have the highest level", .{}), // Room version 12.
+    .unknown_creators => return error.RoomNotSynced, // Or a room version that the SDK does not know.
+    .read_failed => return error.NothingChanged,
+    .failed => return error.NotConfirmed, // The write can still have been applied. Do not just repeat it.
+}
+```
+
 ## Send text
 
 ```zig
@@ -268,6 +286,18 @@ Edit only your own messages, and always pass the ID of the original event. `prev
 var tree = try matrix.spaces.walk(allocator, &client.store, space_id, .{});
 defer tree.deinit();
 for (tree.nodes) |node| std.log.info("depth {d}, {t}", .{ node.depth, node.expansion });
+```
+
+`spaces.addChild` and `spaces.removeChild` change the rooms of a Space. `via` names servers through which others can join the child. Adding a child again replaces the entire child link, including any extension fields. Neither operation changes `m.space.parent` in the child room.
+
+```zig
+var added = try matrix.spaces.addChild(&http, allocator, &session, .{
+    .space_id = space_id,
+    .room_id = room_id,
+    .via = &.{"example.org"},
+}, .{});
+defer added.deinit(allocator);
+if (added == .failed) return error.AddChildFailed;
 ```
 
 ## Room directory

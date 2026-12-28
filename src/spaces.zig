@@ -1,5 +1,6 @@
 //! Matrix v1.19 Spaces: `GET /_matrix/client/v1/rooms/{roomId}/hierarchy`, which also covers rooms the
-//! user has not joined, and lookups in the state of joined rooms in a `SyncStore`.
+//! user has not joined, changes to the children of a Space, and lookups in the state of joined rooms
+//! in a `SyncStore`.
 const std = @import("std");
 const community_events = @import("community_events.zig");
 const endpoint = @import("endpoint.zig");
@@ -12,6 +13,7 @@ const room_summary = @import("room_summary.zig");
 const string = room_summary.string;
 const rooms_api = @import("rooms.zig");
 const secret = @import("secret.zig");
+const ServerName = @import("ServerName.zig");
 const Session = @import("auth.zig").Session;
 const sync = @import("sync.zig");
 const SyncStore = @import("SyncStore.zig");
@@ -220,6 +222,60 @@ pub fn hierarchy(
         error.InvalidHierarchyResponse => return .{ .failed = .invalid_response },
     };
     return .{ .page = page };
+}
+
+/// Slices are borrowed for the duration of the call.
+pub const AddChildRequest = struct {
+    space_id: []const u8,
+    /// The room or Space to add.
+    room_id: []const u8,
+    /// Names of servers through which others can join the child. At least one.
+    via: []const []const u8,
+    /// Sorts the children: one to 50 bytes between U+0020 and U+007E. Children without it come last.
+    order: ?[]const u8 = null,
+    suggested: bool = false,
+};
+
+/// Adds a child to a Space with one `rooms.putState` of `m.space.child`. Replaces the whole event of an
+/// existing child, so repeat its `order` and `suggested` to keep them. Does not check that
+/// `space_id` is a Space, and does not send `m.space.parent` to the child.
+pub fn addChild(client: *HttpClient, allocator: std.mem.Allocator, session: *const Session, request: AddChildRequest, options: rooms_api.Options) rooms_api.Error!rooms_api.EventOutcome {
+    if (!isValidChild(request)) return .{ .failed = .invalid_request };
+    const content = try std.json.Stringify.valueAlloc(allocator, .{
+        .via = request.via,
+        .order = request.order,
+        .suggested = if (request.suggested) true else null,
+    }, .{ .emit_null_optional_fields = false });
+    defer allocator.free(content);
+    return putChild(client, allocator, session, request.space_id, request.room_id, content, options);
+}
+
+pub const RemoveChildRequest = struct { space_id: []const u8, room_id: []const u8 };
+
+/// Removes a child from a Space with one `rooms.putState` of an empty `m.space.child`, also if it is
+/// not a child. The room itself and its `m.space.parent` stay.
+pub fn removeChild(client: *HttpClient, allocator: std.mem.Allocator, session: *const Session, request: RemoveChildRequest, options: rooms_api.Options) rooms_api.Error!rooms_api.EventOutcome {
+    _ = RoomId.parse(request.room_id) catch return .{ .failed = .invalid_request };
+    return putChild(client, allocator, session, request.space_id, request.room_id, "{}", options);
+}
+
+fn putChild(client: *HttpClient, allocator: std.mem.Allocator, session: *const Session, space_id: []const u8, room_id: []const u8, content: []const u8, options: rooms_api.Options) rooms_api.Error!rooms_api.EventOutcome {
+    return rooms_api.putState(client, allocator, session, .{
+        .room_id = space_id,
+        .event_type = "m.space.child",
+        .state_key = room_id,
+        .content = content,
+    }, options);
+}
+
+fn isValidChild(request: AddChildRequest) bool {
+    _ = RoomId.parse(request.room_id) catch return false;
+    if (request.via.len == 0) return false;
+    for (request.via) |server| _ = ServerName.parse(server) catch return false;
+    const order = request.order orelse return true;
+    if (order.len == 0 or order.len > 50) return false;
+    for (order) |byte| if (!std.ascii.isPrint(byte)) return false;
+    return true;
 }
 
 fn isValid(request: HierarchyRequest) bool {
