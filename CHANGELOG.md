@@ -4,7 +4,8 @@
 
 Additions:
 
-- Add the Experimental `matrix_bot` module. `run` takes an access token and calls handlers for messages, reactions, removed reactions, member changes, invites and any other event, and `Context.reply` answers with a notice. It keeps its state in memory. Commands and encryption are not implemented yet.
+- Add the Experimental `matrix_bot` module. `run` takes an access token and calls handlers for messages, reactions, removed reactions, member changes, invites and any other event, and `Context.reply` answers with a notice. It keeps its state in memory. Encryption is not implemented yet.
+- Add typed commands to `matrix_bot`. The last argument of `run` and the fourth of `runWithStore` take a table that is checked at compile time, and the arguments follow the struct of each function. Messages call a command with `Options.prefix`, `!` by default, or a mention of the bot. Wrong arguments get the usage in reply. Permissions and a help command are not implemented yet, and a table that asks for permissions does not compile. `RunError` gains `InvalidPrefix`.
 - Add `matrix_bot.runWithStore`, which keeps the state of a bot in a `matrix_sqlite` database. The bot resumes after a restart or crash, recovers events left out of a limited timeline and skips recovered events older than `Options.max_recovered_age_ms`, 5 minutes by default.
 - Add `matrix_bot.InvitePolicy` and `Options.invites`, which let a bot accept invites from listed users or from one homeserver. The default is nobody. The bot decides once per invite, and `runWithStore` remembers that across restarts. After a restart with a database, saved invites now wait for the first sync. `RunError` gains `InvalidInvitePolicy`.
 - Add `examples/bot_echo.zig`, a bot that repeats messages and resumes from a database.

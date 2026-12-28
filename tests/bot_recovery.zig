@@ -158,6 +158,10 @@ const Setup = struct {
 };
 
 fn runBot(home: *Homeserver, database: *Database, seen: *Transcript, setup: Setup) bot.RunError!void {
+    return runTable(home, database, seen, setup, .{});
+}
+
+fn runTable(home: *Homeserver, database: *Database, seen: *Transcript, setup: Setup, comptime commands: anytype) bot.RunError!void {
     var buf: [64]u8 = undefined;
     return bot.runWithStore(setup.gpa, io, .{
         .base_url = home.server.url(&buf, "") catch unreachable,
@@ -167,7 +171,7 @@ fn runBot(home: *Homeserver, database: *Database, seen: *Transcript, setup: Setu
         .invites = setup.invites,
         .user_data = seen,
         .max_recovered_age_ms = setup.max_age_ms,
-    }, .{}, Store, database.path());
+    }, commands, Store, database.path());
 }
 
 /// Runs a new bot process until it ends with `expected`, then checks what the handlers saw.
@@ -670,4 +674,64 @@ test "a join with a final answer is not repeated after a restart, an uncertain o
         var replay: Homeserver = .{ .batches = &.{ "", invited("s2") } };
         try expectRequests(&database, &replay, setup, "invite ", case[1]);
     }
+}
+
+fn commandText(comptime name: []const u8, comptime body: []const u8) []const u8 {
+    return "{\"type\":\"m.room.message\",\"event_id\":\"$" ++ name ++ "\",\"sender\":\"@alice:example.org\",\"origin_server_ts\":4102444800000," ++
+        "\"content\":{\"msgtype\":\"m.text\",\"body\":\"" ++ body ++ "\"}}";
+}
+
+fn slowPing(ctx: *bot.Context, _: struct {}) !void {
+    ctx.userData(Transcript).entered.set(ctx.io);
+    try ctx.io.sleep(.fromMilliseconds(300), .awake); // Until the test cancels the bot.
+    try ctx.userData(Transcript).lines.print(allocator, "ping ", .{});
+    try ctx.reply("pong");
+}
+
+test "a command resumes like a handler and keeps its transaction ID" {
+    std.testing.log_level = .err;
+    const commands = .{ .ping = .{ .run = slowPing } };
+    // Both the reply of the command and the usage error, then the generic handler of each.
+    const batches: []const []const u8 = &.{ "", joined("s2", events(commandText("a", "!ping") ++ "," ++ commandText("b", "!ping x"))) };
+    const setup: Setup = .{ .handlers = .{ .message = Transcript.message, .event = Transcript.replyToEvent } };
+    var seen: Transcript = .{};
+    defer seen.deinit();
+    var bufs: [3][512]u8 = undefined;
+
+    // Finishing the first event fails, so the second run repeats all of it.
+    var whole = Database.init();
+    defer whole.tmp.cleanup();
+    try whole.save(start);
+    try whole.exec("CREATE TRIGGER fail BEFORE UPDATE OF cursor ON bot_progress BEGIN SELECT RAISE(ABORT, 'test'); END");
+    var home: Homeserver = .{ .batches = batches };
+    try home.start();
+    defer home.deinit();
+    try std.testing.expectError(error.StorageFailed, runTable(&home, &whole, &seen, setup, commands));
+    const interrupted = sends(home.log.items, &bufs[0]);
+    home.log.clearRetainingCapacity();
+    try whole.exec("DROP TRIGGER fail");
+    try std.testing.expectError(error.Unauthorized, runTable(&home, &whole, &seen, setup, commands));
+    const expected = sends(home.log.items, &bufs[1]);
+    try std.testing.expectStringStartsWith(expected, interrupted);
+    try std.testing.expectEqualStrings("ping ping ", seen.lines.items);
+
+    // Canceled during the command: the next run calls only the generic handler for that event.
+    var split = Database.init();
+    defer split.tmp.cleanup();
+    try split.save(start);
+    home.log.clearRetainingCapacity();
+    seen.lines.clearRetainingCapacity();
+    seen.entered.reset();
+    var future = try io.concurrent(runPing, .{ &home, &split, &seen, setup });
+    const entered = seen.entered.waitTimeout(io, .{ .duration = .{ .raw = .fromSeconds(5), .clock = .awake } });
+    const result = future.cancel(io);
+    try entered;
+    try std.testing.expectError(error.Canceled, result);
+    try std.testing.expectError(error.Unauthorized, runTable(&home, &split, &seen, setup, commands));
+    try std.testing.expectEqualStrings(expected, sends(home.log.items, &bufs[2]));
+    try std.testing.expectEqualStrings("ping ", seen.lines.items);
+}
+
+fn runPing(home: *Homeserver, database: *Database, seen: *Transcript, setup: Setup) bot.RunError!void {
+    return runTable(home, database, seen, setup, .{ .ping = .{ .run = slowPing } });
 }

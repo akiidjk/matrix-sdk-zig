@@ -17,4 +17,4 @@ campaign() {
 }
 export -f campaign
 
-grep -rhoP 'test "\Kfuzz [^"]+' src | grep -F -- "${3:-fuzz}" | xargs -d '\n' -P "${2:-4}" -I{} bash -c 'campaign "$1"' _ {}
+grep -rhoP 'test "\Kfuzz [^"]+' src bot | grep -F -- "${3:-fuzz}" | xargs -d '\n' -P "${2:-4}" -I{} bash -c 'campaign "$1"' _ {}

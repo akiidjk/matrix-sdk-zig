@@ -33,7 +33,7 @@ The bot ignores its own events, notices and edits unless `own_events`, `notices`
 
 `run` waits and tries again when the network or the server fails. It returns when the server rejects the token or refuses a request for good. To stop it, start it with `io.concurrent` and cancel the future: `run` then returns `error.Canceled`, after an active handler has finished.
 
-The last argument is reserved for the commands of [ADR 3](adr/003-bots.md), which are not implemented yet. `run` keeps its state in memory only, so events sent while the bot is stopped are lost.
+The last argument holds the [commands](#bot-commands) of the bot, or `.{}` for none. `run` keeps its state in memory only, so events sent while the bot is stopped are lost.
 
 To recover them, keep the state in a [SQLite database](#storage). Enable the `sqlite` build option, import `matrix_bot` and `matrix_sqlite`, and replace `run`:
 
@@ -56,6 +56,55 @@ try bot.runWithStore(allocator, io, .{
 If the database fails, `runWithStore` returns `error.StorageFailed` and the log has the reason. The next start continues from the last saved state. A database belongs to one user and device, so a new login needs a new file or the same device ID. Only one bot may use it at a time.
 
 The database is **not encrypted**. It contains the messages of all unencrypted rooms of the bot and is never pruned. It never contains the access token. Keep it in a directory that only the user of the bot can access, on an encrypted disk if needed.
+
+### Bot commands
+
+Pass a table of commands as the last argument of `run`, or as the fourth of `runWithStore`. This bot answers `!ping` and `!echo 2 hello`:
+
+```zig
+const std = @import("std");
+const bot = @import("matrix_bot");
+
+const commands = .{
+    .ping = .{ .run = ping, .help = "Check that the bot is alive" },
+    .echo = .{ .run = echo, .help = "Repeat a text" },
+};
+
+pub fn run(allocator: std.mem.Allocator, io: std.Io, url: []const u8, token: []const u8) !void {
+    try bot.run(allocator, io, .{ .base_url = url, .access_token = token }, commands);
+}
+
+fn ping(ctx: *bot.Context, _: struct {}) !void {
+    try ctx.reply("pong");
+}
+
+fn echo(ctx: *bot.Context, args: struct { times: u4, text: bot.Rest }) !void {
+    for (0..args.times) |_| try ctx.reply(args.text.text);
+}
+```
+
+The fields of the struct are the arguments, in order. The compiler checks the table.
+
+| Type | Accepts |
+| --- | --- |
+| `[]const u8` | One word, or text in double quotes such as `"Team room"` |
+| An integer | A decimal number that fits the type |
+| `bool` | `true` or `false` |
+| An enum | The exact name of a value |
+| `matrix.UserId`, `matrix.RoomId` | A valid ID |
+| `bot.Rest`, last only | The rest of the line as written, quotes included |
+
+An optional type or a default value makes an argument optional. Only optional arguments can follow it.
+
+An argument that starts with a double quote runs to the next double quote, which a space or the end must follow. There are no escapes. All other characters, including quotes inside a word, stand for themselves. Spaces, tabs and line breaks separate arguments.
+
+If the arguments are wrong, the bot replies with the reason and the usage, without repeating what the user wrote. Arguments are valid until the function returns.
+
+A command starts with `Options.prefix`, `!` by default, or with a mention of the bot and a space, as in `@bot:example.org ping`. A colon or comma can follow the mention. A display name works when the formatted message starts with a matching `matrix.to` link to the bot. A leading mention takes precedence over an overlapping prefix.
+
+A message that runs a command, or gets a usage error, does not reach the `message` handler, but still reaches `event`. Unknown commands go to `message`. The filters for own events, notices and edits apply to commands too. A plaintext command in a room known to be encrypted does not run, because anyone between the sender and the bot could have written it.
+
+**Everyone in the room can run every command.** Permissions are not implemented yet, and a table with a field such as `min_level` does not compile. Until then, check `ctx.sender` in the function. Nothing shows `help` yet.
 
 ### Bot invites
 

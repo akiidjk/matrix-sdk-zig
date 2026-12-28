@@ -1,8 +1,11 @@
 //! Experimental: bots on the client SDK. The API may change outside SemVer. See docs/adr/003-bots.md.
 const std = @import("std");
 const matrix = @import("matrix");
+const command_line = @import("commands.zig");
 const Member = matrix.community_events.Member;
 const log = std.log.scoped(.matrix_bot);
+
+pub const Rest = command_line.Rest;
 
 /// Slices and `user_data` are borrowed until `run` returns.
 pub const Options = struct {
@@ -10,6 +13,9 @@ pub const Options = struct {
     access_token: []const u8,
     scheme_policy: matrix.auth.SchemePolicy = .https_only,
     handlers: Handlers = .{},
+    /// What a message must start with to be a command, as in `!ping`. A mention of the bot at the start of
+    /// the message, followed by a space, always works too.
+    prefix: []const u8 = "!",
     /// Whose invites the bot accepts by itself. It leaves all others open and never declines them.
     /// Decided once per invite. `runWithStore` remembers that across restarts, so a new policy does not
     /// apply to an invite that an earlier run refused, even if the server repeats it. `run` decides again
@@ -62,6 +68,7 @@ pub const InvitePolicy = union(enum) {
 /// Called one at a time, in the order of the server. The next event, the next sync and cancellation
 /// wait until a handler returns. A returned error is logged by name and does not stop the bot.
 pub const Handlers = struct {
+    /// Not called for a message that runs a command, or that gets a usage error in reply.
     message: ?*const fn (*Context, Message) anyerror!void = null,
     reaction: ?*const fn (*Context, Reaction) anyerror!void = null,
     /// `Context.sender` removed the reaction. Only for reactions that this run received: the latest
@@ -131,6 +138,8 @@ pub const RunError = error{
     InvalidAccessToken,
     /// `Options.invites` holds something other than valid user IDs or a valid server name.
     InvalidInvitePolicy,
+    /// `Options.prefix` is empty or not UTF-8.
+    InvalidPrefix,
     /// The homeserver rejected the access token.
     Unauthorized,
     /// The homeserver refused a request for good. The log includes the HTTP status when available.
@@ -171,6 +180,7 @@ pub const Context = struct {
     event: matrix.Event,
     user_data: ?*anyopaque,
     // Internal from here on.
+    prefix: []const u8,
     relation: matrix.relations.Relation,
     actions: u64 = 0,
     failure: ?RequestFailure = null,
@@ -261,8 +271,20 @@ pub const Context = struct {
 /// arrive while the bot is not running are lost, and so are those that the server leaves out of a
 /// limited timeline. `runWithStore` recovers both.
 ///
-/// `allocator` must be thread-safe. `commands` must be `.{}` until commands are implemented.
-pub fn run(allocator: std.mem.Allocator, io: std.Io, options: Options, commands: anytype) RunError!void {
+/// `commands` maps each name to a function `run` and an optional `help` text, which nothing shows yet:
+///
+///     .{ .roll = .{ .run = roll, .help = "Roll a die" } }
+///     fn roll(ctx: *Context, args: struct { sides: u8 = 6 }) !void
+///
+/// The fields of `args` are the arguments in order: `[]const u8`, an integer, `bool`, an enum,
+/// `matrix.UserId`, `matrix.RoomId` or, at the end, `Rest`. An optional type or a default value makes one
+/// optional. They are valid until the function returns. Double quotes around an argument keep its spaces.
+/// Wrong arguments get the usage in reply. Does not check who sends a command, so check `Context.sender`
+/// where that matters. Unknown commands go to `Handlers.message`, and so do plaintext commands in a room
+/// known to be encrypted. Pass `.{}` for a bot without commands.
+///
+/// `allocator` must be thread-safe.
+pub fn run(allocator: std.mem.Allocator, io: std.Io, options: Options, comptime commands: anytype) RunError!void {
     return runAny(allocator, io, options, commands, void, "");
 }
 
@@ -275,15 +297,16 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, options: Options, commands:
 /// `Context.reply` then repeats its transaction ID, which the server recognizes.
 ///
 /// Only one bot may use the database at a time. Calls to it block the thread.
-pub fn runWithStore(allocator: std.mem.Allocator, io: std.Io, options: Options, commands: anytype, comptime Store: type, path: []const u8) RunError!void {
+pub fn runWithStore(allocator: std.mem.Allocator, io: std.Io, options: Options, comptime commands: anytype, comptime Store: type, path: []const u8) RunError!void {
     return runAny(allocator, io, options, commands, Store, path);
 }
 
 /// Keeps everything in memory if `Store` is `void`.
-fn runAny(allocator: std.mem.Allocator, io: std.Io, options: Options, commands: anytype, comptime Store: type, path: []const u8) RunError!void {
+fn runAny(allocator: std.mem.Allocator, io: std.Io, options: Options, comptime commands: anytype, comptime Store: type, path: []const u8) RunError!void {
     const durable = Store != void;
-    if (comptime std.meta.fieldNames(@TypeOf(commands)).len != 0) @compileError("matrix_bot does not implement commands yet, pass .{}");
+    if (comptime command_line.problem(Context, commands)) |text| @compileError("matrix_bot: " ++ text);
     try options.invites.validate();
+    if (options.prefix.len == 0 or !std.unicode.utf8ValidateSlice(options.prefix)) return error.InvalidPrefix;
 
     var http = matrix.HttpClient.init(allocator, io);
     defer http.deinit();
@@ -302,7 +325,7 @@ fn runAny(allocator: std.mem.Allocator, io: std.Io, options: Options, commands: 
     defer session.deinit(allocator);
     var client = matrix.SyncClient.init(allocator, &http, &session);
     defer client.deinit();
-    var bot: Bot = .{ .allocator = allocator, .io = io, .client = &client, .options = options };
+    var bot: Bot = .{ .allocator = allocator, .io = io, .client = &client, .options = options, .runCommand = Router(commands).runCommand };
     defer bot.deinit();
 
     var db: Store = if (durable) Store.open(io, allocator, path, .{ .user_id = who.user_id, .device_id = who.device_id orelse "" }) catch |err| return storageError(err);
@@ -452,6 +475,8 @@ const Bot = struct {
     io: std.Io,
     client: *matrix.SyncClient,
     options: Options,
+    /// Runs the command in a message, or answers with its usage. Returns false if there is none.
+    runCommand: *const fn (*Bot, *Context, Message) bool,
     /// Oldest first. A redaction names only the event ID of the reaction.
     reactions: std.ArrayList(KnownReaction) = .empty,
     /// Invites that `decideInvite` joined or could not join for good, for a run without a database. By
@@ -659,6 +684,7 @@ const Bot = struct {
             .event_id = if (event.event_id) |id| id.bytes else null,
             .event = event,
             .user_data = self.options.user_data,
+            .prefix = self.options.prefix,
             .relation = matrix.relations.decode(event.raw),
         };
         const handlers: Handlers = if (partial) .{ .event = self.options.handlers.event } else self.options.handlers;
@@ -683,7 +709,8 @@ const Bot = struct {
                 };
                 if (!self.options.notices and isNotice(message.msgtype)) return;
             }
-            self.call(&ctx, "message", handlers.message, message);
+            // In place of the `message` handler, so that one specific handler counts the actions.
+            if (partial or !self.runCommand(self, &ctx, message)) self.call(&ctx, "message", handlers.message, message);
         } else if (ctx.relation == .edit) {
             if (!self.options.edits) return;
         } else if (ctx.relation == .reaction) {
@@ -780,7 +807,7 @@ const Bot = struct {
         const protection = self.io.swapCancelProtection(.blocked);
         defer _ = self.io.swapCancelProtection(protection);
         ctx.failure = null;
-        function(ctx, value) catch |err| log.warn(name ++ " handler failed: {t}", .{err});
+        function(ctx, value) catch |err| log.warn("{s} handler failed: {t}", .{ name, err });
     }
 
     fn remember(self: *Bot, room_id: []const u8, event_id: []const u8, reaction: Reaction) error{OutOfMemory}!void {
@@ -834,6 +861,36 @@ const Bot = struct {
         return std.mem.eql(u8, user_id, self.client.session.user_id);
     }
 };
+
+fn Router(comptime commands: anytype) type {
+    return struct {
+        fn runCommand(self: *Bot, ctx: *Context, message: Message) bool {
+            if (!std.mem.eql(u8, message.msgtype, "m.text") and !isNotice(message.msgtype)) return false;
+            const content = if (ctx.relation == .edit) ctx.relation.edit.new_content else field(ctx.event.raw, "content");
+            const invocation = command_line.find(self.options.prefix, self.client.session.user_id, message.body, string(field(content, "formatted_body"))) orelse return false;
+            inline for (comptime std.meta.fieldNames(@TypeOf(commands))) |name| if (std.mem.eql(u8, invocation.name, name)) {
+                // Anyone between the sender and the bot can write plaintext, so there it proves no sender.
+                const room = self.client.store.room(ctx.room_id) orelse return false;
+                if (room.stateEvent("m.room.encryption", "") != null) {
+                    log.warn("ignored a plaintext command in an encrypted room", .{});
+                    return false;
+                }
+                const function = @field(commands, name).run;
+                const Args = command_line.Arguments(function);
+                switch (command_line.parse(Args, invocation.arguments)) {
+                    .arguments => |args| self.call(ctx, name ++ " command", @as(?*const fn (*Context, Args) anyerror!void, function), args),
+                    .failed => |failure| self.call(ctx, "usage", @as(?*const fn (*Context, command_line.Failure) anyerror!void, struct {
+                        fn reply(context: *Context, reason: command_line.Failure) !void {
+                            try context.reply(try command_line.usageAlloc(Args, context.allocator, context.prefix, name, reason));
+                        }
+                    }.reply), failure),
+                }
+                return true;
+            };
+            return false;
+        }
+    };
+}
 
 fn isNotice(msgtype: []const u8) bool {
     return std.mem.eql(u8, msgtype, "m.notice");
