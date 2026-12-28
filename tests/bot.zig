@@ -2412,13 +2412,24 @@ test "cancellation at the end of a poll still delivers its result" {
     var seen: Transcript = .{};
     defer seen.deinit();
     try home.start();
-    try expectPromptStop(&home, options(.{ .message = askLunch, .poll_ended = struct {
-        fn run(ctx: *bot.Context, result: bot.PollResult) !void {
-            ctx.userData(Transcript).entered.set(ctx.io);
-            try ctx.io.sleep(.fromMilliseconds(300), .awake);
-            try announceResult(ctx, result);
-        }
-    }.run }, &seen), &seen.entered);
+    try expectPromptStop(&home, options(.{
+        .message = askLunch,
+        .poll_ended = struct {
+            fn run(ctx: *bot.Context, result: bot.PollResult) !void {
+                // Wait for the actual cancellation, then re-arm it under the handler's protection.
+                // A fixed delay can let a slow test runner cancel only after the next sync.
+                {
+                    const protection = ctx.io.swapCancelProtection(.unblocked);
+                    defer _ = ctx.io.swapCancelProtection(protection);
+                    try std.testing.expectEqual(.blocked, protection);
+                    ctx.userData(Transcript).entered.set(ctx.io);
+                    try std.testing.expectError(error.Canceled, ctx.io.sleep(.fromSeconds(5), .awake));
+                    ctx.io.recancel();
+                }
+                try announceResult(ctx, result);
+            }
+        }.run,
+    }, &seen), &seen.entered);
     try std.testing.expectEqualStrings("$first Lunch? voters=0 closed=true\np=0\ns=0\n", seen.lines.items);
     try std.testing.expectEqual(4, home.sends);
 }
