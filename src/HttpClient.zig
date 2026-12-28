@@ -68,6 +68,7 @@ pub const Response = struct {
     content_type: ?[]u8 = null,
     location: ?[]u8 = null,
     retry_after: ?[]u8 = null,
+    etag: ?[]u8 = null,
 
     /// Releases all buffers owned by this response using the allocator passed to the request.
     pub fn deinit(self: *Response, allocator: std.mem.Allocator) void {
@@ -75,6 +76,7 @@ pub const Response = struct {
         if (self.content_type) |value| allocator.free(value);
         if (self.location) |value| allocator.free(value);
         if (self.retry_after) |value| allocator.free(value);
+        if (self.etag) |value| allocator.free(value);
         self.* = undefined;
     }
 };
@@ -129,6 +131,7 @@ pub const StreamResponse = struct {
     content_length: ?u64 = null,
     location: ?[]u8 = null,
     retry_after: ?[]u8 = null,
+    etag: ?[]u8 = null,
     /// Decoded bytes passed to the writer.
     bytes_written: u64 = 0,
     /// Body of a non-2xx response. None of it reaches the writer.
@@ -141,6 +144,7 @@ pub const StreamResponse = struct {
         if (self.content_disposition) |value| allocator.free(value);
         if (self.location) |value| allocator.free(value);
         if (self.retry_after) |value| allocator.free(value);
+        if (self.etag) |value| allocator.free(value);
         self.* = undefined;
     }
 };
@@ -441,6 +445,7 @@ fn bufferedResponse(response: StreamResponse) Response {
         .content_type = response.content_type,
         .location = response.location,
         .retry_after = response.retry_after,
+        .etag = response.etag,
     };
 }
 
@@ -760,6 +765,9 @@ fn executeAttempt(
         const retry_after = if (findHeader(head.*, "retry-after")) |value| try allocator.dupe(u8, value) else null;
         errdefer if (retry_after) |value| allocator.free(value);
 
+        const etag = if (findHeader(head.*, "etag")) |value| try allocator.dupe(u8, value) else null;
+        errdefer if (etag) |value| allocator.free(value);
+
         var result: StreamResponse = .{
             .status = status_code,
             .content_type = content_type,
@@ -767,6 +775,7 @@ fn executeAttempt(
             .content_length = if (head.transfer_encoding == .none) head.content_length else null,
             .location = location,
             .retry_after = retry_after,
+            .etag = etag,
         };
         if (head.status == .no_content or head.status == .not_modified) {
             req.reader.state = .ready;

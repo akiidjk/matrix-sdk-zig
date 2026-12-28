@@ -137,6 +137,7 @@ test {
     _ = @import("discovery.zig");
     _ = @import("auth.zig");
     _ = @import("oauth.zig");
+    _ = @import("qr_login.zig");
     _ = @import("register.zig");
     _ = @import("send.zig");
     _ = @import("outbox.zig");
