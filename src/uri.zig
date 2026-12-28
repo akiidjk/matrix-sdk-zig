@@ -52,6 +52,11 @@ pub fn isSafeRedirect(url: []const u8) bool {
     return ip4.bytes[0] == 127;
 }
 
+/// An `https` URL, or a loopback `http` one.
+pub fn isSecureHttp(url: []const u8) bool {
+    return isSafeRedirect(url) and std.ascii.startsWithIgnoreCase((std.Uri.parse(url) catch return false).scheme, "http");
+}
+
 /// The query of `url`, without `?` and ignoring the fragment.
 pub fn query(url: []const u8) []const u8 {
     const end = std.mem.findScalar(u8, url, '#') orelse url.len;
