@@ -1138,8 +1138,12 @@ mod tests {
         ] {
             assert_eq!(storage.decrypt(&key, NAME, &bad), Err(code));
         }
-        let mistyped = key.replace(&key[5..6], if &key[5..6] == "2" { "3" } else { "2" });
-        for bad in ["", "Es", "not a key", mistyped.as_str(), "\0"] {
+        // Deterministic invalid prefix and invalid parity (valid [0x8b, 0x01] prefix, 32 zero
+        // bytes, parity 0x00 instead of 0x8a); mutating random keys has a 1/256 chance of
+        // preserving the 1-byte XOR parity.
+        let bad_prefix = format!("F{}", &key[1..]);
+        let bad_parity = "EsSzygLvVP1bxF1Cv7kEeBQxMxDPbuG5w25TL3b6hfyGKkpF";
+        for bad in ["", "Es", "not a key", bad_prefix.as_str(), bad_parity, "\0"] {
             assert_eq!(storage.check(bad), Err(Code::InvalidArgument), "{bad}");
         }
 
