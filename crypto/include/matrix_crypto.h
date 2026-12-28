@@ -321,13 +321,16 @@ MatrixCryptoErrorCode matrix_crypto_machine_verification_qr_code(
     MatrixCryptoBytes *out_secret, MatrixCryptoError *out_error);
 
 /*
- * Takes the raw payload of a scanned QR code and returns an array of requests. A malformed code or
- * one of another flow returns MATRIX_CRYPTO_ERR_INVALID_ARGUMENT, and one with other keys
- * MATRIX_CRYPTO_ERR_CRYPTO. The flow stays ready after both.
+ * Takes the raw payload of a scanned QR code, at most 2953 bytes, and returns an array of requests to
+ * send. A malformed code or one of another flow returns MATRIX_CRYPTO_ERR_INVALID_ARGUMENT and leaves
+ * the flow ready. If the code is of this flow but has other keys, the call succeeds, sets
+ * out_key_mismatch to 1 instead of 0, and returns the cancellation of the flow. The requests hold the
+ * secret of the flow: matrix_crypto_bytes_free zeroes them, zero your own copies.
  */
 MatrixCryptoErrorCode matrix_crypto_machine_scan_qr_code(
     MatrixCryptoMachine *machine, MatrixCryptoSlice user_id, MatrixCryptoSlice flow_id,
-    MatrixCryptoSlice payload, MatrixCryptoBytes *out_json, MatrixCryptoError *out_error);
+    MatrixCryptoSlice payload, uint8_t *out_key_mismatch, MatrixCryptoBytes *out_secret,
+    MatrixCryptoError *out_error);
 
 /*
  * Renders 1 to 2953 raw bytes as a QR code without its quiet zone: one byte for each module of a

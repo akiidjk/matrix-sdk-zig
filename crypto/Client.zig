@@ -24,7 +24,7 @@ cond: std.Io.Condition = .init,
 busy: bool = false,
 
 const QueuedRequests = struct {
-    /// Request array, owned.
+    /// Request array, owned. Can contain the secret of a scanned QR code.
     json: []u8,
     /// Index of the first request that is still to be sent.
     next: usize = 0,
@@ -204,9 +204,9 @@ pub fn init(allocator: std.mem.Allocator, machine: *Machine) Client {
     return .{ .allocator = allocator, .machine = machine };
 }
 
-/// Drops the queued requests. Does not close the machine.
+/// Drops the queued requests and zeroes them. Does not close the machine.
 pub fn deinit(self: *Client) void {
-    for (self.queue.items) |requests| self.allocator.free(requests.json);
+    for (self.queue.items) |requests| backup.freeSecret(self.allocator, requests.json);
     self.queue.deinit(self.allocator);
     self.* = undefined;
 }
@@ -289,10 +289,11 @@ pub fn flushOutgoingRequests(
 }
 
 /// Queues a request array that a `Machine` function returned, such as `Machine.queryKeys`. The
-/// functions of this client queue theirs themselves. Copies `requests_json`.
+/// functions of this client queue theirs themselves. Copies `requests_json`, and zeroes the copy after use.
 pub fn queueRequests(self: *Client, io: std.Io, requests_json: []const u8) StateError!void {
     // A malformed entry would block the queue.
-    (try parseRequests(self.allocator, requests_json)).deinit();
+    var zeroing: matrix.ZeroingAllocator = .{ .child = self.allocator };
+    (try parseRequests(zeroing.allocator(), requests_json)).deinit();
     try self.lock(io);
     defer self.release(io);
     try self.queue.ensureUnusedCapacity(self.allocator, 1);
@@ -336,7 +337,8 @@ fn sendQueuedLocked(
 ) FlushError!?FlushFailure {
     while (self.queue.items.len != 0) {
         const entry = &self.queue.items[0];
-        const parsed = try parseRequests(allocator, entry.json);
+        var zeroing: matrix.ZeroingAllocator = .{ .child = allocator };
+        const parsed = try parseRequests(zeroing.allocator(), entry.json);
         defer parsed.deinit();
         while (entry.next < parsed.value.len) {
             const request = parsed.value[entry.next];
@@ -347,7 +349,7 @@ fn sendQueuedLocked(
             }
             entry.next += 1;
         }
-        self.allocator.free(entry.json);
+        backup.freeSecret(self.allocator, entry.json);
         _ = self.queue.orderedRemove(0);
     }
     return null;
@@ -922,13 +924,16 @@ pub fn verificationQrCode(self: *Client, io: std.Io, allocator: std.mem.Allocato
     return self.machine.verificationQrCode(allocator, user_id, flow_id);
 }
 
-/// Scans a code as `Machine.scanVerificationQrCode` does and queues the resulting request. After
-/// `error.OutOfMemory`, the flow can have advanced without its request: cancel it and start again.
-pub fn scanVerificationQrCode(self: *Client, io: std.Io, user_id: []const u8, flow_id: []const u8, payload: []const u8) StateError!void {
+/// Scans a code as `Machine.scanVerificationQrCode` does and queues the resulting request, which is a
+/// cancellation after `.key_mismatch`. After `error.OutOfMemory`, the flow can have advanced without its
+/// request: cancel it and start again.
+pub fn scanVerificationQrCode(self: *Client, io: std.Io, user_id: []const u8, flow_id: []const u8, payload: []const u8) StateError!verification.QrScan.Result {
     try self.lock(io);
     defer self.release(io);
     try self.queue.ensureUnusedCapacity(self.allocator, 1);
-    self.queue.appendAssumeCapacity(.{ .json = try self.machine.scanVerificationQrCode(self.allocator, user_id, flow_id, payload) });
+    const scan = try self.machine.scanVerificationQrCode(self.allocator, user_id, flow_id, payload);
+    self.queue.appendAssumeCapacity(.{ .json = scan.requests_json });
+    return scan.result;
 }
 
 /// Creates a backup version with a new key and enables it on this device. The key is only in the
@@ -1553,8 +1558,9 @@ fn dispatchRequest(
         return failure;
     }
 
-    const body_json = try std.json.Stringify.valueAlloc(allocator, req.body, .{});
-    defer allocator.free(body_json);
+    var zeroing: matrix.ZeroingAllocator = .{ .child = allocator };
+    const body_json = try std.json.Stringify.valueAlloc(zeroing.allocator(), req.body, .{});
+    defer zeroing.allocator().free(body_json);
 
     var outcome: endpoints.JsonOutcome = switch (kind) {
         .keys_upload => try endpoints.uploadKeys(http, allocator, session, body_json, http_opts),

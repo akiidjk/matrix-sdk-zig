@@ -8,7 +8,7 @@ use matrix_sdk_crypto::{
         QrVerificationData,
         qrcode::{Color, EcLevel, QrCode, Version, bits::Bits},
     },
-    types::requests::{OutgoingRequest, UploadSigningKeysRequest},
+    types::requests::{OutgoingRequest, OutgoingVerificationRequest, UploadSigningKeysRequest},
 };
 use ruma::{
     DeviceId, EventId, OwnedTransactionId, RoomId, TransactionId, UserId,
@@ -32,6 +32,9 @@ use crate::{
 /// private keys, or keep ones the server never saw, when user-interactive authentication is
 /// abandoned.
 pub(crate) type PendingReset = Option<(OwnedTransactionId, UncommittedCrossSigningReset)>;
+
+/// What the largest QR code version holds.
+const MAX_QR_BYTES: usize = 2953;
 
 impl From<SignatureError> for Code {
     fn from(error: SignatureError) -> Self {
@@ -876,25 +879,51 @@ pub unsafe extern "C" fn matrix_crypto_machine_scan_qr_code(
     user_id: Input,
     flow_id: Input,
     payload: Input,
-    out: *mut Bytes,
+    out_key_mismatch: *mut u8,
+    out_secret: *mut Bytes,
     out_error: *mut Error,
 ) -> Code {
-    output(machine, out, out_error, |machine| {
+    if valid(out_key_mismatch) {
+        unsafe { out_key_mismatch.write(0) };
+    }
+    output(machine, out_secret, out_error, |machine| {
+        if !valid(out_key_mismatch) {
+            return Err(Code::InvalidArgument);
+        }
         let user = user(&user_id)?;
         let flow = flow_id.nonempty()?;
-        let data =
-            QrVerificationData::from_bytes(payload.bytes()?).map_err(|_| Code::InvalidArgument)?;
+        let payload = payload.bytes()?;
+        if payload.len() > MAX_QR_BYTES {
+            return Err(Code::InvalidArgument);
+        }
+        let data = QrVerificationData::from_bytes(payload).map_err(|_| Code::InvalidArgument)?;
         let request = undecided(&machine.olm, user, flow)?;
         if !agreed(&request, &SCAN, &SHOW) {
             return Err(Code::InvalidState);
         }
-        let start = machine
-            .runtime
-            .block_on(request.scan_qr_code(data))?
-            .and_then(|qr| qr.reciprocate())
-            .ok_or(Code::InvalidState)?;
-        encode_requests(&[start.into()])
+        let answer = match machine.runtime.block_on(request.scan_qr_code(data)) {
+            Err(ScanError::KeyMismatch { .. }) => {
+                let cancel = cancel_mismatch(machine, &request).ok_or(Code::InvalidState)?;
+                let requests = encode_requests(&[cancel.into()])?;
+                unsafe { out_key_mismatch.write(1) };
+                return Ok(requests);
+            }
+            scanned => scanned?.and_then(|qr| qr.reciprocate()),
+        };
+        encode_requests(&[answer.ok_or(Code::InvalidState)?.into()])
     })
+}
+
+/// Upstream lets only a started verification choose its cancel code, so this starts a SAS that
+/// nobody hears about. If that fails, the flow still ends, as cancelled by the user.
+fn cancel_mismatch(
+    machine: &Machine,
+    request: &VerificationRequest,
+) -> Option<OutgoingVerificationRequest> {
+    match machine.runtime.block_on(request.start_sas()) {
+        Ok(Some((sas, _))) => sas.cancel_with_code(CancelCode::KeyMismatch),
+        _ => request.cancel(),
+    }
 }
 
 /// Encodes one segment of raw bytes in the smallest version that fits. Some scanners read the mixed
@@ -911,8 +940,7 @@ pub unsafe extern "C" fn matrix_crypto_qr_code_modules(
         }
         unsafe { out_secret.write(Bytes::EMPTY) };
         let payload = payload.bytes()?;
-        // The largest version holds 2953 bytes.
-        if payload.is_empty() || payload.len() > 2953 {
+        if payload.is_empty() || payload.len() > MAX_QR_BYTES {
             return Err(Code::InvalidArgument);
         }
         let code = (1..=40)
@@ -1069,6 +1097,210 @@ mod tests {
             };
             assert_eq!(code, expected);
             assert!(out.ptr.is_null());
+        }
+        assert_eq!(unsafe { matrix_crypto_machine_free(machine) }, Code::Ok);
+    }
+
+    const NOWHERE: Input = Input {
+        ptr: ptr::null(),
+        len: 1,
+    };
+
+    fn bytes(bytes: &[u8]) -> Input {
+        Input {
+            ptr: bytes.as_ptr(),
+            len: bytes.len(),
+        }
+    }
+
+    /// Looks like the output of an earlier call. The functions must not free or keep it.
+    fn stale() -> Bytes {
+        Bytes {
+            ptr: ptr::dangling_mut(),
+            len: 7,
+        }
+    }
+
+    fn open_alice() -> *mut Machine {
+        let mut machine = ptr::null_mut();
+        let code = unsafe {
+            matrix_crypto_machine_open_memory(
+                input("@alice:example.org"),
+                input("ALICE"),
+                &mut machine,
+                ptr::null_mut(),
+            )
+        };
+        assert_eq!(code, Code::Ok);
+        machine
+    }
+
+    /// The code of a self-verification of the flow "flow", padded to `len` with secret bytes.
+    fn scanned(len: usize) -> Vec<u8> {
+        let mut code = b"MATRIX\x02\x01\x00\x04flow".to_vec();
+        // The Ed25519 base point, twice.
+        code.push(0x58);
+        code.extend([0x66; 31]);
+        code.push(0x58);
+        code.extend([0x66; 31]);
+        code.resize(len, 0xa5);
+        code
+    }
+
+    #[test]
+    fn qr_methods_accept_only_known_bits() {
+        let machine = open_alice();
+        let set = |machine, methods| unsafe {
+            matrix_crypto_machine_set_qr_methods(machine, methods, ptr::null_mut())
+        };
+        for methods in 0..=3 {
+            assert_eq!(set(machine, methods), Code::Ok);
+        }
+        for methods in [4, 7, 1 << 31, u32::MAX] {
+            assert_eq!(set(machine, methods), Code::InvalidArgument);
+        }
+        assert_ne!(set(ptr::null_mut(), 1), Code::Ok);
+        assert_eq!(unsafe { matrix_crypto_machine_free(machine) }, Code::Ok);
+    }
+
+    #[test]
+    fn qr_functions_refuse_bad_pointers_and_spans() {
+        let machine = open_alice();
+        let user = input("@alice:example.org");
+        let flow = input("flow");
+        let code = scanned(100);
+        let payload = bytes(&code);
+        let mut mismatch = 9;
+        let no_out = ptr::null_mut::<Bytes>();
+        let none = ptr::null_mut();
+        unsafe {
+            assert_eq!(
+                matrix_crypto_machine_verification_qr_code(machine, user, flow, no_out, none),
+                Code::InvalidArgument
+            );
+            assert_eq!(
+                matrix_crypto_qr_code_modules(payload, no_out, none),
+                Code::InvalidArgument
+            );
+            assert_eq!(
+                matrix_crypto_machine_scan_qr_code(
+                    machine,
+                    user,
+                    flow,
+                    payload,
+                    &mut mismatch,
+                    no_out,
+                    none
+                ),
+                Code::InvalidArgument
+            );
+            assert_eq!(mismatch, 0);
+            let mut out = stale();
+            assert_eq!(
+                matrix_crypto_machine_scan_qr_code(
+                    machine,
+                    user,
+                    flow,
+                    payload,
+                    ptr::null_mut(),
+                    &mut out,
+                    none
+                ),
+                Code::InvalidArgument
+            );
+            assert!(out.ptr.is_null() && out.len == 0);
+
+            let mut out = stale();
+            assert_eq!(
+                matrix_crypto_qr_code_modules(NOWHERE, &mut out, none),
+                Code::InvalidArgument
+            );
+            assert!(out.ptr.is_null() && out.len == 0);
+            let bad_text = bytes(b"\xff");
+            for (user, flow, payload, expected) in [
+                (NOWHERE, flow, payload, Code::InvalidArgument),
+                (user, NOWHERE, payload, Code::InvalidArgument),
+                (user, flow, NOWHERE, Code::InvalidArgument),
+                (bad_text, flow, payload, Code::InvalidUtf8),
+                (user, bad_text, payload, Code::InvalidUtf8),
+                (user, input(""), payload, Code::InvalidArgument),
+            ] {
+                let mut out = stale();
+                mismatch = 9;
+                assert_eq!(
+                    matrix_crypto_machine_scan_qr_code(
+                        machine,
+                        user,
+                        flow,
+                        payload,
+                        &mut mismatch,
+                        &mut out,
+                        none
+                    ),
+                    expected
+                );
+                assert!(out.ptr.is_null() && out.len == 0);
+                assert_eq!(mismatch, 0);
+            }
+            for (user, flow, expected) in [
+                (NOWHERE, flow, Code::InvalidArgument),
+                (user, NOWHERE, Code::InvalidArgument),
+                (user, bad_text, Code::InvalidUtf8),
+                (user, flow, Code::InvalidState),
+            ] {
+                let mut out = stale();
+                assert_eq!(
+                    matrix_crypto_machine_verification_qr_code(machine, user, flow, &mut out, none),
+                    expected
+                );
+                assert!(out.ptr.is_null() && out.len == 0);
+            }
+            assert_eq!(matrix_crypto_machine_free(machine), Code::Ok);
+        }
+    }
+
+    #[test]
+    fn a_scan_is_bounded_before_it_is_decoded() {
+        let machine = open_alice();
+        for (payload, expected) in [
+            // Decodes, but nobody knows the flow.
+            (scanned(MAX_QR_BYTES), Code::InvalidState),
+            // Would decode too.
+            (scanned(MAX_QR_BYTES + 1), Code::InvalidArgument),
+            (scanned(70), Code::InvalidArgument),
+            (Vec::new(), Code::InvalidArgument),
+        ] {
+            let mut out = stale();
+            let mut mismatch = 9;
+            let code = unsafe {
+                matrix_crypto_machine_scan_qr_code(
+                    machine,
+                    input("@alice:example.org"),
+                    input("flow"),
+                    bytes(&payload),
+                    &mut mismatch,
+                    &mut out,
+                    ptr::null_mut(),
+                )
+            };
+            assert_eq!(code, expected);
+            assert!(out.ptr.is_null() && out.len == 0);
+            assert_eq!(mismatch, 0);
+        }
+        for (len, expected) in [
+            (0, Code::InvalidArgument),
+            (MAX_QR_BYTES, Code::Ok),
+            (MAX_QR_BYTES + 1, Code::InvalidArgument),
+        ] {
+            let mut out = stale();
+            let code = unsafe {
+                matrix_crypto_qr_code_modules(bytes(&vec![1; len]), &mut out, ptr::null_mut())
+            };
+            assert_eq!(code, expected);
+            // Version 40 has 177 modules on each side.
+            assert_eq!(out.len, if code == Code::Ok { 177 * 177 } else { 0 });
+            assert_eq!(out.ptr.is_null(), code != Code::Ok);
+            assert_eq!(unsafe { matrix_crypto_bytes_free(&mut out) }, Code::Ok);
         }
         assert_eq!(unsafe { matrix_crypto_machine_free(machine) }, Code::Ok);
     }

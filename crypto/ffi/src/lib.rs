@@ -99,6 +99,7 @@ impl From<MegolmError> for Code {
 type Result<T> = std::result::Result<T, Code>;
 
 #[repr(C)]
+#[derive(Clone, Copy)]
 pub struct Input {
     ptr: *const u8,
     len: usize,

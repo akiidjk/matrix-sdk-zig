@@ -237,6 +237,31 @@ pub const Request = struct {
     }
 };
 
+/// The answer to a scanned QR code.
+pub const QrScan = struct {
+    result: Result,
+    /// Contains the secret of the code. Zero every copy, also those of a JSON parser, for example with
+    /// `matrix.ZeroingAllocator`. `deinit` zeroes this one.
+    requests_json: []u8,
+
+    pub const Result = enum {
+        /// Show success and wait for the user of the other device to confirm.
+        accepted,
+        /// The code belongs to this flow, but its keys differ from ours, so someone can be intercepting
+        /// it. The flow is cancelled with `m.key_mismatch`. Warn the user.
+        key_mismatch,
+    };
+
+    pub fn deinit(self: *QrScan, allocator: std.mem.Allocator) void {
+        freeSecret(allocator, self.requests_json);
+        self.* = undefined;
+    }
+
+    pub fn format(self: QrScan, w: *std.Io.Writer) std.Io.Writer.Error!void {
+        try w.print("QrScan{{ .result = {t}, [REDACTED] }}", .{self.result});
+    }
+};
+
 pub const CrossSigningUploads = struct {
     signing_keys_upload: Client.OutgoingRequest,
     signature_upload: ?Client.OutgoingRequest,
@@ -355,14 +380,14 @@ pub fn verificationQrCode(machine: *Machine, allocator: std.mem.Allocator, user_
     return .init(allocator, c.slice(out));
 }
 
-/// Takes the raw bytes of a scanned code and returns `requests_json`. The flow stays in `ready`
-/// after `error.InvalidArgument`, for a code that is malformed or of another flow, and after
-/// `error.CryptoError`, when its keys differ from ours. Then someone can be intercepting the
-/// flow: cancel it and warn the user.
-pub fn scanVerificationQrCode(machine: *Machine, allocator: std.mem.Allocator, user_id: []const u8, flow_id: []const u8, payload: []const u8) MachineError![]u8 {
+/// Takes the raw bytes of a scanned code, at most 2953. The flow stays in `ready` after
+/// `error.InvalidArgument`, for a code that is malformed or of another flow, so the user can scan
+/// again. Send the requests of `QrScan` whatever its result is.
+pub fn scanVerificationQrCode(machine: *Machine, allocator: std.mem.Allocator, user_id: []const u8, flow_id: []const u8, payload: []const u8) MachineError!QrScan {
     var out: c.Bytes = undefined;
-    try c.check(c.matrix_crypto_machine_scan_qr_code(c.handle(machine), input(user_id), input(flow_id), input(payload), &out, null));
-    return c.copyBytes(allocator, &out);
+    var key_mismatch: u8 = 0;
+    try c.check(c.matrix_crypto_machine_scan_qr_code(c.handle(machine), input(user_id), input(flow_id), input(payload), &key_mismatch, &out, null));
+    return .{ .result = if (key_mismatch != 0) .key_mismatch else .accepted, .requests_json = try c.copyBytes(allocator, &out) };
 }
 
 fn parse(comptime T: type, allocator: std.mem.Allocator, out: *c.Bytes) MachineError!std.json.Parsed(T) {
