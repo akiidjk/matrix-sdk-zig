@@ -88,6 +88,17 @@ pub const GetOutcome = union(enum) {
     }
 };
 
+pub const ExistsOutcome = union(enum) {
+    exists: bool,
+    /// Inconclusive: the device can exist or not.
+    failed: Failure,
+
+    pub fn deinit(self: *ExistsOutcome, _: std.mem.Allocator) void {
+        if (self.* == .failed) self.failed.deinit();
+        self.* = undefined;
+    }
+};
+
 pub const RemoveOutcome = union(enum) {
     /// The devices are gone, or were gone before.
     removed,
@@ -134,6 +145,25 @@ pub fn get(client: *HttpClient, allocator: std.mem.Allocator, session: *const Se
         error.OutOfMemory => return error.OutOfMemory,
         error.InvalidDevice => return .{ .failed = .invalid_response },
     } };
+}
+
+/// Whether the user has this device, for the checks of a login with `qr_login`. Only HTTP 404 with
+/// `M_NOT_FOUND` means no, and only an answer about this very device means yes.
+pub fn exists(client: *HttpClient, allocator: std.mem.Allocator, session: *const Session, device_id: []const u8, options: ReadOptions) Error!ExistsOutcome {
+    var outcome = try get(client, allocator, session, device_id, options);
+    switch (outcome) {
+        .device => |*device| {
+            defer device.deinit(allocator);
+            return if (std.mem.eql(u8, device.device_id, device_id)) .{ .exists = true } else .{ .failed = .invalid_response };
+        },
+        .failed => |*reason| {
+            if (reason.* != .matrix_error) return .{ .failed = reason.* };
+            const err = reason.matrix_error.value;
+            if (err.status != 404 or !std.mem.eql(u8, err.errcode, "M_NOT_FOUND")) return .{ .failed = reason.* };
+            reason.deinit();
+            return .{ .exists = false };
+        },
+    }
 }
 
 /// `PUT /_matrix/client/v3/devices/{deviceId}`. Other users can see the name.

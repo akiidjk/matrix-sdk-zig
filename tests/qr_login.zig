@@ -17,6 +17,11 @@ const Relay = struct {
     len: usize = 0,
     etag: usize = 0,
     open: bool = false,
+    /// What the homeserver says about the device `NEW`.
+    device: Device = .missing,
+    lookups: usize = 0,
+
+    const Device = enum { missing, present, other, unrecognized, broken };
 
     fn start(self: *Relay) !void {
         self.* = .{ .server = undefined, .http = .init(gpa, io) };
@@ -35,9 +40,20 @@ const Relay = struct {
     fn handle(_: std.Io, target: []const u8, w: *std.Io.Writer, server: *TestServer) !bool {
         const self: *Relay = @alignCast(@fieldParentPtr("server", server));
         var url_buffer: [128]u8 = undefined;
+        if (std.mem.eql(u8, target, "/_matrix/client/v3/devices/NEW")) {
+            if (!std.mem.eql(u8, server.lastHeader("authorization") orelse "", "Bearer synthetic-token")) return error.MissingToken;
+            self.lookups += 1;
+            return switch (self.device) {
+                .missing => TestServer.replyJson(w, "404 Not Found", "{\"errcode\":\"M_NOT_FOUND\",\"error\":\"No\"}"),
+                .present => TestServer.replyJson(w, "200 OK", "{\"device_id\":\"NEW\"}"),
+                .other => TestServer.replyJson(w, "200 OK", "{\"device_id\":\"OLD\"}"),
+                .unrecognized => TestServer.replyJson(w, "404 Not Found", "{\"errcode\":\"M_UNRECOGNIZED\",\"error\":\"No\"}"),
+                .broken => TestServer.replyJson(w, "502 Bad Gateway", "oops"),
+            };
+        }
+        if (server.lastHeader("authorization") != null) return error.UnexpectedCredentials;
         if (std.mem.endsWith(u8, target, create_path)) {
             const prefix = target[0 .. target.len - create_path.len];
-            if (server.lastHeader("authorization") != null) return error.UnexpectedCredentials;
             if (!std.mem.eql(u8, prefix, "") and !std.mem.eql(u8, prefix, "/moved")) return createBadly(w, prefix, try server.url(&url_buffer, ""));
             self.open = true;
             self.len = 0;
@@ -132,6 +148,21 @@ const Side = struct {
         try self.put(payload);
     }
 
+    /// Asks the homeserver as the logged-in user. Null if the answer is inconclusive.
+    fn deviceExists(self: *Side, device_id: []const u8) !?bool {
+        var buffer: [128]u8 = undefined;
+        var session: matrix.auth.Session = try .init(gpa, .{
+            .base_url = try self.relay.base(&buffer, ""),
+            .scheme_policy = .allow_loopback_http,
+            .user_id = "@alice:example.org",
+            .access_token = "synthetic-token",
+        });
+        defer session.deinit(gpa);
+        var outcome = try matrix.devices.exists(&self.relay.http, gpa, &session, device_id, .{});
+        defer outcome.deinit(gpa);
+        return if (outcome == .exists) outcome.exists else null;
+    }
+
     fn hear(self: *Side) !qr.Received {
         const payload = try self.take();
         defer gpa.free(payload);
@@ -146,18 +177,19 @@ const keys: qr.Secrets = .{
     .backup = .{ .algorithm = "m.megolm_backup.v1.curve25519-aes-sha2", .key = "synthetic-backup-key", .version = "7" },
 };
 
-test "a new and an existing device log in through the rendezvous, whichever shows the code" {
-    for ([_]bool{ true, false }) |new_shows| {
-        var relay: Relay = undefined;
-        try relay.start();
-        defer relay.deinit();
+/// A handshake up to the check code, which the user has not typed yet.
+const Handshake = struct {
+    shower: Side,
+    scanner: Side,
+    check: [2]u8,
 
+    fn init(relay: *Relay, new_shows: bool) !Handshake {
         // The device that shows the code.
         const created = try relay.create(gpa, "");
         try std.testing.expect(created == .rendezvous);
         try std.testing.expectEqualStrings("0", relay.server.lastHeader("content-length").?);
-        var shower: Side = .{ .relay = &relay, .rendezvous = created.rendezvous };
-        defer shower.deinit();
+        var shower: Side = .{ .relay = relay, .rendezvous = created.rendezvous };
+        errdefer shower.deinit();
         var offer: qr.Offer = try .init(io);
         defer offer.deinit();
         const code = try (qr.QrData{
@@ -170,8 +202,9 @@ test "a new and an existing device log in through the rendezvous, whichever show
         // The device that scans it.
         const scanned = try qr.QrData.parse(code);
         try std.testing.expectEqual(new_shows, scanned.intent == .login);
-        var scanner: Side = .{ .relay = &relay, .rendezvous = try .open(gpa, scanned.rendezvous_url, .allow_loopback_http) };
-        defer scanner.deinit();
+        if (!new_shows) try std.testing.expectEqualStrings("example.org", scanned.intent.reciprocate);
+        var scanner: Side = .{ .relay = relay, .rendezvous = try .open(gpa, scanned.rendezvous_url, .allow_loopback_http) };
+        errdefer scanner.deinit();
         {
             const empty = try scanner.take();
             defer gpa.free(empty);
@@ -198,50 +231,151 @@ test "a new and an existing device log in through the rendezvous, whichever show
         try scanner.channel.finish(gpa, ok);
         const check = scanner.channel.checkCode().?;
         for (check) |digit| try std.testing.expect(std.ascii.isDigit(digit));
-        try shower.channel.confirm(&check);
+        return .{ .shower = shower, .scanner = scanner, .check = check };
+    }
 
-        const new = if (new_shows) &shower else &scanner;
-        const existing = if (new_shows) &scanner else &shower;
-        // The last message came from the shower, so the existing device can only start here if it scanned.
-        if (new == &scanner) {
-            var outcome = try existing.rendezvous.receive(&relay.http, gpa, loopback);
-            defer outcome.deinit(gpa);
-            try std.testing.expect(outcome == .unchanged);
-        }
-        try existing.say(.{ .protocols = .{ .homeserver = "example.org", .device_authorization_grant = true } });
-        var protocols = try new.hear();
-        defer protocols.deinit(gpa);
-        try std.testing.expectEqualStrings("example.org", protocols.message.protocols.homeserver);
-        try std.testing.expect(protocols.message.protocols.device_authorization_grant);
+    fn deinit(self: *Handshake) void {
+        self.shower.deinit();
+        self.scanner.deinit();
+    }
 
-        try new.say(.{ .protocol = .{ .device_id = "NEW", .verification_uri = "https://id.example.org/device", .verification_uri_complete = "https://id.example.org/device/abc" } });
-        var protocol = try existing.hear();
+    /// The first message, which the scanner sends without waiting. The other device can read it only
+    /// after its user typed the check code.
+    fn first(self: *Handshake, message: qr.Message) !qr.Received {
+        try self.scanner.say(message);
+        const payload = try self.shower.take();
+        defer gpa.free(payload);
+        try std.testing.expectError(error.NotSecure, self.shower.channel.open(gpa, payload));
+        try self.shower.channel.confirm(&self.check);
+        return self.shower.channel.open(gpa, payload);
+    }
+};
+
+const proposal: qr.Message = .{ .protocol = .{ .device_id = "NEW", .verification_uri = "https://id.example.org/device", .verification_uri_complete = "https://id.example.org/device/abc" } };
+
+/// What the existing device does with a `protocol` message. Returns whether it opens the page.
+fn considerProposal(existing: *Side, message: qr.Message) !bool {
+    if (try existing.deviceExists(message.protocol.device_id)) |exists| {
+        try existing.say(if (exists) .{ .failure = .{ .reason = .device_already_exists } } else .protocol_accepted);
+        return !exists;
+    }
+    var closed = try existing.rendezvous.close(&existing.relay.http, gpa, loopback);
+    closed.deinit(gpa);
+    return false;
+}
+
+/// What the existing device does with a `success` message. Returns whether it sent the secrets.
+fn releaseSecrets(existing: *Side) !bool {
+    const ready = try existing.deviceExists("NEW") orelse false;
+    try existing.say(if (ready) .{ .secrets = keys } else .{ .failure = .{ .reason = .device_not_found } });
+    return ready;
+}
+
+/// The part of the login that is the same whichever device scanned.
+fn finishLogin(relay: *Relay, new: *Side, existing: *Side, proposed: qr.Message) !void {
+    try std.testing.expectEqualDeep(proposal, proposed);
+    relay.device = .missing;
+    try std.testing.expect(try considerProposal(existing, proposed));
+    var consent = try new.hear();
+    defer consent.deinit(gpa);
+    try std.testing.expect(consent.message == .protocol_accepted);
+
+    relay.device = .present;
+    try new.say(.success);
+    var success = try existing.hear();
+    defer success.deinit(gpa);
+    try std.testing.expect(success.message == .success);
+    try std.testing.expect(try releaseSecrets(existing));
+    try std.testing.expect(std.mem.find(u8, relay.payload[0..relay.len], "synthetic") == null);
+    var secrets = try new.hear();
+    defer secrets.deinit(gpa);
+    try std.testing.expectEqualDeep(keys, secrets.message.secrets);
+    try std.testing.expectEqual(2, relay.lookups);
+
+    var closed = try new.rendezvous.close(&relay.http, gpa, loopback);
+    defer closed.deinit(gpa);
+    try std.testing.expect(closed == .done);
+    var gone = try existing.rendezvous.receive(&relay.http, gpa, loopback);
+    defer gone.deinit(gpa);
+    try std.testing.expect(gone == .failed and gone.failed.matrix_error.value.status == 404);
+}
+
+test "an existing device that scans names the homeserver first" {
+    var relay: Relay = undefined;
+    try relay.start();
+    defer relay.deinit();
+    var devices = try Handshake.init(&relay, true);
+    defer devices.deinit();
+    const new = &devices.shower;
+    const existing = &devices.scanner;
+
+    var protocols = try devices.first(.{ .protocols = .{ .homeserver = "example.org", .device_authorization_grant = true } });
+    defer protocols.deinit(gpa);
+    try std.testing.expectEqualStrings("example.org", protocols.message.protocols.homeserver);
+    try std.testing.expect(protocols.message.protocols.device_authorization_grant);
+    try new.say(proposal);
+    var protocol = try existing.hear();
+    defer protocol.deinit(gpa);
+    try finishLogin(&relay, new, existing, protocol.message);
+}
+
+test "a new device that scans proposes the protocol first" {
+    var relay: Relay = undefined;
+    try relay.start();
+    defer relay.deinit();
+    var devices = try Handshake.init(&relay, false);
+    defer devices.deinit();
+
+    // It knows the homeserver from the code, so there is no `protocols` message.
+    var protocol = try devices.first(proposal);
+    defer protocol.deinit(gpa);
+    try finishLogin(&relay, &devices.scanner, &devices.shower, protocol.message);
+}
+
+test "a taken or unknown device ID never reaches the page" {
+    for ([_]Relay.Device{ .present, .other, .unrecognized, .broken }) |device| {
+        var relay: Relay = undefined;
+        try relay.start();
+        defer relay.deinit();
+        var devices = try Handshake.init(&relay, false);
+        defer devices.deinit();
+        var protocol = try devices.first(proposal);
         defer protocol.deinit(gpa);
-        try std.testing.expectEqualStrings("NEW", protocol.message.protocol.device_id);
-        try std.testing.expectEqualStrings("https://id.example.org/device", protocol.message.protocol.verification_uri);
-        try std.testing.expectEqualStrings("https://id.example.org/device/abc", protocol.message.protocol.verification_uri_complete.?);
+        relay.device = device;
+        try std.testing.expect(!try considerProposal(&devices.shower, protocol.message));
+        if (device == .present) {
+            var refused = try devices.scanner.hear();
+            defer refused.deinit(gpa);
+            try std.testing.expectEqual(.device_already_exists, refused.message.failure.reason);
+        } else {
+            var gone = try devices.scanner.rendezvous.receive(&relay.http, gpa, loopback);
+            defer gone.deinit(gpa);
+            try std.testing.expect(gone == .failed and gone.failed.matrix_error.value.status == 404);
+        }
+    }
+}
 
-        try existing.say(.protocol_accepted);
-        var consent = try new.hear();
+test "secrets stay here until the new device exists" {
+    for ([_]Relay.Device{ .missing, .other, .unrecognized, .broken }) |device| {
+        var relay: Relay = undefined;
+        try relay.start();
+        defer relay.deinit();
+        var devices = try Handshake.init(&relay, false);
+        defer devices.deinit();
+        var protocol = try devices.first(proposal);
+        defer protocol.deinit(gpa);
+        try std.testing.expect(try considerProposal(&devices.shower, protocol.message));
+        var consent = try devices.scanner.hear();
         defer consent.deinit(gpa);
-        try std.testing.expect(consent.message == .protocol_accepted);
-        try new.say(.success);
-        var success = try existing.hear();
+        // It claims a login that the homeserver does not confirm.
+        try devices.scanner.say(.success);
+        var success = try devices.shower.hear();
         defer success.deinit(gpa);
-        try std.testing.expect(success.message == .success);
-
-        try existing.say(.{ .secrets = keys });
-        try std.testing.expect(std.mem.find(u8, relay.payload[0..relay.len], "synthetic") == null);
-        var secrets = try new.hear();
-        defer secrets.deinit(gpa);
-        try std.testing.expectEqualDeep(keys, secrets.message.secrets);
-
-        var closed = try new.rendezvous.close(&relay.http, gpa, loopback);
-        defer closed.deinit(gpa);
-        try std.testing.expect(closed == .done);
-        var gone = try existing.rendezvous.receive(&relay.http, gpa, loopback);
-        defer gone.deinit(gpa);
-        try std.testing.expect(gone == .failed and gone.failed.matrix_error.value.status == 404);
+        relay.device = device;
+        try std.testing.expect(!try releaseSecrets(&devices.shower));
+        var refused = try devices.scanner.hear();
+        defer refused.deinit(gpa);
+        try std.testing.expectEqual(.device_not_found, refused.message.failure.reason);
     }
 }
 
@@ -339,6 +473,8 @@ test "QR data matches the vectors of MSC4108 and refuses everything else" {
         "MATRIX\x03\x03" ++ vector_key ++ "\x00\x47" ++ vector_url,
         "MATRIX\x02\x01" ++ vector_key ++ "\x00\x47" ++ vector_url,
         "MATRIX\x02\x03" ++ vector_key ++ "\x00\x14http://example.org/a",
+        "MATRIX\x02\x03" ++ vector_key ++ "\x00\x15httpx://example.org/a",
+        "MATRIX\x02\x04" ++ vector_key ++ "\x00\x47" ++ vector_url ++ "\x00\x14httpsx://example.org",
         "MATRIX\x02\x04" ++ vector_key ++ "\x00\x47" ++ vector_url ++ "\x00\x03a\nb",
     }) |bad| try std.testing.expectError(error.InvalidQrData, qr.QrData.parse(bad));
     try std.testing.expectError(error.InvalidQrData, (qr.QrData{ .public_key = login.public_key, .rendezvous_url = "http://example.org/", .intent = .login }).encode(gpa));

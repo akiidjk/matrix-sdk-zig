@@ -8,9 +8,28 @@
 //! After `Channel.finish` it displays `Channel.checkCode`, which the user types into the first
 //! device for `Channel.confirm`. Either device can be the new one, as `QrData.Intent` tells.
 //!
-//! The devices then take turns with `Channel.seal` and `Channel.open`. The application polls
-//! `Rendezvous.receive`, enforces its own deadline, and does the login itself. The existing device
-//! must not send `Message.secrets` before it sees the new device on the homeserver.
+//! The device that scanned then sends the first message, sealed with `Channel.seal`:
+//!
+//! - If the existing device scanned (`Intent.login`), it sends `Message.protocols`, which names the
+//!   homeserver. The new device answers with `Message.protocol`.
+//! - If the new device scanned (`Intent.reciprocate`), it knows the homeserver from the code and
+//!   sends `Message.protocol` at once. Nobody sends `Message.protocols`.
+//!
+//! To make a `Message.protocol`, the new device calls `oauth.requestDeviceAuthorization` with the
+//! device ID in the scope. The rest is the same in both cases:
+//!
+//! 1. The existing device calls `devices.exists` with the proposed device ID. If the device exists, it
+//!    sends a `Message.failure` with `Reason.device_already_exists`. If the answer is inconclusive, it
+//!    closes the rendezvous. Only if the device does not exist, it sends `Message.protocol_accepted`
+//!    and opens the verification page. Otherwise the user could authorize an attacker to take over a
+//!    device that exists.
+//! 2. The new device displays its user code and polls `oauth.pollDeviceToken`. It sends
+//!    `Message.success`, `Message.declined` or a `Message.failure`.
+//! 3. After `Message.success`, the existing device calls `devices.exists` again, for up to ten seconds.
+//!    Only if the new device exists, it sends `Message.secrets`. Otherwise it sends a
+//!    `Message.failure` with `Reason.device_not_found`.
+//!
+//! The application polls `Rendezvous.receive`, enforces its own deadline, and does these steps itself.
 const std = @import("std");
 const discovery = @import("discovery.zig");
 const endpoint = @import("endpoint.zig");
@@ -578,23 +597,24 @@ pub const Secrets = struct {
 };
 
 pub const Message = union(enum) {
-    /// First message, from the existing device.
+    /// First message if the existing device scanned the code. Not sent if the new device did.
     protocols: struct {
         /// A server name, or a base URL.
         homeserver: []const u8,
         /// Whether the device authorization grant (RFC 8628) is offered, the only known protocol.
         device_authorization_grant: bool,
     },
-    /// From the new device: where the user approves the login on the existing device.
+    /// From the new device: where the user approves the login on the existing device. First message if
+    /// the new device scanned the code. Check `device_id` before you accept it, as described above.
     protocol: struct {
         device_id: []const u8,
         /// `https`, but chosen by the other device.
         verification_uri: []const u8,
         verification_uri_complete: ?[]const u8 = null,
     },
-    /// The existing device opens the page.
+    /// The device ID is free and the existing device opens the page.
     protocol_accepted,
-    /// The new device is logged in.
+    /// The new device is logged in. Check that before you send the secrets.
     success,
     /// Last message, from the existing device.
     secrets: Secrets,
