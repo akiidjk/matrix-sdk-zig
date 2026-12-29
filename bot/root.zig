@@ -1778,6 +1778,7 @@ const Bot = struct {
         const a = arena.allocator();
         // The handler can change the schedules, so nothing of `entry.bytes` may be used after it.
         const key = try a.dupe(u8, entry.key());
+        var stopped: std.Io.Cancelable!void = {};
         if (entry.occurrence(now_ms)) |due_ms| {
             const record = try entry.record(a);
             var ctx: Context = .{
@@ -1796,10 +1797,12 @@ const Bot = struct {
                 .occurrence = try std.fmt.allocPrint(a, "schedule {x} {d}", .{ record.nonce, due_ms }),
             };
             self.call(&ctx, "scheduled", self.options.handlers.scheduled, Scheduled{ .id = record.id, .due_ms = due_ms, .values = &self.values, .arena = a, .json = record.data });
+            stopped = self.io.checkCancel();
             // A handler can ignore the error of `Context.data`, and `call` the one of `Scheduled.data`.
             try self.checkValues();
         } else log.info("skipped a schedule that was due too long ago", .{});
         try self.schedules.finish(&self.values, key, entry.nonce, entry.next(now_ms));
+        try stopped;
     }
 
     /// Ends what was due at `asked_at`, when the bot requested the last sync. That sync has thus brought
@@ -1820,9 +1823,6 @@ const Bot = struct {
             var poll = self.polls.orderedRemove(index);
             defer poll.deinit();
             try self.closePoll(&poll);
-            try self.checkValues();
-            // Only now, so that a crash repeats the end instead of losing it.
-            try self.values.deleteTimer(.poll, poll.id());
         }
     }
 
@@ -1869,6 +1869,11 @@ const Bot = struct {
             .voters = counted.voters,
             .is_closed = ctx.sent_event_id != null,
         });
+        // Record completion even when the handler was asked to stop.
+        const stopped = self.io.checkCancel();
+        try self.checkValues();
+        try self.values.deleteTimer(.poll, poll.id());
+        try stopped;
     }
 
     const End = struct {
