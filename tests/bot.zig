@@ -21,6 +21,11 @@ const Homeserver = struct {
     /// Answers for the first sends. Later ones succeed.
     send_errors: []const []const u8 = &.{},
     sends: usize = 0,
+    /// Answers for the first joins. Later ones succeed.
+    join_errors: []const []const u8 = &.{},
+    joins: usize = 0,
+    /// Localparts of the rooms in the join requests, each followed by a space.
+    joined_rooms: std.ArrayList(u8) = .empty,
     /// Target and body of each `PUT`.
     sent: std.ArrayList(u8) = .empty,
 
@@ -31,6 +36,7 @@ const Homeserver = struct {
     fn deinit(self: *Homeserver) void {
         self.server.deinit();
         self.sent.deinit(allocator);
+        self.joined_rooms.deinit(allocator);
     }
 
     fn handle(_: std.Io, target: []const u8, w: *std.Io.Writer, server: *TestServer) !bool {
@@ -64,6 +70,18 @@ const Homeserver = struct {
         if (std.mem.endsWith(u8, target, "/state/m.room.encryption/")) {
             if (self.encrypted) return TestServer.replyJson(w, "200 OK", "{\"algorithm\":\"m.megolm.v1.aes-sha2\"}");
             return TestServer.replyJson(w, "404 Not Found", "{\"errcode\":\"M_NOT_FOUND\",\"error\":\"synthetic\"}");
+        }
+        const join_path = "/_matrix/client/v3/join/%21";
+        if (std.mem.startsWith(u8, target, join_path)) {
+            const room = target[join_path.len..std.mem.find(u8, target, "%3A").?];
+            try self.joined_rooms.print(allocator, "{s} ", .{room});
+            defer self.joins += 1;
+            if (self.joins < self.join_errors.len) {
+                try w.writeAll(self.join_errors[self.joins]);
+                return true;
+            }
+            var buf: [64]u8 = undefined;
+            return TestServer.replyJson(w, "200 OK", try std.fmt.bufPrint(&buf, "{{\"room_id\":\"!{s}:example.org\"}}", .{room}));
         }
         if (!std.mem.eql(u8, server.lastMethod(), "PUT")) return error.UnexpectedTarget;
         try self.sent.print(allocator, "{s} {s}\n", .{ target, server.lastBody() });
@@ -461,16 +479,171 @@ test "an encrypted room never receives plaintext" {
     try std.testing.expectEqual(0, home.sends);
 }
 
+fn inviteFrom(comptime room: []const u8, comptime sender: []const u8) []const u8 {
+    return "\"!" ++ room ++ ":example.org\":{\"invite_state\":{\"events\":[{\"type\":\"m.room.member\",\"sender\":" ++ sender ++
+        ",\"state_key\":\"@bot:example.org\",\"content\":{\"membership\":\"invite\"}}]}}";
+}
+
+fn invited(comptime next_batch: []const u8, comptime rooms: []const u8) []const u8 {
+    return batch(next_batch, "\"invite\":{" ++ rooms ++ "}");
+}
+
+const invited_by_alice = inviteFrom("r", "\"@alice:example.org\"");
+
+fn noteInvite(ctx: *bot.Context, _: matrix.community_events.Member) !void {
+    try Transcript.add(ctx, "{s}", .{ctx.sender});
+}
+
+test "the bot joins only invites that its policy allows" {
+    const malformed = comptime inviteFrom("m1", "\"alice\"") ++ "," ++ inviteFrom("m2", "\"@alice\"") ++ "," ++ inviteFrom("m3", "7") ++ "," ++
+        inviteFrom("m4", "null") ++ "," ++ inviteFrom("m5", "\"@alice:evil.org/:example.org\"") ++ "," ++ inviteFrom("m6", "\"@a\\u0000:example.org\"");
+    const valid = comptime inviteFrom("alice", "\"@alice:example.org\"") ++ "," ++ inviteFrom("bob", "\"@bob:example.org\"") ++ "," ++
+        inviteFrom("case", "\"@Alice:example.org\"") ++ "," ++ inviteFrom("sub", "\"@alice:sub.example.org\"") ++ "," ++
+        inviteFrom("suffix", "\"@alice:notexample.org\"") ++ "," ++ inviteFrom("prefix", "\"@alice:example.org.evil.org\"") ++ "," ++
+        inviteFrom("port", "\"@alice:example.org:8448\"") ++ "," ++ inviteFrom("upper", "\"@alice:Example.org\"");
+    const reported = "@alice:example.org\n@bob:example.org\n@Alice:example.org\n@alice:sub.example.org\n" ++
+        "@alice:notexample.org\n@alice:example.org.evil.org\n@alice:example.org:8448\n@alice:Example.org\n";
+    const cases = [_]struct { bot.InvitePolicy, []const u8 }{
+        .{ .nobody, "" },
+        .{ .{ .users = &.{} }, "" },
+        .{ .{ .users = &.{ "@carol:example.org", "@alice:example.org" } }, "alice " },
+        .{ .{ .server = "example.org" }, "alice bob case " },
+        .{ .{ .server = "example.org:8448" }, "port " },
+    };
+    for (cases) |case| {
+        var home: Homeserver = .{ .batches = &.{ invited("s1", malformed), invited("s2", valid) } };
+        defer home.deinit();
+        var seen: Transcript = .{};
+        defer seen.deinit();
+        var config = options(.{ .invite = noteInvite }, &seen);
+        config.invites = case[0];
+        try runAll(&home, config);
+        try std.testing.expectEqualStrings(case[1], home.joined_rooms.items);
+        // The handler sees every valid invite, whatever the policy.
+        try std.testing.expectEqualStrings(reported, seen.lines.items);
+    }
+}
+
+test "a repeated invite is not joined twice, but a new one after leaving is" {
+    const batches: []const []const u8 = &.{
+        invited("s1", invited_by_alice),
+        invited("s2", invited_by_alice),
+        batch("s3", "\"join\":{\"!r:example.org\":{}}"),
+        batch("s4", "\"leave\":{\"!r:example.org\":{}}"),
+        invited("s5", invited_by_alice),
+    };
+    const cases = [_]struct { bot.InvitePolicy, []const u8 }{
+        .{ .{ .server = "example.org" }, "r r " },
+        .{ .{ .server = "example.com" }, "" },
+    };
+    for (cases) |case| {
+        var home: Homeserver = .{ .batches = batches };
+        defer home.deinit();
+        var seen: Transcript = .{};
+        defer seen.deinit();
+        var config = options(.{ .invite = noteInvite }, &seen);
+        config.invites = case[0];
+        try runAll(&home, config);
+        try std.testing.expectEqualStrings(case[1], home.joined_rooms.items);
+        try std.testing.expectEqualStrings("@alice:example.org\n@alice:example.org\n@alice:example.org\n", seen.lines.items);
+    }
+}
+
+fn joinByHand(ctx: *bot.Context, _: matrix.community_events.Member) !void {
+    var outcome = try matrix.rooms.join(ctx.client.http, ctx.allocator, ctx.client.session, .{ .room = ctx.room_id }, .{});
+    defer outcome.deinit(ctx.allocator);
+    if (outcome == .failed) return error.JoinFailed;
+}
+
+test "a handler can still accept invites by itself" {
+    var home: Homeserver = .{ .batches = &.{invited("s1", invited_by_alice)} };
+    defer home.deinit();
+    try runAll(&home, options(.{ .invite = joinByHand }, null));
+    try std.testing.expectEqualStrings("r ", home.joined_rooms.items);
+}
+
+test "a join is repeated only after a rate limit, and its failure does not stop the bot" {
+    const limited = "HTTP/1.1 429 Too Many Requests\r\nRetry-After: 0\r\nContent-Length: 0\r\n\r\n";
+    const cases = [_]struct { []const []const u8, usize }{
+        .{ &.{ limited, limited }, 3 },
+        .{ &.{"HTTP/1.1 429 Too Many Requests\r\nRetry-After: 3600\r\nContent-Length: 0\r\n\r\n"}, 1 },
+        // The server may have joined the room, so only its next answer to a sync can tell.
+        .{ &.{"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\n\r\n"}, 1 },
+        .{ &.{"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}"}, 1 },
+        .{ &.{"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n"}, 1 },
+    };
+    for (cases) |case| {
+        var home: Homeserver = .{ .join_errors = case[0], .batches = &.{ invited("s1", invited_by_alice), joined("s2", text("$1", "after")) } };
+        defer home.deinit();
+        var seen: Transcript = .{};
+        defer seen.deinit();
+        var config = options(.{ .invite = noteInvite, .message = Transcript.message }, &seen);
+        config.invites = .{ .server = "example.org" };
+        try runAll(&home, config);
+        try std.testing.expectEqual(case[1], home.joins);
+        try std.testing.expectEqualStrings("@alice:example.org\nmessage @alice:example.org m.text after edits=null\n", seen.lines.items);
+    }
+}
+
+test "an invite that the server repeats after a failed join is tried again" {
+    var home: Homeserver = .{
+        .join_errors = &.{"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\n\r\n"},
+        .batches = &.{ invited("s1", invited_by_alice), invited("s2", invited_by_alice), invited("s3", invited_by_alice) },
+    };
+    defer home.deinit();
+    var config = options(.{}, null);
+    config.invites = .{ .server = "example.org" };
+    try runAll(&home, config);
+    try std.testing.expectEqual(2, home.joins);
+}
+
+test "a join that the server refuses for good is tried again only for another inviter" {
+    var home: Homeserver = .{
+        .join_errors = &@as([3][]const u8, @splat("HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n")),
+        .batches = &.{ invited("s1", invited_by_alice), invited("s2", invited_by_alice), invited("s3", inviteFrom("r", "\"@bob:example.org\"")) },
+    };
+    defer home.deinit();
+    var seen: Transcript = .{};
+    defer seen.deinit();
+    var config = options(.{ .invite = noteInvite }, &seen);
+    config.invites = .{ .server = "example.org" };
+    try runAll(&home, config);
+    try std.testing.expectEqual(2, home.joins);
+    try std.testing.expectEqualStrings("@alice:example.org\n@alice:example.org\n@bob:example.org\n", seen.lines.items);
+}
+
+test "an invalid invite policy is refused before any request" {
+    std.testing.log_level = .err;
+    var home: Homeserver = .{};
+    defer home.deinit();
+    try home.start();
+    const policies = [_]bot.InvitePolicy{
+        .{ .users = &.{ "@alice:example.org", "alice" } },
+        .{ .users = &.{"@alice:"} },
+        .{ .server = "" },
+        .{ .server = "*.example.org" },
+        .{ .server = "https://example.org" },
+    };
+    for (policies) |policy| {
+        var config = options(.{}, null);
+        config.invites = policy;
+        try std.testing.expectError(error.InvalidInvitePolicy, runBot(&home, allocator, config));
+        try std.testing.expect(!policy.allows("@bob:example.org"));
+    }
+    try std.testing.expectEqual(0, home.server.requests.load(.acquire));
+}
+
 test "the bot cleans up after every allocation failure" {
     std.testing.log_level = .err;
     const reaction = "{\"type\":\"m.reaction\",\"event_id\":\"$react\",\"sender\":\"@alice:example.org\",\"content\":" ++
         "{\"m.relates_to\":{\"rel_type\":\"m.annotation\",\"event_id\":\"$msg\",\"key\":\"👍\"}}}";
-    var home: Homeserver = .{ .batches = &.{ joined("s1", create("11")), joined("s2", text("$1", "x") ++ "," ++ reaction) } };
+    var home: Homeserver = .{ .batches = &.{ joined("s1", create("11")), joined("s2", text("$1", "x") ++ "," ++ reaction), invited("s3", comptime inviteFrom("a", "\"@alice:example.org\"") ++ "," ++ inviteFrom("b", "\"@alice:example.org\"")) } };
     defer home.deinit();
     try home.start();
     var seen: Transcript = .{};
     defer seen.deinit();
-    const config = options(.{ .message = echo, .reaction_removed = Transcript.reactionRemoved }, &seen);
+    var config = options(.{ .message = echo, .reaction_removed = Transcript.reactionRemoved }, &seen);
+    config.invites = .{ .server = "example.org" };
     var fail_index: usize = 0;
     while (true) : (fail_index += 1) {
         var failing = std.testing.FailingAllocator.init(allocator, .{ .fail_index = fail_index, .resize_fail_index = 0 });
@@ -483,4 +656,20 @@ test "the bot cleans up after every allocation failure" {
         try std.testing.expectError(error.OutOfMemory, result);
     }
     try std.testing.expect(fail_index > 0);
+}
+
+test "a different inviter ends the prior decision even when the policy refuses them" {
+    var home: Homeserver = .{
+        .join_errors = &.{"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n"},
+        .batches = &.{
+            invited("s1", invited_by_alice),
+            invited("s2", inviteFrom("r", "\"@bob:example.org\"")),
+            invited("s3", invited_by_alice),
+        },
+    };
+    defer home.deinit();
+    var config = options(.{}, null);
+    config.invites = .{ .users = &.{"@alice:example.org"} };
+    try runAll(&home, config);
+    try std.testing.expectEqual(2, home.joins);
 }

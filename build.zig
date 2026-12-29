@@ -218,13 +218,23 @@ pub fn build(b: *std.Build) void {
         .description = "Discover a Matrix homeserver (pass -- <server-name>)",
         .passthru_args = true,
     });
-    if (sqlite_module) |module| _ = example_wiring.add(.{
-        .name = "example-sync",
-        .source = "examples/sync.zig",
-        .description = "Save an account and print event counts (pass -- <homeserver-url> <user-id> <database>, token on stdin)",
-        .sqlite = module,
-        .passthru_args = true,
-    });
+    if (sqlite_module) |module| {
+        _ = example_wiring.add(.{
+            .name = "example-sync",
+            .source = "examples/sync.zig",
+            .description = "Save an account and print event counts (pass -- <homeserver-url> <user-id> <database>, token on stdin)",
+            .sqlite = module,
+            .passthru_args = true,
+        });
+        _ = example_wiring.add(.{
+            .name = "example-bot-echo",
+            .source = "examples/bot_echo.zig",
+            .description = "Run a bot that repeats messages (pass -- <homeserver-url> <database> [<user-id>... | <server-name>], token on stdin)",
+            .sqlite = module,
+            .bot = matrix_bot,
+            .passthru_args = true,
+        });
+    }
     const event_exe = example_wiring.add(.{
         .name = "example-event",
         .source = "examples/event.zig",
@@ -477,6 +487,7 @@ const ExampleWiring = struct {
         description: []const u8,
         passthru_args: bool = false,
         sqlite: ?*std.Build.Module = null,
+        bot: ?*std.Build.Module = null,
     }) *std.Build.Step.Compile {
         const mod = self.b.createModule(.{
             .root_source_file = self.b.path(spec.source),
@@ -485,6 +496,7 @@ const ExampleWiring = struct {
             .imports = &.{.{ .name = "matrix", .module = self.matrix }},
         });
         if (spec.sqlite) |module| mod.addImport("matrix_sqlite", module);
+        if (spec.bot) |module| mod.addImport("matrix_bot", module);
         const exe = self.b.addExecutable(.{
             .name = spec.name,
             .root_module = mod,

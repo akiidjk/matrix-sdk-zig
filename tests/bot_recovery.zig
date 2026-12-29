@@ -16,7 +16,9 @@ const Homeserver = struct {
     stall_at_end: bool = false,
     /// Connections dropped before a history request succeeds.
     dropped_pages: usize = 0,
-    /// Order of the requests for sync, history and sends.
+    /// Status of the answer to every join. Empty leaves it open.
+    join_status: []const u8 = "200 OK",
+    /// Order of the requests for sync, history, joins and sends.
     log: std.ArrayList(u8) = .empty,
 
     const Page = struct { from: []const u8, status: []const u8 = "200 OK", body: []const u8 };
@@ -56,6 +58,12 @@ const Homeserver = struct {
             }
             for (self.pages) |known| if (std.mem.eql(u8, known.from, from)) return TestServer.replyJson(w, known.status, known.body);
             return error.UnexpectedTarget;
+        }
+        if (std.mem.startsWith(u8, target, "/_matrix/client/v3/join/")) {
+            try self.log.print(allocator, "join\n", .{});
+            if (self.join_status.len != 0) return TestServer.replyJson(w, self.join_status, "{\"room_id\":\"!r:example.org\"}");
+            server.stall();
+            return false;
         }
         if (std.mem.endsWith(u8, target, "/state/m.room.encryption/"))
             return TestServer.replyJson(w, "404 Not Found", "{\"errcode\":\"M_NOT_FOUND\",\"error\":\"synthetic\"}");
@@ -146,6 +154,7 @@ const Setup = struct {
     handlers: bot.Handlers = .{ .message = Transcript.message },
     max_age_ms: ?u64 = 60_000,
     gpa: std.mem.Allocator = allocator,
+    invites: bot.InvitePolicy = .nobody,
 };
 
 fn runBot(home: *Homeserver, database: *Database, seen: *Transcript, setup: Setup) bot.RunError!void {
@@ -155,6 +164,7 @@ fn runBot(home: *Homeserver, database: *Database, seen: *Transcript, setup: Setu
         .access_token = "synthetic",
         .scheme_policy = .allow_loopback_http,
         .handlers = setup.handlers,
+        .invites = setup.invites,
         .user_data = seen,
         .max_recovered_age_ms = setup.max_age_ms,
     }, .{}, Store, database.path());
@@ -485,6 +495,84 @@ test "a saved invite is reported once, and again after a new invite" {
     try expectRun(&second, &database, setup, error.Unauthorized, "invite ");
 }
 
+fn invited(comptime token: []const u8) []const u8 {
+    return invitedBy(token, "@alice:example.org");
+}
+
+fn invitedBy(comptime token: []const u8, comptime sender: []const u8) []const u8 {
+    return "{\"next_batch\":\"" ++ token ++ "\",\"rooms\":{\"invite\":{\"!r:example.org\":{\"invite_state\":{\"events\":[" ++
+        "{\"type\":\"m.room.member\",\"sender\":\"" ++ sender ++ "\",\"state_key\":\"@bot:example.org\",\"content\":{\"membership\":\"invite\"}}]}}}}}";
+}
+
+/// Runs a new bot process and checks the order of its requests.
+fn expectRequests(database: *Database, home: *Homeserver, setup: Setup, bodies: []const u8, requests: []const u8) !void {
+    std.testing.log_level = .err;
+    var seen: Transcript = .{};
+    defer seen.deinit();
+    try home.start();
+    defer home.deinit();
+    try std.testing.expectError(error.Unauthorized, runBot(home, database, &seen, setup));
+    try std.testing.expectEqualStrings(bodies, seen.lines.items);
+    try std.testing.expectEqualStrings(requests, home.log.items);
+}
+
+const from_example: bot.InvitePolicy = .{ .server = "example.org" };
+
+test "a refused invite stays refused across syncs and restarts" {
+    var database = Database.init();
+    defer database.tmp.cleanup();
+    const refusing: Setup = .{ .handlers = .{ .invite = Transcript.invite }, .invites = .{ .users = &.{"@bob:example.org"} } };
+    var first: Homeserver = .{ .batches = &.{ invited("s1"), invited("s2") } };
+    try expectRequests(&database, &first, refusing, "invite invite ", "sync 0\nsync 1\nsync 2\n");
+    var repeated: Homeserver = .{ .batches = &.{ "", "", invited("s3") } };
+    try expectRequests(&database, &repeated, refusing, "invite ", "sync 2\nsync 3\n");
+
+    // A new policy does not apply to invites that a run has already refused, only to later ones.
+    const accepting: Setup = .{ .handlers = refusing.handlers, .invites = from_example };
+    var changed: Homeserver = .{ .batches = &.{ "", "", "", "{\"next_batch\":\"s4\",\"rooms\":{\"leave\":{\"!r:example.org\":{}}}}", invited("s5") } };
+    try expectRequests(&database, &changed, accepting, "invite ", "sync 3\nsync 4\njoin\nsync 5\n");
+}
+
+test "a sync settles an interrupted join before the bot joins again" {
+    const setup: Setup = .{ .handlers = .{ .invite = Transcript.invite }, .invites = from_example };
+    const cases = [_]struct { []const u8, []const u8, []const u8 }{
+        .{ "{\"next_batch\":\"s2\"}", "invite ", "sync 1\njoin\nsync 2\n" },
+        .{ "{\"next_batch\":\"s2\",\"rooms\":{\"join\":{\"!r:example.org\":{}}}}", "", "sync 1\nsync 2\n" },
+        .{ "{\"next_batch\":\"s2\",\"rooms\":{\"leave\":{\"!r:example.org\":{}}}}", "", "sync 1\nsync 2\n" },
+    };
+    for (cases) |case| {
+        var database = Database.init();
+        defer database.tmp.cleanup();
+        // The run ends in the middle of the join.
+        var canceled: Homeserver = .{ .batches = &.{invited("s1")}, .join_status = "" };
+        try canceled.start();
+        defer canceled.deinit();
+        var seen: Transcript = .{};
+        defer seen.deinit();
+        var future = try io.concurrent(runBot, .{ &canceled, &database, &seen, setup });
+        const entered = canceled.server.stall_entered.waitTimeout(io, .{ .duration = .{ .raw = .fromSeconds(5), .clock = .awake } });
+        const result = future.cancel(io);
+        try entered;
+        try std.testing.expectError(error.Canceled, result);
+        try std.testing.expectEqualStrings("", seen.lines.items);
+
+        var rejected: Homeserver = .{ .batches = &.{ "", case[0] } };
+        try expectRequests(&database, &rejected, setup, case[1], case[2]);
+        var idle: Homeserver = .{ .batches = &.{} };
+        try expectRequests(&database, &idle, setup, "", "sync 2\n");
+    }
+}
+
+test "a token rejected by a join stops the bot and keeps the invite" {
+    const setup: Setup = .{ .handlers = .{ .invite = Transcript.invite }, .invites = from_example };
+    var database = Database.init();
+    defer database.tmp.cleanup();
+    var rejected: Homeserver = .{ .batches = &.{ invited("s1"), "{\"next_batch\":\"s2\"}" }, .join_status = "401 Unauthorized" };
+    try expectRequests(&database, &rejected, setup, "", "sync 0\njoin\n");
+    var next: Homeserver = .{ .batches = &.{ "", "{\"next_batch\":\"s2\"}" } };
+    try expectRequests(&database, &next, setup, "invite ", "sync 1\njoin\nsync 2\n");
+}
+
 test "the database of another account is refused" {
     var database = Database.init();
     defer database.tmp.cleanup();
@@ -524,4 +612,62 @@ test "recovery cleans up after every allocation failure" {
         try std.testing.expectError(error.OutOfMemory, result);
     }
     try std.testing.expect(fail_index > 0);
+}
+
+test "replaying a refused invite after a policy change does not join the room" {
+    var database = Database.init();
+    defer database.tmp.cleanup();
+    var first: Homeserver = .{ .batches = &.{invited("s1")} };
+    try expectRequests(&database, &first, .{}, "", "sync 0\nsync 1\n");
+    var replay: Homeserver = .{ .batches = &.{ "", invited("s2") } };
+    try expectRequests(&database, &replay, .{ .invites = from_example }, "", "sync 1\nsync 2\n");
+}
+
+test "a refusal lasts over further restarts until another user or a new invite" {
+    const joining: Setup = .{ .handlers = .{ .invite = Transcript.invite }, .invites = from_example };
+    const left = "{\"next_batch\":\"s4\",\"rooms\":{\"leave\":{\"!r:example.org\":{}}}}";
+    const cases = [_]struct { []const []const u8, []const u8, []const u8 }{
+        .{ &.{ "", "", "", invitedBy("s4", "@bob:example.org") }, "invite ", "sync 3\njoin\nsync 4\n" },
+        .{ &.{ "", "", "", left, invited("s5") }, "invite ", "sync 3\nsync 4\njoin\nsync 5\n" },
+    };
+    for (cases) |case| {
+        var database = Database.init();
+        defer database.tmp.cleanup();
+        var first: Homeserver = .{ .batches = &.{invited("s1")} };
+        try expectRequests(&database, &first, .{}, "", "sync 0\nsync 1\n");
+        var second: Homeserver = .{ .batches = &.{ "", invited("s2") } };
+        try expectRequests(&database, &second, joining, "invite ", "sync 1\nsync 2\n");
+        var third: Homeserver = .{ .batches = &.{ "", "", invited("s3") } };
+        try expectRequests(&database, &third, joining, "invite ", "sync 2\nsync 3\n");
+        var fresh: Homeserver = .{ .batches = case[0] };
+        try expectRequests(&database, &fresh, joining, case[1], case[2]);
+    }
+}
+
+test "a decision about an invite is kept even if its handler has to run again" {
+    var database = Database.init();
+    defer database.tmp.cleanup();
+    try database.exec("CREATE TRIGGER fail BEFORE UPDATE OF bot_invited ON room WHEN new.bot_invited = 1 BEGIN SELECT RAISE(ABORT, 'test'); END");
+    var crashed: Homeserver = .{ .batches = &.{invited("s1")} };
+    try expectRun(&crashed, &database, .{ .handlers = .{ .invite = Transcript.invite } }, error.StorageFailed, "invite ");
+    try database.exec("DROP TRIGGER fail");
+    var next: Homeserver = .{ .batches = &.{ "", "{\"next_batch\":\"s2\"}" } };
+    try expectRequests(&database, &next, .{ .handlers = .{ .invite = Transcript.invite }, .invites = from_example }, "invite ", "sync 1\nsync 2\n");
+}
+
+test "a join with a final answer is not repeated after a restart, an uncertain one is" {
+    const setup: Setup = .{ .handlers = .{ .invite = Transcript.invite }, .invites = from_example };
+    const cases = [_]struct { []const u8, []const u8 }{
+        .{ "200 OK", "sync 1\nsync 2\n" },
+        .{ "403 Forbidden", "sync 1\nsync 2\n" },
+        .{ "502 Bad Gateway", "sync 1\njoin\nsync 2\n" },
+    };
+    for (cases) |case| {
+        var database = Database.init();
+        defer database.tmp.cleanup();
+        var first: Homeserver = .{ .batches = &.{invited("s1")}, .join_status = case[0] };
+        try expectRequests(&database, &first, setup, "invite ", "sync 0\njoin\nsync 1\n");
+        var replay: Homeserver = .{ .batches = &.{ "", invited("s2") } };
+        try expectRequests(&database, &replay, setup, "invite ", case[1]);
+    }
 }

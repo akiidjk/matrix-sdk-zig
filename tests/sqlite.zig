@@ -254,6 +254,38 @@ test "timeline pages keep server order, gaps and unique events" {
     try std.testing.expectEqual(0, unknown.items.len);
 }
 
+test "a settled invite lasts until another sender or a saved membership change" {
+    const invited = "{\"next_batch\":\"s2\",\"rooms\":{\"invite\":{\"!i\":{}}}}";
+    const left = "{\"next_batch\":\"s3\",\"rooms\":{\"leave\":{\"!i\":{}}}}";
+    const quoted = try matrix.UserId.parseHistorical("@\"\\\n:example.org");
+    const bob = try matrix.UserId.parse("@bob:example.org");
+    var database = try Database.init();
+    defer database.deinit();
+    {
+        var db = try database.open();
+        defer db.close();
+        try std.testing.expect(!try db.isInviteSettled("!i", quoted));
+        try db.settleInvite("!i", quoted);
+        try db.settleInvite("!other", bob);
+    }
+    try database.fill(&.{ "{\"next_batch\":\"s1\"}", invited });
+    var db = try database.open();
+    defer db.close();
+    try std.testing.expect(try db.isInviteSettled("!i", quoted));
+    try std.testing.expect(!try db.isInviteSettled("!i", bob));
+    try db.settleInvite("!i", bob);
+    try std.testing.expect(!try db.isInviteSettled("!i", quoted));
+
+    // The change is forgotten together with the batch that a failed save drops.
+    try db.connection.exec("CREATE TRIGGER fail BEFORE UPDATE OF next_batch ON account BEGIN SELECT RAISE(ABORT, 'test'); END");
+    try std.testing.expectError(error.ConstraintFailed, database.fill(&.{left}));
+    try std.testing.expect(try db.isInviteSettled("!i", bob));
+    try db.connection.exec("DROP TRIGGER fail");
+    try database.fill(&.{left});
+    try std.testing.expect(!try db.isInviteSettled("!i", bob));
+    try std.testing.expect(try db.isInviteSettled("!other", bob));
+}
+
 test "bot items come once, in server order, and only the current one can be finished" {
     var arena_state = std.heap.ArenaAllocator.init(allocator);
     defer arena_state.deinit();

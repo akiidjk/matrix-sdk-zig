@@ -159,9 +159,9 @@ const migrations = [_][]const u8{
     \\) STRICT;
     ,
     // For the `BotItem` functions. Every event up to `cursor`, a position of `timeline`, is finished. The
-    // one at `partial` was marked by `markBotPartial`. `bot_value` and
-    // `bot_schedule` are reserved for the data of bots: values are JSON, polls are values of one
-    // namespace, and `due_at` is in milliseconds of the wall clock.
+    // one at `partial` was marked by `markBotPartial`. `bot_value` holds the invites of `settleInvite`.
+    // Otherwise it and `bot_schedule` are reserved for the data of bots: values are JSON, polls are values
+    // of one namespace, and `due_at` is in milliseconds of the wall clock.
     \\CREATE TABLE bot_progress (
     \\  id INTEGER PRIMARY KEY CHECK (id = 1),
     \\  cursor INTEGER NOT NULL,
@@ -384,6 +384,8 @@ fn saveRoom(connection: Connection, allocator: std.mem.Allocator, change: SyncSt
     };
     const key: Connection.Value = .{ .int = room };
 
+    // Whatever invites the account after this is a new invite.
+    if (change.membership != .invite) try runOnce(connection, "DELETE FROM bot_value WHERE namespace = ? AND key = ?", &.{ settled_invites, .{ .blob = change.room_id } });
     if (change.resets_state) try runOnce(connection, "DELETE FROM state WHERE room = ?", &.{key});
     try putAll(connection, "INSERT INTO state VALUES (?1, ?2, ?3, ?4) ON CONFLICT DO UPDATE SET json = excluded.json", room, change.state);
     try putAll(connection, "INSERT INTO room_account_data VALUES (?1, ?2, ?4) ON CONFLICT DO UPDATE SET json = excluded.json", room, change.account_data);
@@ -896,6 +898,37 @@ pub fn finishBotItem(self: *Store, item: BotItem) BotItemError!void {
         .invite => |it| try runOnce(connection, "UPDATE room SET bot_invited = 1 WHERE id = ?", &.{.{ .int = it.room.key }}),
     }
     try connection.exec("COMMIT");
+}
+
+/// The namespace in `bot_value` of `settleInvite`. The key is the room ID and the value the sender.
+const settled_invites: Connection.Value = .{ .blob = "invite" };
+
+/// Records that the application has decided about the invite of `sender` to the room, apart from
+/// `finishBotItem`, because `nextBotItem` returns an invite that the server repeats once more. It lasts
+/// until `save` gets another membership of the room or this is called for another sender.
+pub fn settleInvite(self: *Store, room_id: []const u8, sender: matrix.UserId) Connection.Error!void {
+    var buf: [invite_sender_len]u8 = undefined;
+    try runOnce(
+        self.connection,
+        "INSERT INTO bot_value (namespace, key, json) VALUES (?, ?, ?) ON CONFLICT DO UPDATE SET json = excluded.json",
+        &.{ settled_invites, .{ .blob = room_id }, .{ .blob = inviteSender(&buf, sender) } },
+    );
+}
+
+/// Whether `settleInvite` still holds for this room and sender.
+pub fn isInviteSettled(self: *Store, room_id: []const u8, sender: matrix.UserId) Connection.Error!bool {
+    var buf: [invite_sender_len]u8 = undefined;
+    var select = try self.connection.prepare("SELECT 1 FROM bot_value WHERE namespace = ? AND key = ? AND json = ?");
+    defer select.deinit();
+    try select.bind(&.{ settled_invites, .{ .blob = room_id }, .{ .blob = inviteSender(&buf, sender) } });
+    return select.step();
+}
+
+/// JSON escapes a byte with at most 6, and a user ID has at most 255.
+const invite_sender_len = 255 * 6 + 2;
+
+fn inviteSender(buf: *[invite_sender_len]u8, sender: matrix.UserId) []const u8 {
+    return std.fmt.bufPrint(buf, "{f}", .{std.json.fmt(sender.bytes, .{})}) catch unreachable;
 }
 
 /// Sets `partial` of an event that `nextBotItem` returned last, for an application that stops halfway

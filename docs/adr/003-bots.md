@@ -77,6 +77,19 @@ uncertain, resolve it first or fail closed. Never fall back to plaintext.
 Without crypto report encrypted rooms. With crypto retry pending ciphertext
 when keys arrive and use replay.applyUpdate in place of a direct database save.
 
+Accept invites only by an explicit policy of exact user IDs or one server name,
+nobody by default. Leave refused invites open. Repeat a join request only after
+a rate limit, since any other failure can hide a join. After a restart, let a
+sync show whether an undecided invite is still open.
+
+A refusal, a join and a final rejection by the server settle an invite. Save that
+with its sender before calling the handler, apart from the handler's progress, so
+that a repeated invite reaches the handler but not the policy. An unknown outcome
+does not settle it, so an invite that a later sync repeats is decided again.
+Stripped state has no event ID. Only another sender, or another membership in a
+sync, therefore marks a new invite. Prefer missing one that the same user
+withdrew and repeated between two syncs to joining a room that was refused.
+
 Skip initial history on a fresh start. On resume recover gaps within the
 configured age limit and persist pending work before advancing past it.
 Mark completed events by position: the store keeps one row per event ID, so a
