@@ -212,12 +212,12 @@ pub fn build(b: *std.Build) void {
     if (live_server == null or !crypto_enabled or !sqlite_enabled) {
         live_step.dependOn(&b.addFail("test-live needs SQLite, -Dcrypto=true, -Dlive-server=<name> and -Dlive-users=<name>,<name>").step);
     }
-    if (crypto_enabled) {
-        addCrypto(b, target, optimize, use_llvm, matrix, matrix_bot, sqlite_module, check, test_step, bench, run_core_bench, live_step, live_server);
-    }
-
     const examples = b.step("examples", "Compile SDK examples");
     check.dependOn(examples);
+    if (crypto_enabled) {
+        addCrypto(b, target, optimize, use_llvm, matrix, matrix_bot, sqlite_module, check, test_step, examples, bench, run_core_bench, live_step, live_server);
+    }
+
     const example_wiring: ExampleWiring = .{
         .b = b,
         .target = target,
@@ -234,6 +234,13 @@ pub fn build(b: *std.Build) void {
         .description = "Discover a Matrix homeserver (pass -- <server-name>)",
         .passthru_args = true,
     });
+    _ = example_wiring.add(.{
+        .name = "example-bot-ping",
+        .source = "examples/bot_ping.zig",
+        .description = "Run a small command bot in memory (pass -- <homeserver-url> <user-id>, token on stdin)",
+        .bot = matrix_bot,
+        .passthru_args = true,
+    });
     if (sqlite_module) |module| {
         _ = example_wiring.add(.{
             .name = "example-sync",
@@ -246,6 +253,14 @@ pub fn build(b: *std.Build) void {
             .name = "example-bot-echo",
             .source = "examples/bot_echo.zig",
             .description = "Run a bot that repeats messages (pass -- <homeserver-url> <database> [<user-id>... | <server-name>], token on stdin)",
+            .sqlite = module,
+            .bot = matrix_bot,
+            .passthru_args = true,
+        });
+        _ = example_wiring.add(.{
+            .name = "example-bot-team",
+            .source = "examples/bot_team.zig",
+            .description = "Run a bot with rooms, notes and reminders (pass -- <homeserver-url> <database> <admin-user-id>, token on stdin)",
             .sqlite = module,
             .bot = matrix_bot,
             .passthru_args = true,
@@ -290,6 +305,7 @@ fn addCrypto(
     sqlite_module: ?*std.Build.Module,
     check: *std.Build.Step,
     test_step: *std.Build.Step,
+    examples: *std.Build.Step,
     bench: *std.Build.Step,
     run_core_bench: ?*std.Build.Step,
     live_step: *std.Build.Step,
@@ -300,6 +316,7 @@ fn addCrypto(
         const fail = b.addFail(crypto_ffi.unsupported_target_message);
         check.dependOn(&fail.step);
         test_step.dependOn(&fail.step);
+        examples.dependOn(&fail.step);
         test_crypto.dependOn(&fail.step);
         b.getInstallStep().dependOn(&fail.step);
         return;
@@ -440,6 +457,21 @@ fn addCrypto(
         test_crypto.dependOn(&run_bot_tests.step);
         test_step.dependOn(&run_bot_tests.step);
         b.step("test-bot-encryption", "Run bot tests in encrypted rooms").dependOn(&run_bot_tests.step);
+
+        const team_bot = b.addExecutable(.{ .name = "example-bot-team-encrypted", .root_module = b.createModule(.{
+            .root_source_file = b.path("examples/bot_team_encrypted.zig"),
+            .target = target,
+            .optimize = optimize,
+            .imports = &.{
+                .{ .name = "matrix_bot", .module = matrix_bot },
+                .{ .name = "matrix_sqlite", .module = sqlite },
+                .{ .name = "matrix_crypto", .module = matrix_crypto },
+            },
+        }) });
+        examples.dependOn(&team_bot.step);
+        const run_team_bot = b.addRunFile(test_files.addCopyFile(team_bot.getEmittedBin(), b.fmt("example-bot-team-encrypted{s}", .{exe_ext})));
+        run_team_bot.addPassthruArgs();
+        b.step("example-bot-team-encrypted", "Run the team bot in encrypted rooms (needs -Dcrypto=true, without arguments it prints its usage)").dependOn(&run_team_bot.step);
 
         const integration = b.addSystemCommand(&.{"sh"});
         integration.addFileArg(b.path("infra/synapse/check_crypto.sh"));

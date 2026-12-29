@@ -14,7 +14,7 @@
   <a href="LICENSE"><img alt="License: Apache-2.0" src="https://img.shields.io/badge/License-Apache--2.0-F7A41D?style=flat-square&labelColor=1C1C1F&color=F7A41D"></a>
 </p>
 
-[Quick start](#quick-start) · [Guide](docs/guide.md) · [Features](docs/features.md) · [Changelog](CHANGELOG.md) · [Contributing](CONTRIBUTING.md)
+[Quick start](#quick-start) · [Bots](docs/bots.md) · [Guide](docs/guide.md) · [Features](docs/features.md) · [Changelog](CHANGELOG.md) · [Contributing](CONTRIBUTING.md)
 
 </div>
 
@@ -32,6 +32,7 @@
 | Module | What it does | Enable with |
 | --- | --- | --- |
 | `matrix` | Login, sync, rooms, messages, media, threads, Spaces, search, push rules, call signaling | Always on |
+| `matrix_bot` | Bots with typed commands, permissions, rooms, polls, schedules and stored data. [Experimental](docs/bots.md), newer than v1.4.0 | Import it. Restarts need `matrix_sqlite`, encrypted rooms also `matrix_crypto` |
 | `matrix_sqlite` | Saves an account and its outbox, and resumes them after a restart | `.sqlite = true` |
 | `matrix_crypto` | End-to-end encryption, device verification, key backup | `.crypto = true` and [rustup](https://rustup.rs) |
 
@@ -88,11 +89,13 @@ pub fn main(init: std.process.Init) !void {
 }
 ```
 
+To write a bot, follow [Build a bot](docs/bots.md) from an empty directory to the first command. It also compares Discord with Matrix.
+
 The [guide](docs/guide.md) continues with storage, sending, encryption and media. The [examples](examples) are complete programs, and [Zatrix](https://github.com/akiidjk/zatrix) is a desktop client built on the SDK.
 
 ## Status
 
-The public API is stable and follows [SemVer](docs/features.md#compatibility). [Feature status](docs/features.md) lists what is tested and what is missing.
+The public API is stable and follows [SemVer](docs/features.md#compatibility), except for the Experimental `matrix_bot`. [Feature status](docs/features.md) lists what is tested and what is missing.
 
 > [!IMPORTANT]
 > No independent party has [audited the security](SECURITY.md) of the SDK. The `matrix_sqlite` database holds message bodies and is **not encrypted**.
