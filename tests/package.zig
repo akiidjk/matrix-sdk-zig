@@ -179,3 +179,7 @@ test "typed views distinguish omitted fields from null and reject byte arrays as
     for (doc.value.array.items[0..3]) |value| try std.testing.expectError(error.InvalidEvent, matrix.Event.fromValue(value));
     for (doc.value.array.items[3..]) |value| try std.testing.expectError(error.InvalidErrorResponse, matrix.MatrixError.fromValue(400, value));
 }
+
+test "consumer can import the bot module" {
+    _ = @import("matrix_bot");
+}
