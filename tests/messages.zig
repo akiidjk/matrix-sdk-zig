@@ -191,6 +191,37 @@ test "get classifies failures after one attempt" {
     try std.testing.expectEqualStrings("M_UNKNOWN_TOKEN", outcome.failed.matrix_error.value.errcode);
 }
 
+test "callers can read the token of a request as a slice" {
+    const token_of_request: []const u8 = request.from;
+    try std.testing.expectEqualStrings("t1", token_of_request);
+}
+
+test "getFirst starts at either end of the room without a token" {
+    const allocator = std.testing.allocator;
+    var fixture: Fixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    var oldest = try messages.getFirst(&fixture.client, allocator, &fixture.session, .{ .room_id = request.room_id, .dir = .forward, .limit = 1 }, .{});
+    defer oldest.deinit(allocator);
+    try std.testing.expect(oldest == .received);
+    try std.testing.expectEqualStrings(path ++ "?dir=f&limit=1", fixture.server.lastTarget());
+    var newest = try messages.getFirst(&fixture.client, allocator, &fixture.session, .{ .room_id = request.room_id, .dir = .backward, .filter = "{}" }, .{});
+    defer newest.deinit(allocator);
+    try std.testing.expect(newest == .received);
+    try std.testing.expectEqualStrings(path ++ "?dir=b&filter=%7B%7D", fixture.server.lastTarget());
+
+    const requests = fixture.server.requests.load(.acquire);
+    for ([_]messages.FirstRequest{
+        .{ .room_id = "#alias:example.org", .dir = .forward },
+        .{ .room_id = request.room_id, .dir = .forward, .filter = "" },
+    }) |invalid| {
+        var outcome = try messages.getFirst(&fixture.client, allocator, &fixture.session, invalid, .{});
+        defer outcome.deinit(allocator);
+        try std.testing.expect(outcome.failed == .invalid_request);
+    }
+    try std.testing.expectEqual(requests, fixture.server.requests.load(.acquire));
+}
+
 test "get refuses invalid requests and sessions before connecting" {
     const allocator = std.testing.allocator;
     var fixture: Fixture = undefined;

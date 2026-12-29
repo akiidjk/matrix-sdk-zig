@@ -168,6 +168,32 @@ pub const ActionError = error{
     OutOfMemory,
 };
 
+pub const CreateError = ActionError || error{
+    /// The server did not say whether it created the room. See `Context.findRoom` and `Context.lastFailure`.
+    CreationUnknown,
+};
+
+pub const FindError = ActionError || error{
+    /// The alias names a room that the bot did not create or is not in any more.
+    NotOwnRoom,
+};
+
+pub const LevelError = ActionError || error{
+    /// From room version 12 on, the level of creators is infinite and cannot be set.
+    RoomCreator,
+    /// The room does not say who created it, or its version is unknown. Nothing was sent.
+    UnknownCreators,
+};
+
+pub const MoveError = ActionError || error{
+    /// The room is in neither Space. Nothing changed.
+    NotInSpace,
+    /// The room to move to is not a Space. Nothing changed.
+    NotASpace,
+    /// The room is in the new Space, and perhaps still in the old one. See `Context.lastFailure`.
+    PartialMove,
+};
+
 /// Everything reached through it, except `client` and `user_data`, is valid until the handler returns.
 pub const Context = struct {
     /// Freed when the handler returns.
@@ -183,6 +209,7 @@ pub const Context = struct {
     event: matrix.Event,
     user_data: ?*anyopaque,
     // Internal from here on.
+    bot: *Bot,
     prefix: []const u8,
     relation: matrix.relations.Relation,
     actions: u64 = 0,
@@ -200,7 +227,7 @@ pub const Context = struct {
     }
 
     /// The event that the last action sent, to `edit` or `redact` it later. Null if the action failed or
-    /// was an `upload`. Copy it to keep it after the handler.
+    /// returned no event, as `upload`, `createRoom` and `invite` do. Copy it to keep it after the handler.
     pub fn lastEventId(self: *const Context) ?[]const u8 {
         return self.sent_event_id;
     }
@@ -208,7 +235,7 @@ pub const Context = struct {
     /// Answers with a plain text notice that mentions the sender, in the thread of the event. After a
     /// reaction or an edit it replies to the original message.
     ///
-    /// Like every action except `upload`, repeats transient failures for up to 30 seconds in total, always
+    /// Like every action that sends to the timeline, and `redact`, repeats transient failures for up to 30 seconds in total, always
     /// with the same transaction ID.
     pub fn reply(self: *Context, body: []const u8) ActionError!void {
         self.begin();
@@ -325,6 +352,301 @@ pub const Context = struct {
         return self.deliver(room_id, "m.room.message", json);
     }
 
+    /// Creates a room, private by default, and returns its ID. The actions of `Context` work in it at once.
+    ///
+    /// Repeats only a rate limited request, because each creation makes another room. After
+    /// `CreationUnknown` use `findRoom`, which needs a `room_alias_name`. A handler that runs again after
+    /// a crash creates again too, and then the server refuses the alias as taken.
+    ///
+    /// With `invite`, `initial_state` or `power_level_content_override`, every error of the server gives
+    /// `CreationUnknown`, a rate limit too. Prefer the `invite` action.
+    pub fn createRoom(self: *Context, request: matrix.rooms.CreateRequest) CreateError![]const u8 {
+        self.begin();
+        // So that nothing can fail after the creation.
+        try self.bot.created.ensureUnusedCapacity(self.bot.allocator, 1);
+        const timeout = matrix.HttpClient.default_timeout.toDeadline(self.io);
+        var retries: u8 = 0;
+        while (true) : (retries += 1) switch (try matrix.rooms.create(self.client.http, self.allocator, self.client.session, request, .{ .timeout = timeout })) {
+            .room_id => |room_id| {
+                self.failure = null;
+                self.bot.created.appendAssumeCapacity(.init(room_id));
+                return room_id;
+            },
+            .failed => |reason| {
+                if (mayHaveCreated(request, reason)) {
+                    self.failure = .init(self.io, reason);
+                    return error.CreationUnknown;
+                }
+                try self.waitForRateLimit(reason, retries, timeout);
+            },
+        };
+    }
+
+    /// Like `createRoom`, for a Space. Leave `creation_content` null.
+    pub fn createSpace(self: *Context, request: matrix.rooms.CreateRequest) CreateError![]const u8 {
+        self.begin();
+        if (request.creation_content != null) return error.InvalidRequest;
+        var space = request;
+        space.creation_content = matrix.rooms.space_creation_content;
+        return self.createRoom(space);
+    }
+
+    /// Finds the room that an alias of the own server names now, for example after `CreationUnknown`.
+    /// `alias_name` is as in `CreateRequest.room_alias_name`. The actions of `Context` then work in it at once.
+    ///
+    /// Null if no room has the alias. If the creation timed out, the server may still be working on it, and
+    /// both null and `NotOwnRoom` can be too early.
+    /// Checks that the bot created the room and is in it, but not that it created it with this alias:
+    /// someone can have pointed the alias at another room of the bot. Never give a user access or power
+    /// because of the alias alone.
+    pub fn findRoom(self: *Context, alias_name: []const u8) FindError!?[]const u8 {
+        self.begin();
+        try self.bot.created.ensureUnusedCapacity(self.bot.allocator, 1);
+        const own = self.client.session.user_id;
+        const server = (matrix.UserId.parseHistorical(own) catch unreachable).server.bytes; // `Session` checked it.
+        const alias = try std.fmt.allocPrint(self.allocator, "#{s}:{s}", .{ alias_name, server });
+        const timeout = matrix.HttpClient.default_timeout.toDeadline(self.io);
+        var retries: u8 = 0;
+        const room_id = while (true) : (retries += 1) switch (try matrix.directory.resolveAlias(self.client.http, self.allocator, self.client.session, alias, .{ .timeout = timeout })) {
+            .resolved => |resolved| break resolved.room_id,
+            .failed => |reason| {
+                if (isNotFound(reason)) {
+                    self.failure = null;
+                    return null;
+                }
+                try self.waitToRepeat(sendFailure(reason), retries, timeout);
+            },
+        };
+
+        if (!try self.isJoined(room_id, timeout)) return error.NotOwnRoom;
+        if (!try self.isOwnCreation(room_id, timeout)) return error.NotOwnRoom;
+
+        if (self.client.store.room(room_id) == null and !self.bot.isCreated(room_id)) self.bot.created.appendAssumeCapacity(.init(room_id));
+        return room_id;
+    }
+
+    /// Like every action on a room or its members, repeats only after a rate limit, because the server may
+    /// have acted on any other failed request, and repeating it could undo what someone did since. The
+    /// server checks the permissions of the bot.
+    pub fn invite(self: *Context, room_id: []const u8, user_id: []const u8) ActionError!void {
+        return self.changeMember(matrix.rooms.invite, matrix.rooms.InviteRequest{ .room_id = room_id, .user_id = user_id });
+    }
+
+    /// Removes a user, who can come back if the room lets them. Also withdraws an invite.
+    pub fn kick(self: *Context, room_id: []const u8, user_id: []const u8, reason: ?[]const u8) ActionError!void {
+        return self.changeMember(matrix.rooms.kick, matrix.rooms.ModerationRequest{ .room_id = room_id, .user_id = user_id, .reason = reason });
+    }
+
+    /// Removes a user, who cannot come back until someone lifts the ban.
+    pub fn ban(self: *Context, room_id: []const u8, user_id: []const u8, reason: ?[]const u8) ActionError!void {
+        return self.changeMember(matrix.rooms.ban, matrix.rooms.ModerationRequest{ .room_id = room_id, .user_id = user_id, .reason = reason });
+    }
+
+    fn changeMember(self: *Context, comptime function: anytype, request: anytype) ActionError!void {
+        self.begin();
+        const timeout = matrix.HttpClient.default_timeout.toDeadline(self.io);
+        var retries: u8 = 0;
+        while (true) : (retries += 1) switch (try function(self.client.http, self.allocator, self.client.session, request, .{ .timeout = timeout })) {
+            .done => {
+                self.failure = null;
+                return;
+            },
+            .failed => |reason| try self.waitForRateLimit(reason, retries, timeout),
+        };
+    }
+
+    /// Matrix never encrypts the state of a room, so the server can read the name, topic and avatar.
+    pub fn setName(self: *Context, room_id: []const u8, name: []const u8) ActionError!void {
+        return self.setText(room_id, "m.room.name", .{ .name = name }, name);
+    }
+
+    pub fn setTopic(self: *Context, room_id: []const u8, topic: []const u8) ActionError!void {
+        return self.setText(room_id, "m.room.topic", .{ .topic = topic }, topic);
+    }
+
+    /// Takes an image from `upload`. An avatar cannot be encrypted.
+    pub fn setAvatar(self: *Context, room_id: []const u8, image: matrix.media_events.Source) ActionError!void {
+        self.begin();
+        if (image == .encrypted) return error.InvalidRequest;
+        return self.setText(room_id, "m.room.avatar", .{ .url = image.plain.bytes }, image.plain.bytes);
+    }
+
+    fn setText(self: *Context, room_id: []const u8, event_type: []const u8, content: anytype, text: []const u8) ActionError!void {
+        self.begin();
+        // JSON would encode it as an array of numbers.
+        if (!std.unicode.utf8ValidateSlice(text)) return error.InvalidRequest;
+        const json = try std.json.Stringify.valueAlloc(self.allocator, content, .{});
+        return self.putState(room_id, event_type, "", json, matrix.HttpClient.default_timeout.toDeadline(self.io));
+    }
+
+    /// Changes the power level of one user and keeps everything else in `m.room.power_levels`. A change
+    /// that someone else makes in the same moment can be lost.
+    pub fn setUserLevel(self: *Context, room_id: []const u8, user_id: []const u8, level: i64) LevelError!void {
+        self.begin();
+        const timeout = matrix.HttpClient.default_timeout.toDeadline(self.io);
+        // For a new room, whose version and creators no sync has brought yet.
+        var new_room: matrix.SyncStore = .init(self.allocator);
+        const store = if (self.client.store.room(room_id)) |room| store: {
+            if (room.membership != .join) return error.NotJoined;
+            break :store &self.client.store;
+        } else store: {
+            if (!self.bot.isCreated(room_id)) return error.NotJoined;
+            const content = try self.readState(room_id, "m.room.create", "", timeout) orelse return error.UnknownCreators;
+            const event = try std.fmt.allocPrint(self.allocator, "{{\"type\":\"m.room.create\",\"state_key\":\"\",\"sender\":{f},\"content\":{s}}}", .{
+                std.json.fmt(self.client.session.user_id, .{}),
+                content,
+            });
+            try new_room.restoreRoom(room_id, .{ .membership = .join });
+            new_room.restoreState(room_id, .{ .key = .{ .event_type = "m.room.create" }, .event = .{ .bytes = event } }) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                error.UnknownRoom => unreachable,
+            };
+            break :store &new_room;
+        };
+        var retries: u8 = 0;
+        while (true) : (retries += 1) switch (try matrix.rooms.setUserLevel(self.client.http, self.allocator, self.client.session, store, .{
+            .room_id = room_id,
+            .user_id = user_id,
+            .level = level,
+        }, .{ .timeout = timeout })) {
+            .sent => |sent| return self.finish(sent.event_id),
+            .creator => return error.RoomCreator,
+            .unknown_creators => return error.UnknownCreators,
+            .read_failed, .failed => |reason| try self.waitForRateLimit(reason, retries, timeout),
+        };
+    }
+
+    /// Moves a room or Space from one Space to another. The bot must be in both and needs the power level for
+    /// `m.space.child` there. Copies the link with its order, adds it to the new Space and only then
+    /// removes it from the old one, so the room is never in neither.
+    ///
+    /// Call it again after `PartialMove` or `RequestFailed`: it does only what is missing. Changes nothing
+    /// in the room itself, so its `m.space.parent` and a join rule that names the old Space stay.
+    pub fn moveRoom(self: *Context, room_id: []const u8, spaces: struct { from: []const u8, to: []const u8 }) MoveError!void {
+        self.begin();
+        _ = matrix.RoomId.parse(room_id) catch return error.InvalidRequest;
+        if (std.mem.eql(u8, spaces.from, spaces.to) or std.mem.eql(u8, room_id, spaces.to)) return error.InvalidRequest;
+        const timeout = matrix.HttpClient.default_timeout.toDeadline(self.io);
+        // Before trusting any link: the state of a room that the bot left is old, and any room can hold links.
+        for ([_][]const u8{ spaces.from, spaces.to }) |space_id| if (!try self.isJoined(space_id, timeout)) return error.NotJoined;
+        const create = try self.readState(spaces.to, "m.room.create", "", timeout) orelse return error.NotASpace;
+        const room_type = string(field(try self.parse(create), "type")) orelse return error.NotASpace;
+        if (!std.mem.eql(u8, room_type, "m.space")) return error.NotASpace;
+        const old = try self.readLink(spaces.from, room_id, timeout);
+        const is_added = try self.readLink(spaces.to, room_id, timeout) != null;
+        const link = old orelse return if (is_added) {} else error.NotInSpace;
+        if (!is_added) try self.putState(spaces.to, "m.space.child", room_id, link, timeout);
+        self.putState(spaces.from, "m.space.child", room_id, "{}", timeout) catch {
+            self.sent_event_id = null;
+            return error.PartialMove;
+        };
+    }
+
+    /// The content of the `m.space.child` event, or null if the room is not in the Space.
+    fn readLink(self: *Context, space_id: []const u8, room_id: []const u8, timeout: std.Io.Timeout) ActionError!?[]const u8 {
+        const content = try self.readState(space_id, "m.space.child", room_id, timeout) orelse return null;
+        const event = try stateEvent(self.allocator, "m.space.child", room_id, content) orelse return null;
+        const child = matrix.community_events.SpaceChild.parse(event) catch return null;
+        return if (child == null) null else content;
+    }
+
+    fn putState(self: *Context, room_id: []const u8, event_type: []const u8, state_key: []const u8, content: []const u8, timeout: std.Io.Timeout) ActionError!void {
+        var retries: u8 = 0;
+        while (true) : (retries += 1) switch (try matrix.rooms.putState(self.client.http, self.allocator, self.client.session, .{
+            .room_id = room_id,
+            .event_type = event_type,
+            .state_key = state_key,
+            .content = content,
+        }, .{ .timeout = timeout })) {
+            .sent => |sent| return self.finish(sent.event_id),
+            .failed => |reason| try self.waitForRateLimit(reason, retries, timeout),
+        };
+    }
+
+    /// Asks the server whether the bot is in the room. After the bot left, the server still answers with
+    /// the state from that time.
+    fn isJoined(self: *Context, room_id: []const u8, timeout: std.Io.Timeout) ActionError!bool {
+        self.failure = null;
+        const content = self.readState(room_id, "m.room.member", self.client.session.user_id, timeout) catch |err| {
+            if (self.failure) |failure| if (failure.status == 403) return false;
+            return err;
+        } orelse return false;
+        return std.mem.eql(u8, string(field(try self.parse(content), "membership")) orelse return false, "join");
+    }
+
+    /// Whether the first event of the room comes from the bot. `getState` returns no sender.
+    fn isOwnCreation(self: *Context, room_id: []const u8, timeout: std.Io.Timeout) ActionError!bool {
+        var retries: u8 = 0;
+        while (true) : (retries += 1) switch (try matrix.messages.getFirst(self.client.http, self.allocator, self.client.session, .{
+            .room_id = room_id,
+            .dir = .forward,
+            .limit = 1,
+        }, .{ .timeout = timeout })) {
+            .received => |response| {
+                self.failure = null;
+                const events = response.page().chunk;
+                if (events.len == 0) return false;
+                const event = try decodeEvent(self.allocator, events[0]) orelse return false;
+                const create = matrix.community_events.Create.parse(event) catch return false;
+                return self.bot.isOwn((create.sender orelse return false).bytes);
+            },
+            .failed => |reason| try self.waitToRepeat(sendFailure(reason), retries, timeout),
+        };
+    }
+
+    /// The content of the current state event on the server. Null if the room has none.
+    fn readState(self: *Context, room_id: []const u8, event_type: []const u8, state_key: []const u8, timeout: std.Io.Timeout) ActionError!?[]const u8 {
+        var retries: u8 = 0;
+        while (true) : (retries += 1) switch (try matrix.rooms.getState(self.client.http, self.allocator, self.client.session, .{
+            .room_id = room_id,
+            .event_type = event_type,
+            .state_key = state_key,
+        }, .{ .timeout = timeout })) {
+            .content => |content| {
+                self.failure = null;
+                return content;
+            },
+            .failed => |reason| {
+                if (isNotFound(reason)) {
+                    self.failure = null;
+                    return null;
+                }
+                try self.waitToRepeat(sendFailure(reason), retries, timeout);
+            },
+        };
+    }
+
+    /// Null for malformed JSON.
+    fn parse(self: *Context, bytes: []const u8) error{OutOfMemory}!?std.json.Value {
+        const parsed = matrix.parseJson(self.allocator, bytes) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return null,
+        };
+        return parsed.value;
+    }
+
+    fn isNotFound(reason: matrix.rooms.Failure) bool {
+        return reason == .matrix_error and reason.matrix_error.value.status == 404 and
+            std.mem.eql(u8, reason.matrix_error.value.errcode, "M_NOT_FOUND");
+    }
+
+    /// Synapse makes the room and its alias before it applies the initial state, the power levels and the
+    /// invites, and then answers with the error of those.
+    fn mayHaveCreated(request: matrix.rooms.CreateRequest, reason: matrix.rooms.Failure) bool {
+        const status = switch (reason) {
+            .invalid_request, .invalid_base_url, .insecure_base_url, .invalid_access_token => return false,
+            .matrix_error => |err| err.value.status,
+            .http_status => |response| response.status,
+            .response_too_large, .invalid_response, .transport => return true,
+        };
+        return switch (status) {
+            408 => true,
+            // Also 429, so that a repeated request cannot make a second room.
+            300...407, 409...499 => request.invite.len != 0 or request.initial_state.len != 0 or request.power_level_content_override != null,
+            else => true,
+        };
+    }
+
     fn begin(self: *Context) void {
         self.failure = null;
         self.sent_event_id = null;
@@ -373,7 +695,7 @@ pub const Context = struct {
             .transaction_id = &transaction_id,
             .event_type = event_type,
             .content_json = content,
-        }, .{ .timeout = timeout })) {
+        }, .{ .timeout = timeout, .created_room = self.bot.isCreated(room_id) })) {
             .sent => |sent| return self.finish(sent.event_id),
             .failed => |reason| try self.waitToRepeat(reason, retries, timeout),
         };
@@ -381,9 +703,10 @@ pub const Context = struct {
 
     /// Makes the check of `sendEvent` before an upload.
     fn checkUnencrypted(self: *Context, room_id: []const u8, timeout: std.Io.Timeout) ActionError!void {
-        const room = self.client.store.room(room_id) orelse return error.NotJoined;
-        if (room.stateEvent("m.room.encryption", "") != null) return error.EncryptedRoom;
-        if (room.membership != .join) return error.NotJoined;
+        if (self.client.store.room(room_id)) |room| {
+            if (room.stateEvent("m.room.encryption", "") != null) return error.EncryptedRoom;
+            if (room.membership != .join) return error.NotJoined;
+        } else if (!self.bot.isCreated(room_id)) return error.NotJoined;
         var retries: u8 = 0;
         while (true) : (retries += 1) {
             self.failure = null;
@@ -420,7 +743,16 @@ pub const Context = struct {
         };
     }
 
-    fn sendFailure(reason: matrix.rooms.Failure) matrix.send.Failure {
+    /// Like `waitToRepeat`, for a request that must not take effect twice. The server may have acted on any
+    /// other failed one.
+    fn waitForRateLimit(self: *Context, reason: matrix.rooms.Failure, retries: u8, timeout: std.Io.Timeout) ActionError!void {
+        const failure: RequestFailure = .init(self.io, reason);
+        if (failure.status == 429 or reason == .invalid_request) return self.waitToRepeat(sendFailure(reason), retries, timeout);
+        self.failure = failure;
+        return error.RequestFailed;
+    }
+
+    fn sendFailure(reason: anytype) matrix.send.Failure {
         return switch (reason) {
             inline else => |payload, tag| @unionInit(matrix.send.Failure, @tagName(tag), payload),
         };
@@ -464,8 +796,9 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, options: Options, comptime 
 /// Recovers what arrived while the bot was not running or was left out of a limited timeline, up to
 /// `Options.max_recovered_age_ms`. Each batch is saved before its first handler starts. A finished event
 /// is never handled again, but a crash repeats the event it interrupted, so handlers must tolerate that.
-/// The actions of `Context` then repeat their transaction IDs, which the server recognizes. Only
-/// `Context.upload` has none.
+/// The actions of `Context` that send to the timeline then repeat their transaction IDs, which the server
+/// recognizes. The others have none, so a repeated `Context.createRoom` makes another room unless the
+/// request has an alias.
 ///
 /// Only one bot may use the database at a time. Calls to it block the thread.
 pub fn runWithStore(allocator: std.mem.Allocator, io: std.Io, options: Options, comptime commands: anytype, comptime Store: type, path: []const u8) RunError!void {
@@ -535,7 +868,10 @@ fn runAny(allocator: std.mem.Allocator, io: std.Io, options: Options, comptime c
             .updated => |update| {
                 failures = 0;
                 defer resumed = false;
-                for (update.changes.rooms) |room| if (room.membership != .invite) bot.forgetInvite(room.room_id);
+                for (update.changes.rooms) |room| {
+                    bot.forgetCreated(room.room_id);
+                    if (room.membership != .invite) bot.forgetInvite(room.room_id);
+                }
                 if (durable) {
                     // Before any handler and before the next sync, which makes the server forget the batch.
                     db.save(allocator, update.changes) catch |err| return storageError(err);
@@ -653,9 +989,26 @@ const Bot = struct {
     /// Invites that `decideInvite` joined or could not join for good, for a run without a database. By
     /// room ID, which each value also starts with. The sender follows.
     settled: std.array_hash_map.String([]const u8) = .empty,
+    /// Rooms that the server named after it created them and that no sync has listed yet.
+    created: std.ArrayList(CreatedRoom) = .empty,
     warned_encrypted: bool = false,
     /// `handleEvent` was canceled when only the `event` handler was left.
     canceled_partial: bool = false,
+
+    const CreatedRoom = struct {
+        len: u8,
+        bytes: [std.math.maxInt(u8)]u8,
+
+        fn init(room_id: []const u8) CreatedRoom {
+            var room: CreatedRoom = .{ .len = @intCast(room_id.len), .bytes = undefined }; // `RoomId.parse` limits it.
+            @memcpy(room.bytes[0..room_id.len], room_id);
+            return room;
+        }
+
+        fn id(self: *const CreatedRoom) []const u8 {
+            return self.bytes[0..self.len];
+        }
+    };
 
     const KnownReaction = struct {
         arena: std.heap.ArenaAllocator,
@@ -669,6 +1022,21 @@ const Bot = struct {
         self.reactions.deinit(self.allocator);
         for (self.settled.values()) |entry| self.allocator.free(entry);
         self.settled.deinit(self.allocator);
+        self.created.deinit(self.allocator);
+    }
+
+    fn isCreated(self: *const Bot, room_id: []const u8) bool {
+        return for (self.created.items) |*room| {
+            if (std.mem.eql(u8, room.id(), room_id)) break true;
+        } else false;
+    }
+
+    /// The store knows more about the room from now on.
+    fn forgetCreated(self: *Bot, room_id: []const u8) void {
+        for (self.created.items, 0..) |*room, index| if (std.mem.eql(u8, room.id(), room_id)) {
+            _ = self.created.swapRemove(index);
+            return;
+        };
     }
 
     fn handleRoom(self: *Bot, room: matrix.SyncStore.RoomChange, first: bool) RunError!void {
@@ -847,6 +1215,7 @@ const Bot = struct {
         const sender = (event.sender orelse return).bytes;
         if (!self.options.own_events and self.isOwn(sender)) return;
         var ctx: Context = .{
+            .bot = self,
             .allocator = arena.allocator(),
             .io = self.io,
             .client = self.client,
@@ -1125,7 +1494,7 @@ const Access = struct {
     /// From the store, because this event never changes.
     fn createEvent(self: *Access, room_id: []const u8) RunError!?matrix.community_events.Create {
         const room = self.bot.client.store.room(room_id) orelse return null;
-        const event = try self.decode(room.stateEvent("m.room.create", "") orelse return null) orelse return null;
+        const event = try decodeEvent(self.ctx.allocator, room.stateEvent("m.room.create", "") orelse return null) orelse return null;
         const create = matrix.community_events.Create.parse(event) catch return null;
         if (create.room_version == .unknown) return null;
         // Before version 11, redaction removes the version, which would then read as version 1.
@@ -1141,14 +1510,7 @@ const Access = struct {
             .event_type = event_type,
             .state_key = state_key,
         }, .{ .timeout = self.timeout })) {
-            .content => |content| {
-                const bytes = try std.fmt.allocPrint(arena, "{{\"type\":{f},\"state_key\":{f},\"content\":{s}}}", .{
-                    std.json.fmt(event_type, .{}),
-                    std.json.fmt(state_key, .{}),
-                    content,
-                });
-                return self.decode(.{ .bytes = bytes });
-            },
+            .content => |content| return stateEvent(arena, event_type, state_key, content),
             .failed => |reason| {
                 const details: RequestFailure = .init(self.bot.io, reason);
                 // The usual answer about a user who was never in the room.
@@ -1157,15 +1519,24 @@ const Access = struct {
             },
         }
     }
-
-    fn decode(self: *Access, raw: matrix.sync.RawEvent) error{OutOfMemory}!?matrix.Event {
-        const decoded = raw.decode(self.ctx.allocator) catch |err| switch (err) {
-            error.OutOfMemory => return error.OutOfMemory,
-            error.InvalidEvent => return null,
-        };
-        return decoded.value;
-    }
 };
+
+/// Builds an event from the answer of `getState`. Null if it is not one.
+fn stateEvent(arena: std.mem.Allocator, event_type: []const u8, state_key: []const u8, content: []const u8) error{OutOfMemory}!?matrix.Event {
+    return decodeEvent(arena, .{ .bytes = try std.fmt.allocPrint(arena, "{{\"type\":{f},\"state_key\":{f},\"content\":{s}}}", .{
+        std.json.fmt(event_type, .{}),
+        std.json.fmt(state_key, .{}),
+        content,
+    }) });
+}
+
+fn decodeEvent(arena: std.mem.Allocator, raw: matrix.sync.RawEvent) error{OutOfMemory}!?matrix.Event {
+    const decoded = raw.decode(arena) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.InvalidEvent => return null,
+    };
+    return decoded.value;
+}
 
 fn Router(comptime commands: anytype) type {
     const names = std.meta.fieldNames(@TypeOf(commands));

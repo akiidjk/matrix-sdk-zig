@@ -39,6 +39,12 @@ const Homeserver = struct {
     check_error: ?[]const u8 = null,
     /// Target and body of each `PUT`.
     sent: std.ArrayList(u8) = .empty,
+    /// Target and body of each `POST` that creates a room or changes a membership.
+    posts: std.ArrayList(u8) = .empty,
+    /// Answers for the first of them. An empty one drops the connection. Later ones succeed.
+    post_errors: []const []const u8 = &.{},
+    /// Answers to other `GET` requests, by exact target.
+    lookups: []const State = &.{},
 
     /// `path` is `<room>/<event type>/<state key>`, percent-encoded.
     const State = struct { path: []const u8, status: []const u8 = "200 OK", content: []const u8 };
@@ -52,6 +58,7 @@ const Homeserver = struct {
         self.sent.deinit(allocator);
         self.uploads.deinit(allocator);
         self.joined_rooms.deinit(allocator);
+        self.posts.deinit(allocator);
     }
 
     fn handle(_: std.Io, target: []const u8, w: *std.Io.Writer, server: *TestServer) !bool {
@@ -92,6 +99,9 @@ const Homeserver = struct {
             }
             return TestServer.replyJson(w, "200 OK", "{\"content_uri\":\"mxc://example.org/media\"}");
         }
+        for (self.lookups) |known| if (std.mem.eql(u8, target, known.path)) return TestServer.replyJson(w, known.status, known.content);
+        if (std.mem.startsWith(u8, target, "/_matrix/client/v3/directory/room/"))
+            return TestServer.replyJson(w, "404 Not Found", "{\"errcode\":\"M_NOT_FOUND\",\"error\":\"synthetic\"}");
         // Sends check with a trailing slash, `rooms.getState` without.
         if (std.mem.endsWith(u8, std.mem.trimEnd(u8, target, "/"), "/state/m.room.encryption")) {
             if (self.check_error) |status| return TestServer.replyJson(w, status, "{}");
@@ -122,6 +132,15 @@ const Homeserver = struct {
             }
             var buf: [64]u8 = undefined;
             return TestServer.replyJson(w, "200 OK", try std.fmt.bufPrint(&buf, "{{\"room_id\":\"!{s}:example.org\"}}", .{room}));
+        }
+        if (std.mem.eql(u8, server.lastMethod(), "POST")) {
+            const attempt = std.mem.countScalar(u8, self.posts.items, '\n');
+            try self.posts.print(allocator, "{s} {s}\n", .{ target["/_matrix/client/v3/".len..], server.lastBody() });
+            if (attempt < self.post_errors.len) {
+                try w.writeAll(self.post_errors[attempt]);
+                return self.post_errors[attempt].len != 0;
+            }
+            return TestServer.replyJson(w, "200 OK", if (std.mem.endsWith(u8, target, "/createRoom")) "{\"room_id\":\"!new:example.org\"}" else "{}");
         }
         if (!std.mem.eql(u8, server.lastMethod(), "PUT")) return error.UnexpectedTarget;
         try self.sent.print(allocator, "{s} {s}\n", .{ target, server.lastBody() });
@@ -562,16 +581,7 @@ test "a rate limited reply is repeated after the delay of the server, but not af
 
 /// Runs `act` for one message, which must finish it, and returns with everything recorded in `home`.
 fn runAction(home: *Homeserver, comptime act: fn (*bot.Context) anyerror!void) !void {
-    var seen: Transcript = .{};
-    defer seen.deinit();
-    home.batches = &.{ joined("s1", ""), joined("s2", text("$1", "x")) };
-    try runAll(home, options(.{ .message = struct {
-        fn run(ctx: *bot.Context, _: bot.Message) !void {
-            try act(ctx);
-            ctx.userData(Transcript).entered.set(ctx.io);
-        }
-    }.run }, &seen));
-    try std.testing.expect(seen.entered.isSet());
+    return runAfter(home, joined("s1", ""), act);
 }
 
 /// Compares the `PUT` requests without their transaction IDs, which must all differ.
@@ -1393,4 +1403,535 @@ test "permission checks clean up after every allocation failure" {
         }
         try std.testing.expectError(error.OutOfMemory, result);
     }
+}
+
+fn createAndAnnounce(ctx: *bot.Context) !void {
+    const room_id = try ctx.createRoom(.{ .name = "Team", .topic = "Plans" });
+    try std.testing.expectEqualStrings("!new:example.org", room_id);
+    try std.testing.expectEqual(null, ctx.client.store.room(room_id));
+    try ctx.send(room_id, .{ .body = "welcome" });
+    const source = try ctx.upload(room_id, "PNG", .{ .content_type = "image/png" });
+    try ctx.sendMedia(room_id, .{ .msgtype = .image, .body = "a.png", .source = source });
+    // Only the room that the server named counts as joined.
+    try std.testing.expectError(error.NotJoined, ctx.send("!other:example.org", .{ .body = "x" }));
+    try std.testing.expectError(error.NotJoined, ctx.upload("!other:example.org", "x", .{}));
+}
+
+test "a new room receives messages and media before the next sync" {
+    var home: Homeserver = .{};
+    defer home.deinit();
+    try runAction(&home, createAndAnnounce);
+    try std.testing.expectEqualStrings("createRoom {\"name\":\"Team\",\"topic\":\"Plans\"}\n", home.posts.items);
+    try std.testing.expectEqual(1, std.mem.countScalar(u8, home.uploads.items, '\n'));
+    try expectSent(&home,
+        \\%21new%3Aexample.org/send/m.room.message {"msgtype":"m.text","body":"welcome","m.mentions":{}}
+        \\%21new%3Aexample.org/send/m.room.message {"msgtype":"m.image","body":"a.png","url":"mxc://example.org/media"}
+        \\
+    );
+}
+
+fn expectNewRoomRefused(ctx: *bot.Context, expected: bot.ActionError) !void {
+    const room_id = try ctx.createRoom(.{});
+    try std.testing.expectError(expected, ctx.send(room_id, .{ .body = "x" }));
+    try std.testing.expectError(expected, ctx.upload(room_id, "x", .{}));
+    try std.testing.expectError(expected, ctx.sendMedia(room_id, .{ .msgtype = .file, .body = "x", .source = .{ .plain = try .parse("mxc://example.org/x") } }));
+}
+
+test "a new room that is or may be encrypted receives nothing" {
+    var encrypted: Homeserver = .{ .encrypted = true };
+    defer encrypted.deinit();
+    try runAction(&encrypted, struct {
+        fn act(ctx: *bot.Context) !void {
+            try expectNewRoomRefused(ctx, error.EncryptedRoom);
+        }
+    }.act);
+    var uncertain: Homeserver = .{ .check_error = "403 Forbidden" };
+    defer uncertain.deinit();
+    try runAction(&uncertain, struct {
+        fn act(ctx: *bot.Context) !void {
+            try expectNewRoomRefused(ctx, error.RequestFailed);
+        }
+    }.act);
+    for ([_]*Homeserver{ &encrypted, &uncertain }) |home| try std.testing.expectEqual(0, home.uploads.items.len + home.sent.items.len);
+}
+
+test "what sync says about a new room replaces what its creation said" {
+    const Handlers = struct {
+        fn message(ctx: *bot.Context, value: bot.Message) !void {
+            if (std.mem.eql(u8, value.body, "create")) {
+                _ = try ctx.createRoom(.{});
+            } else if (std.mem.eql(u8, value.body, "early")) {
+                // A later event of the same batch, so another context.
+                try ctx.send("!new:example.org", .{ .body = "early" });
+            } else {
+                try std.testing.expectError(error.NotJoined, ctx.send("!new:example.org", .{ .body = "late" }));
+                ctx.userData(Transcript).entered.set(ctx.io);
+            }
+        }
+    };
+    var home: Homeserver = .{ .batches = &.{
+        joined("s1", ""),
+        joined("s2", text("$1", "create") ++ "," ++ text("$2", "early")),
+        batch("s3", "\"leave\":{\"!new:example.org\":{}},\"join\":{\"!room:example.org\":{\"timeline\":{\"events\":[" ++ text("$3", "late") ++ "]}}}"),
+    } };
+    defer home.deinit();
+    var seen: Transcript = .{};
+    defer seen.deinit();
+    try runAll(&home, options(.{ .message = Handlers.message }, &seen));
+    try std.testing.expect(seen.entered.isSet());
+    try std.testing.expectEqual(1, home.sends);
+}
+
+const new_path = "%21new%3Aexample.org";
+const team_lookup = "/_matrix/client/v3/directory/room/%23team%3Aexample.org";
+const team: Homeserver.State = .{ .path = team_lookup, .content = "{\"room_id\":\"!new:example.org\",\"servers\":[\"example.org\"]}" };
+
+/// The first event of the new room.
+fn createdBy(comptime user: []const u8) Homeserver.State {
+    return .{
+        .path = "/_matrix/client/v3/rooms/" ++ new_path ++ "/messages?dir=f&limit=1",
+        .content = "{\"start\":\"t1\",\"chunk\":[{\"type\":\"m.room.create\",\"event_id\":\"$create\",\"sender\":\"@" ++ user ++
+            ":example.org\",\"state_key\":\"\",\"content\":{\"room_version\":\"12\"}}]}",
+    };
+}
+
+const bot_joined_new = membership(new_path, "bot", "join");
+
+fn createOrFind(ctx: *bot.Context) !void {
+    const room_id = ctx.createRoom(.{ .name = "Team", .room_alias_name = "team" }) catch |err| room_id: {
+        try std.testing.expectEqual(error.CreationUnknown, err);
+        try std.testing.expect(ctx.lastFailure() != null);
+        break :room_id try ctx.findRoom("team") orelse return err;
+    };
+    try std.testing.expectEqual(null, ctx.lastFailure());
+    try ctx.send(room_id, .{ .body = "welcome" });
+}
+
+test "a creation with an unknown outcome is reported, never repeated, and found again by its alias" {
+    for ([_][]const u8{
+        "", // The connection breaks after the request.
+        "HTTP/1.1 502 Bad Gateway\r\nRetry-After: 0\r\nContent-Length: 0\r\n\r\n",
+        "HTTP/1.1 500 Internal Server Error\r\nContent-Length: 35\r\n\r\n{\"errcode\":\"M_UNKNOWN\",\"error\":\"x\"}",
+        "HTTP/1.1 408 Request Timeout\r\nContent-Length: 0\r\n\r\n",
+        ok_answer,
+    }) |answer| {
+        var home: Homeserver = .{ .post_errors = &.{answer}, .lookups = &.{ team, comptime createdBy("bot") }, .states = &.{bot_joined_new} };
+        defer home.deinit();
+        try runAction(&home, createOrFind);
+        try std.testing.expectEqualStrings("createRoom {\"name\":\"Team\",\"room_alias_name\":\"team\"}\n", home.posts.items);
+        try expectSent(&home, new_path ++
+            \\/send/m.room.message {"msgtype":"m.text","body":"welcome","m.mentions":{}}
+            \\
+        );
+    }
+}
+
+test "a rate limited creation is repeated after the delay of the server, but not after a long one" {
+    const body = "{\"errcode\":\"M_LIMIT_EXCEEDED\",\"error\":\"x\",\"retry_after_ms\":300}";
+    const in_body = std.fmt.comptimePrint(too_many ++ "Content-Length: {d}\r\n\r\n{s}", .{ body.len, body });
+    const in_both = std.fmt.comptimePrint(too_many ++ "Retry-After: 0\r\nContent-Length: {d}\r\n\r\n{s}", .{ body.len, body });
+    var home: Homeserver = .{ .post_errors = &.{ in_body, in_both } };
+    defer home.deinit();
+    const started = std.Io.Clock.awake.now(io);
+    try runAction(&home, struct {
+        fn act(ctx: *bot.Context) !void {
+            _ = try ctx.createRoom(.{});
+            try std.testing.expectEqual(null, ctx.lastFailure());
+        }
+    }.act);
+    try std.testing.expect(started.durationTo(std.Io.Clock.awake.now(io)).toMilliseconds() >= 300);
+    try std.testing.expectEqualStrings("createRoom {}\ncreateRoom {}\ncreateRoom {}\n", home.posts.items);
+
+    var long: Homeserver = .{ .post_errors = &.{too_many ++ "Retry-After: 3600\r\nContent-Length: 0\r\n\r\n"} };
+    defer long.deinit();
+    try runAction(&long, struct {
+        fn act(ctx: *bot.Context) !void {
+            try std.testing.expectError(error.RequestFailed, ctx.createRoom(.{}));
+            try std.testing.expectEqual(3_600_000, ctx.lastFailure().?.retry_after_ms.?);
+        }
+    }.act);
+    try std.testing.expectEqualStrings("createRoom {}\n", long.posts.items);
+}
+
+const forbidden_answer = std.fmt.comptimePrint("HTTP/1.1 403 Forbidden\r\nContent-Length: {d}\r\n\r\n{s}", .{ forbidden.len, forbidden });
+
+test "a refused creation is certain unless the request changes the room after making it" {
+    var plain: Homeserver = .{ .post_errors = &.{forbidden_answer} };
+    defer plain.deinit();
+    try runAction(&plain, struct {
+        fn act(ctx: *bot.Context) !void {
+            try std.testing.expectError(error.RequestFailed, ctx.createRoom(.{ .name = "x" }));
+            try std.testing.expectEqualStrings("M_FORBIDDEN", ctx.lastFailure().?.errcode.?);
+            // Nothing to repeat or to find.
+            try std.testing.expectError(error.InvalidRequest, ctx.createRoom(.{ .name = "\xff" }));
+            try std.testing.expectError(error.InvalidRequest, ctx.createRoom(.{ .room_alias_name = "a:b" }));
+        }
+    }.act);
+    try std.testing.expectEqualStrings("createRoom {\"name\":\"x\"}\n", plain.posts.items);
+
+    // Synapse handles these after it made the room.
+    const limited = too_many ++ "Retry-After: 0\r\nContent-Length: 0\r\n\r\n";
+    var partial: Homeserver = .{ .post_errors = &.{ forbidden_answer, limited, forbidden_answer, limited, forbidden_answer, limited } };
+    defer partial.deinit();
+    try runAction(&partial, struct {
+        fn act(ctx: *bot.Context) !void {
+            for ([_]matrix.rooms.CreateRequest{
+                .{ .initial_state = &.{matrix.rooms.encryption_state} },
+                .{ .power_level_content_override = "{}" },
+                .{ .invite = &.{"@bob:example.org"} },
+            }) |request| for ([_]u16{ 403, 429 }) |status| {
+                try std.testing.expectError(error.CreationUnknown, ctx.createRoom(request));
+                try std.testing.expectEqual(status, ctx.lastFailure().?.status.?);
+            };
+        }
+    }.act);
+    try std.testing.expectEqual(6, std.mem.countScalar(u8, partial.posts.items, '\n'));
+}
+
+test "findRoom returns only a room that the bot created and is still in" {
+    const own = comptime createdBy("bot");
+    const Case = struct { lookups: []const Homeserver.State, states: []const Homeserver.State = &.{bot_joined_new}, expected: bot.FindError!?[]const u8 };
+    for ([_]Case{
+        .{ .lookups = &.{ team, own }, .expected = "!new:example.org" },
+        .{ .lookups = &.{}, .expected = null },
+        .{ .lookups = &.{ team, comptime createdBy("alice") }, .expected = error.NotOwnRoom },
+        .{ .lookups = &.{ team, .{ .path = own.path, .content = "{\"start\":\"t1\",\"chunk\":[]}" } }, .expected = error.NotOwnRoom },
+        .{ .lookups = &.{ team, own }, .states = &.{comptime membership(new_path, "bot", "leave")}, .expected = error.NotOwnRoom },
+        .{ .lookups = &.{ team, own }, .states = &.{.{ .path = bot_joined_new.path, .status = "403 Forbidden", .content = forbidden }}, .expected = error.NotOwnRoom },
+        .{ .lookups = &.{.{ .path = team_lookup, .status = "403 Forbidden", .content = forbidden }}, .expected = error.RequestFailed },
+        .{ .lookups = &.{ team, .{ .path = own.path, .status = "403 Forbidden", .content = forbidden } }, .expected = error.RequestFailed },
+    }) |case| {
+        var home: Homeserver = .{
+            .batches = &.{ joined("s1", ""), joined("s2", text("$1", "x")) },
+            .lookups = case.lookups,
+            .states = case.states,
+        };
+        defer home.deinit();
+        var found: Found = .{ .expected = case.expected };
+        try runAll(&home, options(.{ .message = Found.message }, &found));
+        try std.testing.expect(found.matched);
+    }
+}
+
+const Found = struct {
+    expected: bot.FindError!?[]const u8,
+    matched: bool = false,
+
+    fn message(ctx: *bot.Context, _: bot.Message) !void {
+        const self = ctx.userData(Found);
+        try std.testing.expectError(error.InvalidRequest, ctx.findRoom("a:b"));
+        try std.testing.expectEqualDeep(self.expected, ctx.findRoom("team"));
+        // Finding a room does not make another one count as joined.
+        const usable = if (self.expected) |room_id| room_id != null else |_| false;
+        if (usable) try ctx.send("!new:example.org", .{ .body = "x" }) else try std.testing.expectError(error.NotJoined, ctx.send("!new:example.org", .{ .body = "x" }));
+        self.matched = true;
+    }
+};
+
+fn createTeam(ctx: *bot.Context, args: struct { name: []const u8, topic: ?[]const u8 = null }) !void {
+    const room_id = try ctx.createRoom(.{ .name = args.name, .topic = args.topic });
+    try ctx.invite(room_id, ctx.sender);
+    try ctx.react("✅");
+}
+
+test "a command creates a room, invites its sender and confirms" {
+    std.testing.log_level = .err;
+    var home: Homeserver = .{ .batches = &.{ joined("s1", ""), joined("s2", text("$1", "!create \\\"Team room\\\"")) } };
+    defer home.deinit();
+    try home.start();
+    try std.testing.expectError(error.Unauthorized, runTable(&home, allocator, options(.{}, null), .{ .create = .{ .run = createTeam } }));
+    try std.testing.expectEqualStrings("createRoom {\"name\":\"Team room\"}\nrooms/" ++ new_path ++ "/invite {\"user_id\":\"@alice:example.org\"}\n", home.posts.items);
+    try expectSent(&home,
+        \\%21room%3Aexample.org/send/m.reaction {"m.relates_to":{"rel_type":"m.annotation","event_id":"$1","key":"✅"}}
+        \\
+    );
+}
+
+const ok_answer = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}";
+
+test "invite, kick and ban are repeated only after a rate limit" {
+    const limited = too_many ++ "Retry-After: 0\r\nContent-Length: 0\r\n\r\n";
+    const lost = "HTTP/1.1 502 Bad Gateway\r\nRetry-After: 0\r\nContent-Length: 0\r\n\r\n";
+    var home: Homeserver = .{ .post_errors = &.{ limited, ok_answer, lost, forbidden_answer } };
+    defer home.deinit();
+    try runAction(&home, struct {
+        fn act(ctx: *bot.Context) !void {
+            try ctx.invite(ctx.room_id, "@bob:example.org");
+            try std.testing.expectEqual(null, ctx.lastFailure());
+            try std.testing.expectError(error.RequestFailed, ctx.kick(ctx.room_id, "@bob:example.org", "spam"));
+            try std.testing.expectEqual(502, ctx.lastFailure().?.status.?);
+            try std.testing.expectError(error.RequestFailed, ctx.ban(ctx.room_id, "@bob:example.org", null));
+            try std.testing.expectEqualStrings("M_FORBIDDEN", ctx.lastFailure().?.errcode.?);
+            try std.testing.expectError(error.InvalidRequest, ctx.invite(ctx.room_id, "bob"));
+            try std.testing.expectError(error.InvalidRequest, ctx.kick("room", "@bob:example.org", null));
+            try std.testing.expectError(error.InvalidRequest, ctx.ban(ctx.room_id, "@bob:example.org", "\xff"));
+        }
+    }.act);
+    try std.testing.expectEqualStrings(
+        \\rooms/%21room%3Aexample.org/invite {"user_id":"@bob:example.org"}
+        \\rooms/%21room%3Aexample.org/invite {"user_id":"@bob:example.org"}
+        \\rooms/%21room%3Aexample.org/kick {"user_id":"@bob:example.org","reason":"spam"}
+        \\rooms/%21room%3Aexample.org/ban {"user_id":"@bob:example.org"}
+        \\
+    , home.posts.items);
+}
+
+test "name, topic and avatar replace the state of the room, also of an encrypted one" {
+    var home: Homeserver = .{ .encrypted = true, .send_errors = &.{too_many ++ "Retry-After: 0\r\nContent-Length: 0\r\n\r\n"} };
+    defer home.deinit();
+    try runAction(&home, struct {
+        fn act(ctx: *bot.Context) !void {
+            try ctx.setName(ctx.room_id, "Team \"A\"");
+            try std.testing.expectEqualStrings("$sent", ctx.lastEventId().?);
+            try ctx.setTopic(ctx.room_id, "");
+            try ctx.setAvatar(ctx.room_id, .{ .plain = try .parse("mxc://example.org/a") });
+            try std.testing.expectError(error.InvalidRequest, ctx.setName(ctx.room_id, "\xff"));
+            try std.testing.expectError(error.InvalidRequest, ctx.setTopic(ctx.room_id, "\xff"));
+            var url = "mxc://example.org/x".*;
+            try std.testing.expectError(error.InvalidRequest, ctx.setAvatar(ctx.room_id, .{ .encrypted = .{ .url = &url, .key = @splat(1), .iv = @splat(0), .sha256 = @splat(0) } }));
+            try std.testing.expectEqual(null, ctx.lastEventId());
+        }
+    }.act);
+    const state = "/_matrix/client/v3/rooms/%21room%3Aexample.org/state/";
+    try std.testing.expectEqualStrings(state ++ "m.room.name {\"name\":\"Team \\\"A\\\"\"}\n" ++
+        state ++ "m.room.name {\"name\":\"Team \\\"A\\\"\"}\n" ++
+        state ++ "m.room.topic {\"topic\":\"\"}\n" ++
+        state ++ "m.room.avatar {\"url\":\"mxc://example.org/a\"}\n", home.sent.items);
+}
+
+test "a state change with an unknown outcome is not repeated" {
+    var home: Homeserver = .{ .send_errors = &.{"HTTP/1.1 502 Bad Gateway\r\nRetry-After: 0\r\nContent-Length: 0\r\n\r\n"} };
+    defer home.deinit();
+    try runAction(&home, struct {
+        fn act(ctx: *bot.Context) !void {
+            try std.testing.expectError(error.RequestFailed, ctx.setName(ctx.room_id, "x"));
+            try std.testing.expectEqual(502, ctx.lastFailure().?.status.?);
+        }
+    }.act);
+    try std.testing.expectEqual(1, home.sends);
+}
+
+/// For a failure after the first `PUT`.
+const sent_answer = answer: {
+    const body = "{\"event_id\":\"$first\"}";
+    break :answer std.fmt.comptimePrint("HTTP/1.1 200 OK\r\nContent-Length: {d}\r\n\r\n{s}", .{ body.len, body });
+};
+
+/// Runs `act` for one message after `first`, the first sync.
+fn runAfter(home: *Homeserver, first: []const u8, comptime act: fn (*bot.Context) anyerror!void) !void {
+    home.batches = &.{ first, joined("s2", text("$1", "x")) };
+    var seen: Transcript = .{};
+    defer seen.deinit();
+    try runAll(home, options(.{ .message = struct {
+        fn run(ctx: *bot.Context, _: bot.Message) !void {
+            try act(ctx);
+            ctx.userData(Transcript).entered.set(ctx.io);
+        }
+    }.run }, &seen));
+    try std.testing.expect(seen.entered.isSet());
+}
+
+test "setUserLevel changes one entry and reads the levels again after a rate limit" {
+    const limited = too_many ++ "Retry-After: 0\r\nContent-Length: 0\r\n\r\n";
+    var home: Homeserver = .{
+        .send_errors = &.{ limited, sent_answer, forbidden_answer },
+        .states = &.{levels(room_path, "{\"users\":{\"@bob:example.org\":50},\"org.example\":{\"a\":[1.50,null]},\"events\":{\"m.room.name\":60},\"ban\":70}")},
+    };
+    defer home.deinit();
+    try runAfter(&home, comptime joined("s1", create("11")), struct {
+        fn act(ctx: *bot.Context) !void {
+            try ctx.setUserLevel(ctx.room_id, "@carol:example.org", 50);
+            try std.testing.expectEqualStrings("$first", ctx.lastEventId().?);
+            try std.testing.expectEqual(null, ctx.lastFailure());
+            try std.testing.expectError(error.RequestFailed, ctx.setUserLevel(ctx.room_id, "@bob:example.org", 0));
+            try std.testing.expectEqualStrings("M_FORBIDDEN", ctx.lastFailure().?.errcode.?);
+            try std.testing.expectError(error.InvalidRequest, ctx.setUserLevel(ctx.room_id, "bob", 0));
+        }
+    }.act);
+    const put = "/_matrix/client/v3/rooms/" ++ room_path ++ "/state/m.room.power_levels ";
+    const rest = "\"org.example\":{\"a\":[1.50,null]},\"events\":{\"m.room.name\":60},\"ban\":70}\n";
+    const added = put ++ "{\"users\":{\"@bob:example.org\":50,\"@carol:example.org\":50}," ++ rest;
+    try std.testing.expectEqualStrings(added ++ added ++ put ++ "{\"users\":{\"@bob:example.org\":0}," ++ rest, home.sent.items);
+    try std.testing.expectEqual(3, home.state_requests);
+}
+
+test "setUserLevel changes nothing for a creator or in a room it does not know" {
+    const Case = struct {
+        fn creator(ctx: *bot.Context) !void {
+            try std.testing.expectError(error.RoomCreator, ctx.setUserLevel(ctx.room_id, "@alice:example.org", 0));
+            try std.testing.expectError(error.NotJoined, ctx.setUserLevel("!other:example.org", "@bob:example.org", 0));
+        }
+        fn unknown(ctx: *bot.Context) !void {
+            try std.testing.expectError(error.UnknownCreators, ctx.setUserLevel(ctx.room_id, "@bob:example.org", 0));
+        }
+        fn unreadable(ctx: *bot.Context) !void {
+            try std.testing.expectError(error.RequestFailed, ctx.setUserLevel(ctx.room_id, "@bob:example.org", 0));
+        }
+    };
+    const known: []const Homeserver.State = &.{levels(room_path, "{}")};
+    inline for (.{
+        .{ joined("s1", create("12")), Case.creator, known },
+        .{ joined("s1", ""), Case.unknown, known },
+        .{ joined("s1", create("org.example.future")), Case.unknown, known },
+        .{ joined("s1", create("11")), Case.unreadable, &[_]Homeserver.State{} },
+        .{ joined("s1", create("11")), Case.unreadable, &[_]Homeserver.State{levels(room_path, "{\"users\":7}")} },
+    }) |case| {
+        var home: Homeserver = .{ .states = case[2] };
+        defer home.deinit();
+        try runAfter(&home, case[0], case[1]);
+        try std.testing.expectEqualStrings("", home.sent.items);
+    }
+}
+
+test "setUserLevel works in a new room and knows its creators" {
+    var home: Homeserver = .{ .states = &.{
+        .{ .path = new_path ++ "/m.room.create", .content = "{\"room_version\":\"12\",\"additional_creators\":[\"@carol:example.org\"]}" },
+        levels(new_path, "{\"users\":{}}"),
+    } };
+    defer home.deinit();
+    try runAction(&home, struct {
+        fn act(ctx: *bot.Context) !void {
+            const room_id = try ctx.createRoom(.{});
+            try ctx.setUserLevel(room_id, ctx.sender, 100);
+            try std.testing.expectError(error.RoomCreator, ctx.setUserLevel(room_id, "@carol:example.org", 0));
+            try std.testing.expectError(error.RoomCreator, ctx.setUserLevel(room_id, "@bot:example.org", 0));
+        }
+    }.act);
+    try std.testing.expectEqualStrings("/_matrix/client/v3/rooms/" ++ new_path ++ "/state/m.room.power_levels {\"users\":{\"@alice:example.org\":100}}\n", home.sent.items);
+
+    var future: Homeserver = .{ .states = &.{ .{ .path = new_path ++ "/m.room.create", .content = "{\"room_version\":\"org.example.future\"}" }, levels(new_path, "{}") } };
+    defer future.deinit();
+    try runAction(&future, struct {
+        fn act(ctx: *bot.Context) !void {
+            try std.testing.expectError(error.UnknownCreators, ctx.setUserLevel(try ctx.createRoom(.{}), ctx.sender, 100));
+        }
+    }.act);
+    try std.testing.expectEqualStrings("", future.sent.items);
+}
+
+test "createSpace makes a Space and keeps its type" {
+    var home: Homeserver = .{};
+    defer home.deinit();
+    try runAction(&home, struct {
+        fn act(ctx: *bot.Context) !void {
+            _ = try ctx.createSpace(.{ .name = "Teams" });
+            try std.testing.expectError(error.InvalidRequest, ctx.createSpace(.{ .creation_content = "{}" }));
+        }
+    }.act);
+    try std.testing.expectEqualStrings("createRoom {\"name\":\"Teams\",\"creation_content\":{\"type\":\"m.space\"}}\n", home.posts.items);
+}
+
+const bot_joined_space = membership(space_path, "bot", "join");
+const child_key = "/m.space.child/" ++ room_path;
+const old_link: Homeserver.State = .{ .path = space_path ++ child_key, .content = "{\"via\":[\"example.org\"],\"order\":\"a\",\"org.example\":1.50}" };
+const new_link: Homeserver.State = .{ .path = new_path ++ child_key, .content = "{\"via\":[\"other.example\"]}" };
+const new_space: Homeserver.State = .{ .path = new_path ++ "/m.room.create", .content = "{\"type\":\"m.space\",\"room_version\":\"11\"}" };
+const put_link = "/_matrix/client/v3/rooms/" ++ new_path ++ "/state" ++ child_key ++ " {\"via\":[\"example.org\"],\"order\":\"a\",\"org.example\":1.50}\n";
+const clear_link = "/_matrix/client/v3/rooms/" ++ space_path ++ "/state" ++ child_key ++ " {}\n";
+
+/// Moves the room between the Spaces, which must give `expected`, and compares every write. The bot is in
+/// both Spaces unless `states` says otherwise.
+fn expectMove(states: []const Homeserver.State, send_errors: []const []const u8, comptime expected: ?bot.MoveError, writes: []const u8) !void {
+    const all = try std.mem.concat(allocator, Homeserver.State, &.{ states, &.{ bot_joined_new, bot_joined_space } });
+    defer allocator.free(all);
+    var home: Homeserver = .{ .states = all, .send_errors = send_errors };
+    defer home.deinit();
+    try runAction(&home, struct {
+        fn act(ctx: *bot.Context) !void {
+            const moved = ctx.moveRoom(ctx.room_id, .{ .from = "!space:example.org", .to = "!new:example.org" });
+            if (expected) |err| {
+                try std.testing.expectError(err, moved);
+                try std.testing.expectEqual(null, ctx.lastEventId());
+            } else {
+                try moved;
+                try std.testing.expectEqual(null, ctx.lastFailure());
+            }
+        }
+    }.act);
+    try std.testing.expectEqualStrings(writes, home.sent.items);
+}
+
+test "moveRoom adds the link with its content before it removes the old one" {
+    const limited = too_many ++ "Retry-After: 0\r\nContent-Length: 0\r\n\r\n";
+    try expectMove(&.{ old_link, new_space }, &.{}, null, put_link ++ clear_link);
+    try expectMove(&.{ old_link, new_space }, &.{limited}, null, put_link ++ put_link ++ clear_link);
+}
+
+test "a move that stops halfway is reported and can be repeated" {
+    const lost = "HTTP/1.1 502 Bad Gateway\r\nRetry-After: 0\r\nContent-Length: 0\r\n\r\n";
+    // The old link stays if the new one is not certain.
+    try expectMove(&.{ old_link, new_space }, &.{forbidden_answer}, error.RequestFailed, put_link);
+    try expectMove(&.{ old_link, new_space }, &.{lost}, error.RequestFailed, put_link);
+    try expectMove(&.{ old_link, new_space }, &.{ sent_answer, forbidden_answer }, error.PartialMove, put_link ++ clear_link);
+    try expectMove(&.{ old_link, new_space }, &.{ sent_answer, lost }, error.PartialMove, put_link ++ clear_link);
+    // Repeated with the state after those: the new link stays as it is.
+    try expectMove(&.{ old_link, new_link, new_space }, &.{}, null, clear_link);
+    try expectMove(&.{ .{ .path = old_link.path, .content = "{}" }, new_link, new_space }, &.{}, null, "");
+}
+
+test "moveRoom trusts an existing link only in a Space that the bot is in" {
+    const room: Homeserver.State = .{ .path = new_space.path, .content = "{\"room_version\":\"11\"}" };
+    const no_link: Homeserver.State = .{ .path = old_link.path, .content = "{}" };
+    // Any room can hold an `m.space.child`.
+    try expectMove(&.{ old_link, new_link, room }, &.{}, error.NotASpace, "");
+    try expectMove(&.{ no_link, new_link, room }, &.{}, error.NotASpace, "");
+    // The server still shows the state from when the bot left.
+    const left_new = comptime membership(new_path, "bot", "leave");
+    const left_old = comptime membership(space_path, "bot", "ban");
+    try expectMove(&.{ old_link, new_link, new_space, left_new }, &.{}, error.NotJoined, "");
+    try expectMove(&.{ no_link, new_link, new_space, left_new }, &.{}, error.NotJoined, "");
+    try expectMove(&.{ no_link, new_link, new_space, left_old }, &.{}, error.NotJoined, "");
+    try expectMove(&.{ old_link, new_space, .{ .path = left_new.path, .status = "403 Forbidden", .content = forbidden } }, &.{}, error.NotJoined, "");
+}
+
+test "moveRoom changes nothing if it cannot confirm the Spaces" {
+    try expectMove(&.{new_space}, &.{}, error.NotInSpace, "");
+    try expectMove(&.{ .{ .path = old_link.path, .content = "{}" }, new_space }, &.{}, error.NotInSpace, "");
+    try expectMove(&.{old_link}, &.{}, error.NotASpace, "");
+    try expectMove(&.{ old_link, .{ .path = new_space.path, .content = "{\"room_version\":\"11\"}" } }, &.{}, error.NotASpace, "");
+    try expectMove(&.{ .{ .path = old_link.path, .status = "403 Forbidden", .content = forbidden }, new_space }, &.{}, error.RequestFailed, "");
+    try expectMove(&.{ old_link, .{ .path = new_link.path, .status = "403 Forbidden", .content = forbidden }, new_space }, &.{}, error.RequestFailed, "");
+    var home: Homeserver = .{ .states = &.{ old_link, new_link, new_space } };
+    defer home.deinit();
+    try runAction(&home, struct {
+        fn act(ctx: *bot.Context) !void {
+            try std.testing.expectError(error.InvalidRequest, ctx.moveRoom(ctx.room_id, .{ .from = "!space:example.org", .to = "!space:example.org" }));
+            try std.testing.expectError(error.InvalidRequest, ctx.moveRoom(ctx.room_id, .{ .from = "!space:example.org", .to = ctx.room_id }));
+            try std.testing.expectError(error.InvalidRequest, ctx.moveRoom("room", .{ .from = "!space:example.org", .to = "!new:example.org" }));
+        }
+    }.act);
+    try std.testing.expectEqualStrings("", home.sent.items);
+}
+
+test "room actions clean up after every allocation failure" {
+    std.testing.log_level = .err;
+    var home: Homeserver = .{
+        .batches = &.{ joined("s1", ""), joined("s2", text("$1", "x")) },
+        .lookups = &.{ team, comptime createdBy("bot") },
+        .states = &.{ old_link, new_space, bot_joined_new, bot_joined_space, levels(new_path, "{}") },
+    };
+    defer home.deinit();
+    try home.start();
+    var seen: Transcript = .{};
+    defer seen.deinit();
+    const config = options(.{ .message = struct {
+        fn run(ctx: *bot.Context, _: bot.Message) !void {
+            const room_id = try ctx.createRoom(.{ .room_alias_name = "team" });
+            _ = try ctx.findRoom("team");
+            try ctx.invite(room_id, ctx.sender);
+            try ctx.setUserLevel(room_id, ctx.sender, 50);
+            try ctx.moveRoom(ctx.room_id, .{ .from = "!space:example.org", .to = room_id });
+            ctx.userData(Transcript).entered.set(ctx.io);
+        }
+    }.run }, &seen);
+    var fail_index: usize = 0;
+    while (true) : (fail_index += 1) {
+        var failing = std.testing.FailingAllocator.init(allocator, .{ .fail_index = fail_index, .resize_fail_index = 0 });
+        const result = runBot(&home, failing.allocator(), config);
+        try std.testing.expectEqual(failing.allocated_bytes, failing.freed_bytes);
+        if (failing.has_induced_failure) continue;
+        try std.testing.expectError(error.Unauthorized, result);
+        break;
+    }
+    try std.testing.expect(seen.entered.isSet());
 }
