@@ -21,6 +21,7 @@ Additions:
 - Add `EncryptionOptions.senders` to `matrix_bot`, which decides whether the bot accepts encrypted events from every device, only from devices that their owner has signed, or only from verified users. The default accepts every device, as before.
 - Add `claimBotMessage` to `matrix_sqlite.Store`, which records encrypted messages so that a bot can detect a replay, and the kind `encrypted` to `BotTimer`.
 - Add `matrix_bot.InvitePolicy` and `Options.invites`, which let a bot accept invites from listed users or from one homeserver. The default is nobody. The bot decides once per invite, and `runWithStore` remembers that across restarts. After a restart with a database, saved invites now wait for the first sync. `RunError` gains `InvalidInvitePolicy`.
+- Test `matrix_bot.runWithEncryption` on live Synapse 1.167.0 and Tuwunel 2.1.1 homeservers. `zig build test-bot-live -Dcrypto=true` runs both without Docker.
 - Add `examples/bot_echo.zig`, a bot that repeats messages and resumes from a database.
 - Add `startBot`, `nextBotItem`, `finishBotItem` and `markBotPartial` to `matrix_sqlite.Store`, for applications that must handle each saved event, gap and invite once across restarts. `matrix_bot.runWithStore` uses them.
 - Add `settleInvite` and `isInviteSettled` to `matrix_sqlite.Store`, which remember the decision about an invite until the room has another membership or another user sends the invite.

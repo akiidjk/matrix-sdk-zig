@@ -143,7 +143,7 @@ fn sendEvent(io: std.Io, arena: std.mem.Allocator, account: *Account, room_id: [
     return arena.dupe(u8, sent.sent.event_id);
 }
 
-const Account = struct {
+pub const Account = struct {
     gpa: std.mem.Allocator,
     http: *matrix.HttpClient,
     session: matrix.auth.Session,
@@ -153,7 +153,7 @@ const Account = struct {
     machine: ?*crypto.Machine,
     crypto_client: crypto.Client,
 
-    fn init(self: *Account, io: std.Io, gpa: std.mem.Allocator, http: *matrix.HttpClient, base_url: []const u8, user: []const u8, password: []const u8, work_dir: []const u8) !void {
+    pub fn init(self: *Account, io: std.Io, gpa: std.mem.Allocator, http: *matrix.HttpClient, base_url: []const u8, user: []const u8, password: []const u8, work_dir: []const u8) !void {
         var outcome = try matrix.auth.login(http, gpa, base_url, .{
             .credentials = .{ .password = .{ .identifier = .{ .user = user }, .password = password } },
             .refresh_token = false,
@@ -191,7 +191,7 @@ const Account = struct {
         };
     }
 
-    fn deinit(self: *Account) void {
+    pub fn deinit(self: *Account) void {
         self.crypto_client.deinit();
         self.syncer.deinit();
         self.sync_db.close();
@@ -215,7 +215,7 @@ const Account = struct {
         self.crypto_client = .init(self.gpa, reopened);
     }
 
-    fn flushCrypto(self: *Account, io: std.Io) !void {
+    pub fn flushCrypto(self: *Account, io: std.Io) !void {
         var out = try self.crypto_client.flushOutgoingRequests(io, self.gpa, self.http, &self.session, .{ .timeout = timeout });
         defer out.deinit(self.gpa);
         if (out != .flushed) return error.CryptoFlushFailed;
@@ -277,13 +277,13 @@ const Account = struct {
         return error.EventNotReceived;
     }
 
-    fn logout(self: *Account) !void {
+    pub fn logout(self: *Account) !void {
         var outcome = try self.session.logout(self.http, self.gpa, .{ .timeout = timeout });
         defer outcome.deinit(self.gpa);
         if (outcome != .logged_out) return error.LogoutFailed;
     }
 
-    fn call(self: *Account, method: enum { POST, PUT }, path: []const u8, body: []const u8) !std.json.Parsed(std.json.Value) {
+    pub fn call(self: *Account, method: enum { POST, PUT }, path: []const u8, body: []const u8) !std.json.Parsed(std.json.Value) {
         const url = try std.fmt.allocPrint(self.gpa, "{s}/_matrix/client/v3/{s}", .{ self.session.base_url, path });
         defer self.gpa.free(url);
         const bearer = try std.fmt.allocPrint(self.gpa, "Bearer {s}", .{self.session.access_token});

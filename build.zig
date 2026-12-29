@@ -451,13 +451,23 @@ fn addCrypto(
                 .optimize = optimize,
                 .imports = &.{
                     .{ .name = "matrix", .module = matrix },
+                    .{ .name = "matrix_bot", .module = matrix_bot },
                     .{ .name = "matrix_sqlite", .module = sqlite },
                     .{ .name = "matrix_crypto", .module = matrix_crypto },
                     .{ .name = "accounts", .module = synapse_accounts },
                 },
             }) });
             check.dependOn(&exe.step);
-            integration.addFileArg(test_files.addCopyFile(exe.getEmittedBin(), b.fmt("{s}{s}", .{ probe[0], exe_ext })));
+            const file = test_files.addCopyFile(exe.getEmittedBin(), b.fmt("{s}{s}", .{ probe[0], exe_ext }));
+            integration.addFileArg(file);
+            if (std.mem.eql(u8, probe[0], "synapse-crypto-bot")) {
+                const local = b.addSystemCommand(&.{"sh"});
+                local.addFileArg(b.path("tests/support/bot_live.sh"));
+                local.addFileArg(file);
+                // Shows progress while it runs.
+                local.stdio = .inherit;
+                b.step("test-bot-live", "Run a bot on disposable Synapse and Tuwunel servers without Docker").dependOn(&local.step);
+            }
         }
         const soak_exe = b.addExecutable(.{ .name = "synapse-soak", .root_module = b.createModule(.{
             .root_source_file = b.path("tests/synapse_soak.zig"),
@@ -495,6 +505,7 @@ fn addCrypto(
                 .optimize = optimize,
                 .imports = &.{
                     .{ .name = "matrix", .module = matrix },
+                    .{ .name = "matrix_bot", .module = matrix_bot },
                     .{ .name = "matrix_sqlite", .module = sqlite },
                     .{ .name = "matrix_crypto", .module = matrix_crypto },
                     .{ .name = "accounts", .module = live_accounts },
@@ -564,6 +575,7 @@ const synapse_crypto_probes = [_][2][]const u8{
     .{ "synapse-crypto-backup", "tests/synapse_crypto_backup.zig" },
     .{ "synapse-crypto-media", "tests/synapse_crypto_media.zig" },
     .{ "synapse-crypto-relations", "tests/synapse_crypto_relations.zig" },
+    .{ "synapse-crypto-bot", "tests/synapse_crypto_bot.zig" },
 };
 
 /// Tells the probes which accounts to use.
