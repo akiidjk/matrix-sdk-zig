@@ -260,13 +260,15 @@ fn chosen(ctx: *bot.Context, choice: bot.Choice) !void {
 
 Set the handlers with `.handlers = .{ .poll_ended = pollEnded, .choice = chosen }`. All polls and menus share them. To tell them apart, copy `lastEventId()` of the poll, or the ID of the message with the menu, into your own state. Compare it with `ctx.event_id` in `poll_ended` and with `choice.target` in `choice`.
 
-**Polls and menus exist only in memory, with a database too.** If the bot stops before the deadline, it forgets them: the poll stays open for the users, nobody gets a result, and a later choice arrives as an ordinary `reaction`.
+**Restarts.** `run` forgets polls and menus when it returns: the poll stays open for the users, and nobody gets a result. `runWithStore` keeps open polls with their votes and deadlines. If one expired while the bot was stopped, the bot first recovers the missed votes and redactions and then ends it. For that it reads the history of the room back to the start of the poll, which can take many requests in a busy room. Menus exist only in memory, with a database too, so after a restart a choice arrives as an ordinary `reaction`.
+
+**Crashes.** A crash while the bot ends a poll repeats the end and `poll_ended` at the next start, with the same transaction IDs. Votes recovered in between can change the result that the handler gets, but not an end that was already sent. If the bot crashes after it sent a poll and before it saved it, only a repeated handler finds the poll again, so over `max_recovered_age_ms` the poll stays open for the users. If 256 polls are open when a handler runs again after a crash, `startPoll` returns `error.TooManyOpen` even for a poll that it already started. That poll stays and still ends at its deadline. The failed call uses no transaction ID, so messages that the handler sends after it get other IDs than before and can appear twice.
 
 At the deadline of a poll the bot sends the end of the poll and then calls `poll_ended`. There, `reply` answers the poll.
 
 - The latest response of each user counts, as in `matrix.polls.count`. An invalid selection cancels the previous vote. A redacted vote gives way to the one before it, for up to 8 votes per user. Redacting the poll cancels it without a result.
 - Votes sent after the deadline do not count, going by the clocks of the servers. Votes that reach the homeserver after the bot closed the poll do not count either.
-- The bot counts what sync delivers. `run` misses votes that the server leaves out of a limited timeline. `runWithStore` counts recovered votes even over `max_recovered_age_ms` while the poll is open, but stops paging through a gap at the age limit.
+- The bot counts what sync delivers. `run` misses votes that the server leaves out of a limited timeline. `runWithStore` also counts recovered votes over `max_recovered_age_ms`, unless the server refuses to return them.
 - The bot ignores an end that a moderator sends. It ends the poll again at the deadline and counts the votes until then.
 - `is_closed` is false if the server refused the end of the poll. Clients then still show the poll as open.
 - The end contains an English text with the result, for clients without polls.
@@ -318,10 +320,63 @@ fn showCount(ctx: *bot.Context, _: struct {}) !void {
 
 - Values are stored as JSON. `get` ignores fields that `T` lacks, and fields with a default can be missing, so you can add such fields to a struct later. If a field cannot be decoded as the requested type, `get` returns `error.UnreadableValue`.
 - A namespace and a key can each have up to 1024 bytes, and the JSON of a value up to 1 MiB. Longer ones, and numbers without a JSON form such as infinity, return `error.InvalidRequest`.
-- If the database fails, the functions return `error.StorageFailed`. If a data operation runs out of memory with `runWithStore`, it returns `error.OutOfMemory`. In either case the bot stops after the event, even if the handler ignores the error, and handles the event again at the next start, unless it is over `max_recovered_age_ms` by then. A `poll_ended` call is not repeated, because polls end with the run.
+- If the database fails, the functions return `error.StorageFailed`. If a data operation runs out of memory with `runWithStore`, it returns `error.OutOfMemory`. In either case the bot stops after the event, even if the handler ignores the error, and handles the event again at the next start, unless it is over `max_recovered_age_ms` by then. An ended poll and a due [schedule](#bot-schedules) are repeated without that limit.
 - Use `ctx.data` only while the handler runs. An `allow` function can read values, but must not change them.
 
-Open polls and menus are not part of this data and still end with the run.
+Polls, menus and schedules are not part of this data, and no namespace or key can reach them.
+
+### Bot schedules
+
+A bot can run a handler at a later time, once or repeatedly. These commands set, repeat and cancel a reminder:
+
+```zig
+const commands = .{
+    .remind = .{ .run = remind, .help = "Remind the room in some minutes" },
+    .daily = .{ .run = daily, .help = "Remind the room every day from now on" },
+    .forget = .{ .run = forget, .help = "Cancel a reminder" },
+};
+
+fn remind(ctx: *bot.Context, args: struct { minutes: u16, text: bot.Rest }) !void {
+    const now_ms = std.Io.Clock.real.now(ctx.io).toMilliseconds();
+    try ctx.schedule(ctx.room_id, args.text.text, args.text.text, .{ .at_ms = now_ms + @as(i64, args.minutes) * 60_000 });
+}
+
+fn daily(ctx: *bot.Context, args: struct { text: bot.Rest }) !void {
+    try ctx.schedule(ctx.room_id, args.text.text, args.text.text, .{
+        .at_ms = std.Io.Clock.real.now(ctx.io).toMilliseconds(),
+        .every_ms = 24 * 60 * 60 * 1000,
+        .catch_up = .{ .within_ms = 60 * 60 * 1000 }, // Better never than hours late.
+    });
+}
+
+fn forget(ctx: *bot.Context, args: struct { text: bot.Rest }) !void {
+    const found = try ctx.cancelSchedule(ctx.room_id, args.text.text);
+    try ctx.reply(if (found) "Canceled." else "There is no such reminder.");
+}
+
+fn due(ctx: *bot.Context, scheduled: bot.Scheduled) !void {
+    try ctx.send(ctx.room_id, .{ .body = try scheduled.data([]const u8) });
+}
+```
+
+Set the handler with `.handlers = .{ .scheduled = due }`. All schedules share it, and `scheduled.id` tells them apart. The second argument of `schedule` is the ID and the third any value with a JSON form, up to 16 KiB. A schedule belongs to a room and an ID, so another one with the same two replaces it. There is no event to answer, so use `send` instead of `reply`.
+
+> [!WARNING]
+> With `runWithStore` schedules and polls are saved in the database, which is **not encrypted**. Never put tokens, passwords or keys into them.
+
+`run` forgets schedules when it returns. `runWithStore` continues them after a restart. `catch_up` decides about times that passed while the bot was stopped, offline or busy:
+
+| `catch_up` | Effect |
+| --- | --- |
+| `.once` | Runs one time for all missed times. This is the default. |
+| `.all` | Runs for each missed time, oldest first, with a sync between two of them. |
+| `.{ .within_ms = n }` | Runs only for the latest time, and only up to `n` milliseconds late. Allow a few seconds, because the bot is always a little late. |
+
+- **Accuracy.** The bot shortens its sync request to the next time, and runs what is due after that sync and its events. An event can therefore still cancel a missed schedule. A slow handler or a lost connection delays it. The bot notices a change of the system clock within 30 seconds.
+- **Intervals.** `every_ms` counts from `at_ms`, not from when the handler ran, and is at least 1000. A day is always 24 hours, also when daylight saving time starts or ends.
+- **Crashes.** The bot records that a time is done after the handler returns, even if it returned an error. A normal stop waits for that. After a crash in between, the handler runs again. With `.once` and `.all` that is for the same time, so its messages have the same transaction IDs, and a homeserver that still remembers those does not repeat them. With `within_ms` it runs for the latest time by then, or not at all. A later time is another occurrence with other transaction IDs, so messages that the interrupted handler already sent for the earlier one can be followed by similar ones. Homeservers forget them after a while, so a message can appear twice after a long break. Other effects, such as `createRoom`, are not protected.
+- **Replacement.** `schedule` and `cancelSchedule` take effect at once, also for the schedule whose handler runs. If the bot then crashes before the handler ends, the rest of the handler is not repeated, so replace a schedule at the end of its handler.
+- **Limits.** Up to 4096 schedules can wait, with IDs of up to 256 bytes. Only handlers can add them. Limit how many a user can create. A handler that runs again after a crash replaces its schedule and needs no free place. Without a `scheduled` handler they wait in the database. If `scheduled.data` runs out of memory with `runWithStore`, the bot stops, and the next start runs the schedule again. Any other error of the handler counts as done.
 
 ### Bot invites
 

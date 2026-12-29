@@ -15,15 +15,30 @@ arena: std.heap.ArenaAllocator,
 room_id: []const u8,
 /// The start event as the bot sent it, without a time.
 start: matrix.Event,
+/// That of the start event.
+content: []const u8,
 format: polls.Format,
 duration_ms: u64,
 deadline: std.Io.Timestamp,
+/// The deadline in milliseconds of the wall clock, for the database.
+due_ms: i64,
 /// When the server of the bot received the start. Null until a sync brings it.
 started_ms: ?i64 = null,
 /// By user ID, which the map owns.
 votes: std.array_hash_map.String(std.ArrayList(Vote)) = .empty,
 
-const Vote = struct {
+/// Saved as JSON, apart from the votes. The event ID is the key and `due_ms` the time.
+pub const Record = struct {
+    room_id: []const u8,
+    format: polls.Format,
+    /// JSON.
+    content: []const u8,
+    duration_ms: u64,
+    started_ms: ?i64,
+};
+
+/// Also saved as JSON.
+pub const Vote = struct {
     /// Owned.
     event_id: []const u8,
     sent_ms: i64,
@@ -31,13 +46,57 @@ const Vote = struct {
     chosen: u32,
 };
 
-/// `content` is that of the start event. Copies all arguments.
-pub fn init(allocator: std.mem.Allocator, room_id: []const u8, event_id: []const u8, sender: []const u8, format: polls.Format, content: []const u8, duration_ms: u64, deadline: std.Io.Timestamp) error{OutOfMemory}!OpenPoll {
+/// `content` is that of the start event, and `matrix.polls` made it. Copies all arguments.
+pub fn init(allocator: std.mem.Allocator, room_id: []const u8, event_id: []const u8, sender: []const u8, format: polls.Format, content: []const u8, duration_ms: u64, deadline: std.Io.Timestamp, due_ms: i64) error{ InvalidEvent, OutOfMemory }!OpenPoll {
     var arena: std.heap.ArenaAllocator = .init(allocator);
     errdefer arena.deinit();
     const start = try decode(arena.allocator(), .start, format, event_id, sender, null, content);
     const room = try arena.allocator().dupe(u8, room_id);
-    return .{ .allocator = allocator, .arena = arena, .room_id = room, .start = start, .format = format, .duration_ms = duration_ms, .deadline = deadline };
+    const copy = try arena.allocator().dupe(u8, content);
+    return .{ .allocator = allocator, .arena = arena, .room_id = room, .start = start, .content = copy, .format = format, .duration_ms = duration_ms, .deadline = deadline, .due_ms = due_ms };
+}
+
+/// Takes a poll from the database. `error.InvalidPoll` means that the bot did not write it like this.
+pub fn restore(allocator: std.mem.Allocator, event_id: []const u8, sender: []const u8, json: []const u8, deadline: std.Io.Timestamp, due_ms: i64) error{ InvalidPoll, OutOfMemory }!OpenPoll {
+    var arena: std.heap.ArenaAllocator = .init(allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const record = std.json.parseFromSliceLeaky(Record, a, json, .{ .ignore_unknown_fields = true }) catch |err| return damaged(err);
+    _ = matrix.RoomId.parse(record.room_id) catch return error.InvalidPoll;
+    _ = matrix.EventId.parse(event_id) catch return error.InvalidPoll;
+    // Else it could add keys to the event around it.
+    if (!try std.json.validate(a, record.content)) return error.InvalidPoll;
+    var poll = init(allocator, record.room_id, event_id, sender, record.format, record.content, record.duration_ms, deadline, due_ms) catch |err| return damaged(err);
+    errdefer poll.deinit();
+    poll.started_ms = record.started_ms;
+    // Everything that the end of the poll relies on.
+    const empty = try poll.count(a) orelse return error.InvalidPoll;
+    _ = polls.endContentAlloc(a, .{ .event_id = event_id, .text = "x", .results = empty.answers(), .format = record.format }) catch |err| return damaged(err);
+    return poll;
+}
+
+/// Takes the votes of one user from the database.
+pub fn restoreVotes(self: *OpenPoll, user_id: []const u8, json: []const u8) error{ InvalidPoll, OutOfMemory }!void {
+    _ = matrix.UserId.parseHistorical(user_id) catch return error.InvalidPoll;
+    var arena: std.heap.ArenaAllocator = .init(self.allocator);
+    defer arena.deinit();
+    const votes = std.json.parseFromSliceLeaky([]const Vote, arena.allocator(), json, .{ .ignore_unknown_fields = true }) catch |err| return damaged(err);
+    if (votes.len > max_votes or self.votes.count() == max_voters) return error.InvalidPoll;
+    for (votes) |vote| _ = matrix.EventId.parse(vote.event_id) catch return error.InvalidPoll;
+    var list: std.ArrayList(Vote) = .empty;
+    errdefer {
+        for (list.items) |vote| self.allocator.free(vote.event_id);
+        list.deinit(self.allocator);
+    }
+    try list.ensureTotalCapacity(self.allocator, votes.len);
+    for (votes) |vote| list.appendAssumeCapacity(.{ .event_id = try self.allocator.dupe(u8, vote.event_id), .sent_ms = vote.sent_ms, .chosen = vote.chosen });
+    const user = try self.allocator.dupe(u8, user_id);
+    errdefer self.allocator.free(user);
+    try self.votes.putNoClobber(self.allocator, user, list);
+}
+
+fn damaged(err: anyerror) error{ InvalidPoll, OutOfMemory } {
+    return if (err == error.OutOfMemory) error.OutOfMemory else error.InvalidPoll;
 }
 
 pub fn deinit(self: *OpenPoll) void {
@@ -70,18 +129,18 @@ fn isLate(self: *const OpenPoll, sent_ms: i64) bool {
     return @as(i128, sent_ms) - start > self.duration_ms;
 }
 
-/// Takes an event that `isVote` accepts. It needs an ID and a sender. Returns false if there are too many
-/// voters.
-pub fn add(self: *OpenPoll, event: matrix.Event, sent_ms: i64) error{OutOfMemory}!bool {
+/// Takes an event that `isVote` accepts. It needs an ID and a sender. `ignored` means that nothing changed,
+/// and `full` that there are too many voters.
+pub fn add(self: *OpenPoll, event: matrix.Event, sent_ms: i64) error{OutOfMemory}!enum { added, ignored, full } {
     // A late response must not displace a timely one from the bounded history.
-    if (self.isLate(sent_ms)) return true;
+    if (self.isLate(sent_ms)) return .ignored;
     const event_id = event.event_id.?.bytes;
     const sender = event.sender.?.bytes;
-    if (self.votes.get(sender)) |known| for (known.items) |vote| if (std.mem.eql(u8, vote.event_id, event_id)) return true;
+    if (self.votes.get(sender)) |known| for (known.items) |vote| if (std.mem.eql(u8, vote.event_id, event_id)) return .ignored;
 
-    if (self.votes.count() == max_voters and !self.votes.contains(sender)) return false;
+    if (self.votes.count() == max_voters and !self.votes.contains(sender)) return .full;
     // Decided by `count`, so that this vote alone means the same as among all.
-    const alone = try polls.count(self.allocator, &.{ self.start.raw, event.raw }, self.id(), .{}) orelse return true;
+    const alone = try polls.count(self.allocator, &.{ self.start.raw, event.raw }, self.id(), .{}) orelse return .ignored;
     var chosen: u32 = 0;
     for (alone.answers(), 0..) |answer, index| if (answer.votes != 0) {
         chosen |= @as(u32, 1) << @intCast(index);
@@ -105,16 +164,17 @@ pub fn add(self: *OpenPoll, event: matrix.Event, sent_ms: i64) error{OutOfMemory
         }
         self.allocator.free(list.orderedRemove(oldest).event_id);
     }
-    return true;
+    return .added;
 }
 
-/// Drops the vote if it is one of this poll.
-pub fn redact(self: *OpenPoll, event_id: []const u8) void {
-    for (self.votes.values()) |*list| for (list.items, 0..) |vote, index| {
+/// Drops the vote if it is one of this poll, and returns its user.
+pub fn redact(self: *OpenPoll, event_id: []const u8) ?[]const u8 {
+    for (self.votes.keys(), self.votes.values()) |user, *list| for (list.items, 0..) |vote, index| {
         if (!std.mem.eql(u8, vote.event_id, event_id)) continue;
         self.allocator.free(list.orderedRemove(index).event_id);
-        return;
+        return user;
     };
+    return null;
 }
 
 /// Leaves out votes from after the end of `duration_ms`, going by the clocks of the servers. The result
@@ -134,12 +194,16 @@ pub fn count(self: *const OpenPoll, arena: std.mem.Allocator) error{OutOfMemory}
             error.OutOfMemory => return error.OutOfMemory,
             error.InvalidPoll => unreachable, // The IDs come from valid events.
         };
-        try events.append(arena, (try decode(arena, .response, self.format, vote.event_id, user, vote.sent_ms, content)).raw);
+        const event = decode(arena, .response, self.format, vote.event_id, user, vote.sent_ms, content) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.InvalidEvent => unreachable, // The IDs were checked, and `matrix.polls` made the content.
+        };
+        try events.append(arena, event.raw);
     };
     return polls.count(arena, events.items, self.id(), .{});
 }
 
-fn decode(arena: std.mem.Allocator, role: polls.Role, format: polls.Format, event_id: []const u8, sender: []const u8, sent_ms: ?i64, content: []const u8) error{OutOfMemory}!matrix.Event {
+fn decode(arena: std.mem.Allocator, role: polls.Role, format: polls.Format, event_id: []const u8, sender: []const u8, sent_ms: ?i64, content: []const u8) error{ InvalidEvent, OutOfMemory }!matrix.Event {
     const time = if (sent_ms) |ms| try std.fmt.allocPrint(arena, "\"origin_server_ts\":{d},", .{ms}) else "";
     const raw: matrix.sync.RawEvent = .{ .bytes = try std.fmt.allocPrint(arena, "{{\"type\":{f},\"event_id\":{f},\"sender\":{f},{s}\"content\":{s}}}", .{
         std.json.fmt(polls.eventType(role, format), .{}),
@@ -148,11 +212,7 @@ fn decode(arena: std.mem.Allocator, role: polls.Role, format: polls.Format, even
         time,
         content,
     }) };
-    const decoded = raw.decode(arena) catch |err| switch (err) {
-        error.OutOfMemory => return error.OutOfMemory,
-        error.InvalidEvent => unreachable, // The IDs were checked, and `matrix.polls` made the content.
-    };
-    return decoded.value;
+    return (try raw.decode(arena)).value;
 }
 
 fn field(value: ?std.json.Value, name: []const u8) ?std.json.Value {

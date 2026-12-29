@@ -2614,3 +2614,69 @@ test "bot data cleans up after every allocation failure" {
     try std.testing.expect(fail_index > 0);
     try std.testing.expectStringEndsWith(seen.lines.items, "2 null\n");
 }
+
+test "a schedule without a database runs at its time, repeats and ends with the run" {
+    const Reminder = struct {
+        fn plan(ctx: *bot.Context, _: bot.Message) !void {
+            const now_ms = std.Io.Clock.real.now(ctx.io).toMilliseconds();
+            try ctx.schedule(ctx.room_id, "tea", .{ .cups = 2 }, .{ .at_ms = now_ms + 200, .every_ms = 1000 });
+        }
+        fn run(ctx: *bot.Context, due: bot.Scheduled) !void {
+            const value = try due.data(struct { cups: u8 });
+            try std.testing.expectError(error.UnreadableValue, due.data([]const u8));
+            try std.testing.expectError(error.MissingEventId, ctx.reply("tea"));
+            try std.testing.expect(std.Io.Clock.real.now(ctx.io).toMilliseconds() >= due.due_ms);
+            try std.testing.expectEqualStrings("@bot:example.org", ctx.sender);
+            try Transcript.add(ctx, "{s} {s} {d} {?s}", .{ ctx.room_id, due.id, value.cups, ctx.event_id });
+            try ctx.send(ctx.room_id, .{ .body = "tea" });
+        }
+    };
+    var home: Homeserver = .{ .batches = &.{ joined("s1", ""), joined("s2", text("$1", "x")) }, .quiet_until = 2 };
+    defer home.deinit();
+    var seen: Transcript = .{};
+    defer seen.deinit();
+    const started = std.Io.Clock.awake.now(io);
+    try runAll(&home, options(.{ .message = Reminder.plan, .scheduled = Reminder.run }, &seen));
+    try std.testing.expect(started.durationTo(std.Io.Clock.awake.now(io)).toMilliseconds() >= 1200);
+    try std.testing.expectEqualStrings("!room:example.org tea 2 null\n!room:example.org tea 2 null\n", seen.lines.items);
+}
+
+test "a schedule sends nothing to an encrypted room and does not stop the bot" {
+    var home: Homeserver = .{ .batches = &.{ joined("s1", ""), joined("s2", text("$1", "x")), batch("s3", "") }, .encrypted = true };
+    defer home.deinit();
+    var seen: Transcript = .{};
+    defer seen.deinit();
+    try runAll(&home, options(.{
+        .message = struct {
+            fn plan(ctx: *bot.Context, _: bot.Message) !void {
+                // Neither replaces the other.
+                for ([_][]const u8{ "!room:example.org", "!other:example.org" }) |room_id| try ctx.schedule(room_id, "x", 0, .{ .at_ms = 0 });
+            }
+        }.plan,
+        .scheduled = struct {
+            fn run(ctx: *bot.Context, _: bot.Scheduled) !void {
+                const expected: bot.ActionError = if (std.mem.startsWith(u8, ctx.room_id, "!room")) error.EncryptedRoom else error.NotJoined;
+                try std.testing.expectError(expected, ctx.send(ctx.room_id, .{ .body = "tea" }));
+                try Transcript.add(ctx, "{s}", .{ctx.room_id});
+                return error.Synthetic;
+            }
+        }.run,
+    }, &seen));
+    try std.testing.expectEqualStrings("!room:example.org\n!other:example.org\n", seen.lines.items);
+    try std.testing.expectEqual(0, home.sends);
+}
+
+test "the number of schedules is bounded, and a replaced one does not count twice" {
+    var home: Homeserver = .{};
+    defer home.deinit();
+    try runAction(&home, struct {
+        fn act(ctx: *bot.Context) !void {
+            var buf: [16]u8 = undefined;
+            for (0..bot.max_schedules) |n| try ctx.schedule(ctx.room_id, try std.fmt.bufPrint(&buf, "{d}", .{n}), 0, .{ .at_ms = std.math.maxInt(i64) });
+            try std.testing.expectError(error.TooManyOpen, ctx.schedule(ctx.room_id, "more", 0, .{ .at_ms = 0 }));
+            try ctx.schedule(ctx.room_id, "0", 1, .{ .at_ms = std.math.maxInt(i64) });
+            try std.testing.expect(try ctx.cancelSchedule(ctx.room_id, "0"));
+            try ctx.schedule(ctx.room_id, "more", 0, .{ .at_ms = std.math.maxInt(i64) });
+        }
+    }.act);
+}

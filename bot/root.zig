@@ -3,6 +3,7 @@ const std = @import("std");
 const matrix = @import("matrix");
 const command_line = @import("commands.zig");
 const OpenPoll = @import("OpenPoll.zig");
+const Schedules = @import("Schedules.zig");
 const Values = @import("Values.zig");
 const Member = matrix.community_events.Member;
 const log = std.log.scoped(.matrix_bot);
@@ -12,6 +13,14 @@ pub const Data = Values.Data;
 pub const DataError = Values.DataError;
 pub const max_data_key_len = Values.max_key_len;
 pub const max_data_value_len = Values.max_value_len;
+pub const Timing = Schedules.Timing;
+pub const CatchUp = Schedules.CatchUp;
+pub const Scheduled = Schedules.Scheduled;
+/// How many schedules can wait at once.
+pub const max_schedules = Schedules.max_open;
+pub const max_schedule_id_len = Schedules.max_id_len;
+pub const max_schedule_data_len = Schedules.max_data_len;
+pub const min_schedule_interval_ms = Schedules.min_interval_ms;
 
 /// Slices and `user_data` are borrowed until `run` returns.
 pub const Options = struct {
@@ -93,6 +102,10 @@ pub const Handlers = struct {
     /// A poll of `Context.startPoll` reached its deadline. `Context.event` is the start of the poll, and the
     /// bot is the sender, so `Context.reply` answers the poll.
     poll_ended: ?*const fn (*Context, PollResult) anyerror!void = null,
+    /// The time of a `Context.schedule` has come. `Context.room_id` is its room, and the bot is the sender.
+    /// There is no event: `Context.event_id` is null, `Context.event` has no content, and `reply` and `react` return
+    /// `MissingEventId`, so use `send`. Without this handler all schedules wait.
+    scheduled: ?*const fn (*Context, Scheduled) anyerror!void = null,
     /// Every timeline event, after its specific handler. Includes `m.room.encrypted` events.
     event: ?*const fn (*Context, matrix.Event) anyerror!void = null,
 };
@@ -211,6 +224,7 @@ pub const ActionError = error{
     /// An argument is invalid. Nothing was sent.
     InvalidRequest,
     /// An invite has no event ID to derive a transaction ID from, so a repeated action could take effect twice.
+    /// A schedule has no event to answer.
     MissingEventId,
     /// See `Context.lastFailure`.
     RequestFailed,
@@ -248,6 +262,14 @@ pub const MoveError = ActionError || error{
 pub const OpenError = ActionError || error{
     /// The bot has too many open polls or choice menus. Nothing was sent.
     TooManyOpen,
+    /// The database could not save the poll, which was sent. The bot stops after this event, and the next start
+    /// handles it again.
+    StorageFailed,
+};
+
+pub const ScheduleError = DataError || error{
+    /// `max_schedules` are waiting. Nothing changed.
+    TooManyOpen,
 };
 
 /// Everything reached through it, except `client` and `user_data`, is valid until the handler returns.
@@ -260,7 +282,7 @@ pub const Context = struct {
     client: *matrix.SyncClient,
     room_id: []const u8,
     sender: []const u8,
-    /// Null for an invite.
+    /// Null for an invite or a schedule.
     event_id: ?[]const u8,
     event: matrix.Event,
     user_data: ?*anyopaque,
@@ -268,6 +290,8 @@ pub const Context = struct {
     bot: *Bot,
     prefix: []const u8,
     relation: matrix.relations.Relation,
+    /// In place of the event ID in transaction IDs. No event ID starts like it.
+    occurrence: ?[]const u8 = null,
     actions: u64 = 0,
     failure: ?RequestFailure = null,
     sent_event_id: ?[]const u8 = null,
@@ -288,6 +312,48 @@ pub const Context = struct {
     ///     const note: ?Note = try notes.get(Note, ctx.room_id);
     pub fn data(self: *const Context, namespace: []const u8) Data {
         return .{ .values = &self.bot.values, .arena = self.allocator, .namespace = namespace };
+    }
+
+    /// Calls `Handlers.scheduled` with `value` at a time, once or repeatedly, also for a room that the bot
+    /// joins later. Replaces the schedule with the same room and `id`, which is UTF-8 of up to
+    /// `max_schedule_id_len` bytes, so a handler that runs again does not add a second one.
+    ///
+    /// `run` forgets schedules when it returns. `runWithStore` has this one in its database, which is **not
+    /// encrypted**, when this returns, whatever happens to the handler afterwards. Never put tokens, passwords
+    /// or keys into `value`, whose JSON can have up to `max_schedule_data_len` bytes.
+    ///
+    /// Due schedules run after a successful sync and the events that it brought, so an event can still cancel one,
+    /// and a lost connection delays them.
+    pub fn schedule(self: *const Context, room_id: []const u8, id: []const u8, value: anytype, timing: Timing) ScheduleError!void {
+        try checkSchedule(room_id, id);
+        if (!timing.isValid()) return error.InvalidRequest;
+        const values = &self.bot.values;
+        return self.bot.schedules.add(values, self.allocator, timing.at_ms, .{
+            .room_id = room_id,
+            .id = id,
+            .data = try values.encode(self.allocator, value, max_schedule_data_len),
+            .every_ms = timing.every_ms,
+            .catch_up = timing.catch_up,
+            .nonce = randomU64(self.io),
+        }) catch |err| switch (err) {
+            error.OutOfMemory => values.fail(err),
+            else => |e| e,
+        };
+    }
+
+    /// Returns whether there was one. A repeated schedule can cancel itself in `Handlers.scheduled`. The one
+    /// whose handler runs still exists, even if it does not repeat.
+    pub fn cancelSchedule(self: *const Context, room_id: []const u8, id: []const u8) DataError!bool {
+        try checkSchedule(room_id, id);
+        const values = &self.bot.values;
+        const key = Schedules.keyAlloc(self.allocator, room_id, id) catch |err| return values.fail(err);
+        try self.bot.schedules.remove(values, self.bot.schedules.find(key) orelse return false);
+        return true;
+    }
+
+    fn checkSchedule(room_id: []const u8, id: []const u8) error{InvalidRequest}!void {
+        _ = matrix.RoomId.parse(room_id) catch return error.InvalidRequest;
+        if (!Schedules.isValidId(id)) return error.InvalidRequest;
     }
 
     /// Details of the last action if a request of it failed. Valid until the next action.
@@ -358,8 +424,12 @@ pub const Context = struct {
     /// Starts a poll in a joined room and ends it after `duration_ms`, which must be positive. The bot then
     /// sends the result to the room and calls `Handlers.poll_ended`. `lastEventId` identifies the poll.
     ///
-    /// Only this run knows the poll. If the bot stops before the deadline, with a database too, the poll
-    /// stays open and the handler is never called.
+    /// `run` forgets the poll when it returns, and it then stays open for the users. `runWithStore` keeps it
+    /// with its votes across restarts, and ends one that expired in the meantime after the first sync. A crash
+    /// while the handler runs can repeat the end and the handler, with the same transaction IDs.
+    ///
+    /// Like any new poll, one that a repeated handler starts again returns `TooManyOpen` if `max_open_polls`
+    /// are open, even if the first one is among them. That one stays and still ends at its deadline.
     pub fn startPoll(self: *Context, room_id: []const u8, start: matrix.polls.Start, duration_ms: u64) OpenError!void {
         self.begin();
         if (duration_ms == 0) return error.InvalidRequest;
@@ -370,23 +440,25 @@ pub const Context = struct {
         if (self.bot.polls.items.len == max_open_polls) return error.TooManyOpen;
         try self.bot.polls.ensureUnusedCapacity(self.bot.allocator, 1);
         try self.deliver(room_id, matrix.polls.eventType(.start, start.format), content);
-        self.bot.polls.appendAssumeCapacity(try .init(
-            self.bot.allocator,
-            room_id,
-            self.sent_event_id.?,
-            self.client.session.user_id,
-            start.format,
-            content,
-            duration_ms,
-            self.bot.deadlineAfter(duration_ms),
-        ));
+        const event_id = self.sent_event_id.?;
+        // After a crash the repeated request returns the same event, whose votes and deadline are known.
+        if (self.bot.values.database != null) for (self.bot.polls.items) |*known| if (std.mem.eql(u8, known.id(), event_id)) return;
+        const due_ms = self.bot.wallMs() +| (std.math.cast(i64, duration_ms) orelse std.math.maxInt(i64));
+        const deadline = self.bot.deadlineAfter(duration_ms);
+        var poll = OpenPoll.init(self.bot.allocator, room_id, event_id, self.client.session.user_id, start.format, content, duration_ms, deadline, due_ms) catch |err| switch (err) {
+            error.OutOfMemory => return self.bot.values.fail(err),
+            error.InvalidEvent => unreachable, // `matrix.polls` made the content.
+        };
+        errdefer poll.deinit();
+        try self.bot.savePoll(&poll);
+        self.bot.polls.appendAssumeCapacity(poll);
     }
 
     /// Adds a reaction for each key to an event in a joined room, and passes the first choice of a user to
     /// `Handlers.choice`. Reactions with other keys, from other users or after that are ordinary ones.
     ///
-    /// Sends one request per key. After an error no menu is open, but the reactions sent before stay. As
-    /// with `startPoll`, only this run knows the menu.
+    /// Sends one request per key. After an error no menu is open, but the reactions sent before stay. Only
+    /// this run knows the menu, with a database too.
     pub fn offerChoices(self: *Context, room_id: []const u8, event_id: []const u8, choices: Choices) OpenError!void {
         self.begin();
         if (choices.keys.len == 0 or choices.keys.len > max_choices or choices.duration_ms == 0) return error.InvalidRequest;
@@ -778,8 +850,8 @@ pub const Context = struct {
     }
 
     /// The event that an answer refers to.
-    fn answered(self: *const Context) error{NotJoined}![]const u8 {
-        const event_id = self.event_id orelse return error.NotJoined;
+    fn answered(self: *const Context) error{ NotJoined, MissingEventId }![]const u8 {
+        const event_id = self.event_id orelse return if (self.occurrence != null) error.MissingEventId else error.NotJoined;
         return switch (self.relation) {
             .edit => |original| original.target,
             .reaction => |reaction| reaction.target,
@@ -797,7 +869,7 @@ pub const Context = struct {
     /// The same event and action always give the same ID, so that a repeated request cannot act twice.
     fn nextTransactionId(self: *Context) error{MissingEventId}![64]u8 {
         var hash: std.crypto.hash.sha2.Sha256 = .init(.{});
-        hash.update(self.event_id orelse return error.MissingEventId);
+        hash.update(self.occurrence orelse self.event_id orelse return error.MissingEventId);
         hash.update(std.mem.asBytes(&std.mem.nativeToLittle(u64, self.actions)));
         self.actions += 1;
         return std.fmt.bytesToHex(hash.finalResult(), .lower);
@@ -950,13 +1022,14 @@ fn runAny(allocator: std.mem.Allocator, io: std.Io, options: Options, comptime c
     defer session.deinit(allocator);
     var client = matrix.SyncClient.init(allocator, &http, &session);
     defer client.deinit();
-    var bot: Bot = .{ .allocator = allocator, .values = .{ .allocator = allocator }, .io = io, .client = &client, .options = options, .runCommand = Router(commands).runCommand };
+    var bot: Bot = .{ .allocator = allocator, .values = .{ .allocator = allocator }, .schedules = .{ .allocator = allocator }, .io = io, .client = &client, .options = options, .runCommand = Router(commands).runCommand };
     defer bot.deinit();
 
     var db: Store = if (durable) Store.open(io, allocator, path, .{ .user_id = who.user_id, .device_id = who.device_id orelse "" }) catch |err| return storageError(err);
     defer if (durable) db.close();
     if (durable) {
         bot.values.database = .init(Store, &db);
+        try bot.restore(&db);
         client.store = db.load(allocator) catch |err| return storageError(err);
         if (client.store.next_batch != null) {
             db.startBot() catch |err| return storageError(err);
@@ -1002,6 +1075,7 @@ fn runAny(allocator: std.mem.Allocator, io: std.Io, options: Options, comptime c
                     try bot.drain(&db, resumed, true);
                 } else for (update.changes.rooms) |room| try bot.handleRoom(room, first);
                 try bot.closeDue(asked_at);
+                try bot.runSchedules();
             },
         }
     }
@@ -1120,6 +1194,7 @@ const Bot = struct {
     menus: std.ArrayList(Menu) = .empty,
     /// For `Context.data`.
     values: Values,
+    schedules: Schedules,
     warned_encrypted: bool = false,
     warned_voters: bool = false,
     /// `handleEvent` was canceled when only the `event` handler was left.
@@ -1189,7 +1264,64 @@ const Bot = struct {
         self.polls.deinit(self.allocator);
         for (self.menus.items) |*menu| menu.arena.deinit();
         self.menus.deinit(self.allocator);
+        self.schedules.deinit();
         self.values.deinit();
+    }
+
+    /// Takes what an earlier run left waiting.
+    fn restore(self: *Bot, db: anytype) RunError!void {
+        var timers = db.botTimers(self.allocator, .schedule) catch |err| return storageError(err);
+        defer timers.deinit();
+        for (timers.items) |timer| {
+            if (self.schedules.entries.items.len == max_schedules) {
+                log.warn("left schedules in the database, because more than {d} are waiting", .{max_schedules});
+                break;
+            }
+            try self.schedules.restore(timer.key, timer.due_ms, timer.json);
+        }
+
+        var polls = db.botTimers(self.allocator, .poll) catch |err| return storageError(err);
+        defer polls.deinit();
+        const now = clock.now(self.io);
+        const now_ms = self.wallMs();
+        for (polls.items) |saved| {
+            if (self.polls.items.len == max_open_polls) {
+                log.warn("left polls in the database, because more than {d} are open", .{max_open_polls});
+                break;
+            }
+            try self.polls.ensureUnusedCapacity(self.allocator, 1);
+            const deadline: std.Io.Timestamp = .{ .nanoseconds = now.nanoseconds + (@as(i96, saved.due_ms) - now_ms) * std.time.ns_per_ms };
+            var poll = OpenPoll.restore(self.allocator, saved.key, self.client.session.user_id, saved.json, deadline, saved.due_ms) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                error.InvalidPoll => {
+                    log.warn("ignored a damaged poll in the database", .{});
+                    continue;
+                },
+            };
+            errdefer poll.deinit();
+            var votes = db.botVotes(self.allocator, saved.key) catch |err| return storageError(err);
+            defer votes.deinit();
+            for (votes.items) |vote| poll.restoreVotes(vote.user_id, vote.json) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                error.InvalidPoll => log.warn("ignored damaged votes in the database", .{}),
+            };
+            self.polls.appendAssumeCapacity(poll);
+        }
+    }
+
+    /// Everything except the votes.
+    fn savePoll(self: *Bot, poll: *const OpenPoll) Values.Failure!void {
+        if (self.values.database == null) return;
+        const record: OpenPoll.Record = .{
+            .room_id = poll.room_id,
+            .format = poll.format,
+            .content = poll.content,
+            .duration_ms = poll.duration_ms,
+            .started_ms = poll.started_ms,
+        };
+        const json = std.json.Stringify.valueAlloc(self.allocator, record, .{}) catch |err| return self.values.fail(err);
+        defer self.allocator.free(json);
+        try self.values.saveTimer(.poll, poll.id(), poll.due_ms, json);
     }
 
     /// A handler can ignore the error of `Context.data`, and its event must not count as finished then.
@@ -1206,7 +1338,59 @@ const Bot = struct {
         var wait_ns: i96 = 30 * std.time.ns_per_s;
         for (self.polls.items) |poll| wait_ns = @min(wait_ns, poll.deadline.nanoseconds - now.nanoseconds);
         for (self.menus.items) |menu| wait_ns = @min(wait_ns, menu.deadline.nanoseconds - now.nanoseconds);
+        if (self.options.handlers.scheduled != null) {
+            const now_ms = self.wallMs();
+            for (self.schedules.entries.items) |entry| wait_ns = @min(wait_ns, (@as(i96, entry.due_ms) - now_ms) * std.time.ns_per_ms);
+        }
         return @intCast(@divFloor(@max(0, wait_ns) + std.time.ns_per_ms - 1, std.time.ns_per_ms));
+    }
+
+    /// Unlike `clock`, it means the same after a restart.
+    fn wallMs(self: *const Bot) i64 {
+        return std.Io.Clock.real.now(self.io).toMilliseconds();
+    }
+
+    /// Runs each schedule that is due, at most once. What is due again then waits for another sync, so that
+    /// neither a backlog nor a handler that schedules without end holds up events and cancellation.
+    fn runSchedules(self: *Bot) RunError!void {
+        if (self.options.handlers.scheduled == null) return;
+        self.schedules.begin();
+        while (true) {
+            try self.io.checkCancel();
+            const now_ms = self.wallMs();
+            try self.runSchedule(self.schedules.take(now_ms) orelse return, now_ms);
+            try self.checkValues();
+        }
+    }
+
+    fn runSchedule(self: *Bot, entry: Schedules.Entry, now_ms: i64) RunError!void {
+        var arena: std.heap.ArenaAllocator = .init(self.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        // The handler can change the schedules, so nothing of `entry.bytes` may be used after it.
+        const key = try a.dupe(u8, entry.key());
+        if (entry.occurrence(now_ms)) |due_ms| {
+            const record = try entry.record(a);
+            var ctx: Context = .{
+                .bot = self,
+                .allocator = a,
+                .io = self.io,
+                .client = self.client,
+                .room_id = record.room_id,
+                .sender = self.client.session.user_id,
+                .event_id = null,
+                .event = (try decodeEvent(a, .{ .bytes = "{\"type\":\"matrix_bot.scheduled\",\"content\":{}}" })).?,
+                .user_data = self.options.user_data,
+                .prefix = self.options.prefix,
+                .relation = .none,
+                // Stays the same if a crash repeats the handler, unless `within_ms` then selects a later time.
+                .occurrence = try std.fmt.allocPrint(a, "schedule {x} {d}", .{ record.nonce, due_ms }),
+            };
+            self.call(&ctx, "scheduled", self.options.handlers.scheduled, Scheduled{ .id = record.id, .due_ms = due_ms, .values = &self.values, .arena = a, .json = record.data });
+            // A handler can ignore the error of `Context.data`, and `call` the one of `Scheduled.data`.
+            try self.checkValues();
+        } else log.info("skipped a schedule that was due too long ago", .{});
+        try self.schedules.finish(&self.values, key, entry.nonce, entry.next(now_ms));
     }
 
     /// Ends what was due at `asked_at`, when the bot requested the last sync. That sync has thus brought
@@ -1228,6 +1412,8 @@ const Bot = struct {
             defer poll.deinit();
             try self.closePoll(&poll);
             try self.checkValues();
+            // Only now, so that a crash repeats the end instead of losing it.
+            try self.values.deleteTimer(.poll, poll.id());
         }
     }
 
@@ -1247,7 +1433,7 @@ const Bot = struct {
             .format = poll.format,
         }) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
-            error.InvalidPoll => unreachable, // `startPoll` checked it.
+            error.InvalidPoll => unreachable, // `startPoll` or `OpenPoll.restore` checked it.
         };
 
         var ctx: Context = .{
@@ -1286,7 +1472,7 @@ const Bot = struct {
     };
 
     /// Notes what a timeline event means for the open polls, whether or not a handler gets it.
-    fn observe(self: *Bot, room_id: []const u8, event: matrix.Event) error{OutOfMemory}!void {
+    fn observe(self: *Bot, room_id: []const u8, event: matrix.Event) Values.Failure!void {
         if (self.polls.items.len == 0 and self.menus.items.len == 0) return;
         const event_id = (event.event_id orelse return).bytes;
         const sender = (event.sender orelse return).bytes;
@@ -1300,11 +1486,12 @@ const Bot = struct {
             for (self.polls.items, 0..) |*poll, index| {
                 if (!std.mem.eql(u8, poll.room_id, room_id)) continue;
                 if (std.mem.eql(u8, poll.id(), target)) {
+                    try self.values.deleteTimer(.poll, target);
                     var redacted = self.polls.orderedRemove(index);
                     redacted.deinit();
                     return;
                 }
-                poll.redact(target);
+                if (poll.redact(target)) |user| try self.values.saveVotes(poll.id(), user, poll.votes.get(user).?.items);
             }
             return;
         }
@@ -1322,11 +1509,17 @@ const Bot = struct {
         for (self.polls.items) |*poll| {
             if (!std.mem.eql(u8, poll.room_id, room_id)) continue;
             if (self.isOwn(sender) and std.mem.eql(u8, poll.id(), event_id)) {
+                if (poll.started_ms == sent_ms) continue;
                 poll.started_ms = sent_ms;
-            } else if (poll.isVote(event) and !self.isEncrypted(room_id) and !try poll.add(event, sent_ms) and !self.warned_voters) {
-                self.warned_voters = true;
-                log.warn("ignored votes because a poll has more than {d} voters", .{OpenPoll.max_voters});
-            }
+                try self.savePoll(poll);
+            } else if (poll.isVote(event) and !self.isEncrypted(room_id)) switch (try poll.add(event, sent_ms)) {
+                .added => try self.values.saveVotes(poll.id(), sender, poll.votes.get(sender).?.items),
+                .ignored => {},
+                .full => if (!self.warned_voters) {
+                    self.warned_voters = true;
+                    log.warn("ignored votes because a poll has more than {d} voters", .{OpenPoll.max_voters});
+                },
+            };
         }
     }
 
@@ -1415,7 +1608,7 @@ const Bot = struct {
                 },
                 .event => |it| if (!try self.joinedSince(db, &join, it.room, it.position + 1)) {
                     const recovered = resumed or gap_room == it.room.key;
-                    if (recovered and try self.isTooOld(arena.allocator(), it.event) orelse true) {
+                    if (recovered and self.isTooOld(try sentAt(arena.allocator(), it.event)) orelse true) {
                         too_old += 1;
                         // Not for a vote, as long as the poll is open.
                         if (self.polls.items.len != 0) if (try decodeEvent(arena.allocator(), it.event)) |event| try self.observe(it.room.id, event);
@@ -1482,7 +1675,8 @@ const Bot = struct {
                 const page = response.page();
                 // One event with a wrong time must not hide the ones before it.
                 const reached_limit = for (page.chunk) |event| {
-                    if (!(try self.isTooOld(arena, event) orelse false)) break false;
+                    const sent_ms = try sentAt(arena, event);
+                    if (!(self.isTooOld(sent_ms) orelse false) or self.isForPoll(room_id, sent_ms.?)) break false;
                 } else page.chunk.len != 0;
                 if (reached_limit) return false;
                 _ = db.fillGap(self.allocator, room_id, gap, page.*) catch |err| switch (err) {
@@ -1497,15 +1691,19 @@ const Bot = struct {
         return true;
     }
 
+    /// Whether an event of this time can matter to an open poll of the room, however old it is. A poll whose start no sync
+    /// has brought yet is younger than the gap that hides it.
+    fn isForPoll(self: *const Bot, room_id: []const u8, sent_ms: i64) bool {
+        for (self.polls.items) |*poll| {
+            if (std.mem.eql(u8, poll.room_id, room_id) and sent_ms >= poll.started_ms orelse return true) return true;
+        }
+        return false;
+    }
+
     /// Null if the event does not say when it was sent.
-    fn isTooOld(self: *Bot, arena: std.mem.Allocator, raw: matrix.sync.RawEvent) error{OutOfMemory}!?bool {
+    fn isTooOld(self: *const Bot, sent_ms: ?i64) ?bool {
         const limit = self.options.max_recovered_age_ms orelse return false;
-        const decoded = raw.decode(arena) catch |err| switch (err) {
-            error.OutOfMemory => return error.OutOfMemory,
-            error.InvalidEvent => return null,
-        };
-        const sent_ms = timestamp(decoded.value) orelse return null;
-        const age = std.Io.Clock.real.now(self.io).toMilliseconds() -| sent_ms;
+        const age = self.wallMs() -| (sent_ms orelse return null);
         return age > 0 and @as(u64, @intCast(age)) > limit;
     }
 
@@ -1942,6 +2140,11 @@ fn Router(comptime commands: anytype) type {
             return std.mem.concat(ctx.allocator, u8, &.{ "Commands you can use:", out.written() });
         }
     };
+}
+
+/// The `timestamp` of an event that is not decoded yet.
+fn sentAt(arena: std.mem.Allocator, raw: matrix.sync.RawEvent) error{OutOfMemory}!?i64 {
+    return timestamp(try decodeEvent(arena, raw) orelse return null);
 }
 
 /// When the server of the sender says that it was sent.

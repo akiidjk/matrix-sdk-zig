@@ -161,8 +161,8 @@ const migrations = [_][]const u8{
     // For the `BotItem` functions. Every event up to `cursor`, a position of `timeline`, is finished. The
     // one at `partial` was marked by `markBotPartial`. `bot_value` holds the invites of `settleInvite`
     // and, in namespaces that start with `app:`, the values of `putBotValue`. Otherwise it and `bot_schedule`
-    // are reserved for the data of bots: values are JSON, polls are values of one namespace, and `due_at` is
-    // in milliseconds of the wall clock.
+    // are reserved for the data of bots: `bot_schedule` holds each `BotTimer` by the name of its kind, with
+    // `due_at` in milliseconds of the wall clock, and `bot_value` the votes of `putBotVotes`.
     \\CREATE TABLE bot_progress (
     \\  id INTEGER PRIMARY KEY CHECK (id = 1),
     \\  cursor INTEGER NOT NULL,
@@ -969,6 +969,83 @@ pub fn deleteBotValue(self: *Store, allocator: std.mem.Allocator, namespace: []c
     const full = try applicationNamespaceAlloc(allocator, namespace);
     defer allocator.free(full);
     try runOnce(self.connection, "DELETE FROM bot_value WHERE namespace = ? AND key = ?", &.{ .{ .blob = full }, .{ .blob = key } });
+}
+
+/// Something that `matrix_bot.runWithStore` does later. No value of `putBotValue` can reach it.
+pub const BotTimer = struct {
+    /// Unique among those of the same kind.
+    key: []const u8,
+    /// In milliseconds of the wall clock.
+    due_ms: i64,
+    /// Not encrypted, like everything in the database.
+    json: []const u8,
+
+    pub const Kind = enum { schedule, poll };
+};
+
+/// The saved timers of one kind, by time.
+pub fn botTimers(self: *Store, allocator: std.mem.Allocator, kind: BotTimer.Kind) Connection.Error!List(BotTimer) {
+    var select = try self.connection.prepare("SELECT key, due_at, json FROM bot_schedule WHERE namespace = ? ORDER BY due_at, key");
+    defer select.deinit();
+    try select.bind(&.{.{ .blob = @tagName(kind) }});
+    return collect(BotTimer, allocator, select, struct {
+        fn read(arena: std.mem.Allocator, row: Connection.Statement) Connection.Error!BotTimer {
+            return .{ .key = try arena.dupe(u8, try row.blob(0)), .due_ms = try row.int(1), .json = try arena.dupe(u8, try row.blob(2)) };
+        }
+    }.read);
+}
+
+/// Adds a timer or replaces the one with its key. Saved when it returns. On error nothing changes.
+pub fn putBotTimer(self: *Store, kind: BotTimer.Kind, timer: BotTimer) Connection.Error!void {
+    try runOnce(
+        self.connection,
+        "INSERT INTO bot_schedule (namespace, key, due_at, json) VALUES (?, ?, ?, ?) ON CONFLICT DO UPDATE SET due_at = excluded.due_at, json = excluded.json",
+        &.{ .{ .blob = @tagName(kind) }, .{ .blob = timer.key }, .{ .int = timer.due_ms }, .{ .blob = timer.json } },
+    );
+}
+
+/// Also deletes the votes of a poll. Does nothing if there is no such timer. On error nothing changes.
+pub fn deleteBotTimer(self: *Store, allocator: std.mem.Allocator, kind: BotTimer.Kind, key: []const u8) Connection.Error!void {
+    const votes = try votesNamespaceAlloc(allocator, key);
+    defer allocator.free(votes);
+    const connection = self.connection;
+    try connection.exec("BEGIN IMMEDIATE");
+    errdefer connection.rollback();
+    try runOnce(connection, "DELETE FROM bot_schedule WHERE namespace = ? AND key = ?", &.{ .{ .blob = @tagName(kind) }, .{ .blob = key } });
+    if (kind == .poll) try runOnce(connection, "DELETE FROM bot_value WHERE namespace = ?", &.{.{ .blob = votes }});
+    try connection.exec("COMMIT");
+}
+
+/// The votes of one user in a poll of `matrix_bot.runWithStore`.
+pub const BotVotes = struct { user_id: []const u8, json: []const u8 };
+
+/// `poll` is the key of its `BotTimer`.
+pub fn botVotes(self: *Store, allocator: std.mem.Allocator, poll: []const u8) Connection.Error!List(BotVotes) {
+    const namespace = try votesNamespaceAlloc(allocator, poll);
+    defer allocator.free(namespace);
+    var select = try self.connection.prepare("SELECT key, json FROM bot_value WHERE namespace = ? ORDER BY key");
+    defer select.deinit();
+    try select.bind(&.{.{ .blob = namespace }});
+    return collect(BotVotes, allocator, select, struct {
+        fn read(arena: std.mem.Allocator, row: Connection.Statement) Connection.Error!BotVotes {
+            return .{ .user_id = try arena.dupe(u8, try row.blob(0)), .json = try arena.dupe(u8, try row.blob(1)) };
+        }
+    }.read);
+}
+
+/// Replaces the votes of the user. They last until `deleteBotTimer` deletes the poll. On error nothing changes.
+pub fn putBotVotes(self: *Store, allocator: std.mem.Allocator, poll: []const u8, votes: BotVotes) Connection.Error!void {
+    const namespace = try votesNamespaceAlloc(allocator, poll);
+    defer allocator.free(namespace);
+    try runOnce(
+        self.connection,
+        "INSERT INTO bot_value (namespace, key, json) VALUES (?, ?, ?) ON CONFLICT DO UPDATE SET json = excluded.json",
+        &.{ .{ .blob = namespace }, .{ .blob = votes.user_id }, .{ .blob = votes.json } },
+    );
+}
+
+fn votesNamespaceAlloc(allocator: std.mem.Allocator, poll: []const u8) error{OutOfMemory}![]const u8 {
+    return std.mem.concat(allocator, u8, &.{ "vote:", poll });
 }
 
 /// Sets `partial` of an event that `nextBotItem` returned last, for an application that stops halfway
