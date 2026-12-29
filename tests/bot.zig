@@ -1,0 +1,476 @@
+const std = @import("std");
+const bot = @import("matrix_bot");
+const matrix = @import("matrix");
+const TestServer = @import("support/TestServer.zig");
+
+const allocator = std.testing.allocator;
+const io = std.testing.io;
+
+/// Serves `batches` in order, then rejects the token, which ends `bot.run`.
+const Homeserver = struct {
+    server: TestServer = undefined,
+    batches: []const []const u8 = &.{},
+    /// Leave the poll after the last batch open instead.
+    stall_at_end: bool = false,
+    /// Connections dropped before each kind of request succeeds.
+    dropped_whoami: usize = 0,
+    dropped_syncs: usize = 0,
+    /// Answers every sync with this error.
+    sync_error: ?[]const u8 = null,
+    encrypted: bool = false,
+    /// Answers for the first sends. Later ones succeed.
+    send_errors: []const []const u8 = &.{},
+    sends: usize = 0,
+    /// Target and body of each `PUT`.
+    sent: std.ArrayList(u8) = .empty,
+
+    fn start(self: *Homeserver) !void {
+        try self.server.start(io, handle);
+    }
+
+    fn deinit(self: *Homeserver) void {
+        self.server.deinit();
+        self.sent.deinit(allocator);
+    }
+
+    fn handle(_: std.Io, target: []const u8, w: *std.Io.Writer, server: *TestServer) !bool {
+        const self: *Homeserver = @alignCast(@fieldParentPtr("server", server));
+        const unknown_token = "{\"errcode\":\"M_UNKNOWN_TOKEN\",\"error\":\"synthetic\"}";
+        if (std.mem.endsWith(u8, target, "/account/whoami")) {
+            if (self.dropped_whoami != 0) {
+                self.dropped_whoami -= 1;
+                return false;
+            }
+            return TestServer.replyJson(w, "200 OK", "{\"user_id\":\"@bot:example.org\",\"device_id\":\"BOT\"}");
+        }
+        if (std.mem.find(u8, target, "/sync?") != null) {
+            const since = if (std.mem.find(u8, target, "&since=s")) |at| target[at + "&since=s".len] - '0' else 0;
+            if (self.sync_error) |response| {
+                server.stall_entered.set(io);
+                try w.writeAll(response);
+                return true;
+            }
+            if (since == 1 and self.dropped_syncs != 0) {
+                self.dropped_syncs -= 1;
+                return false;
+            }
+            if (since < self.batches.len) return TestServer.replyJson(w, "200 OK", self.batches[since]);
+            if (self.stall_at_end) {
+                server.stall();
+                return false;
+            }
+            return TestServer.replyJson(w, "401 Unauthorized", unknown_token);
+        }
+        if (std.mem.endsWith(u8, target, "/state/m.room.encryption/")) {
+            if (self.encrypted) return TestServer.replyJson(w, "200 OK", "{\"algorithm\":\"m.megolm.v1.aes-sha2\"}");
+            return TestServer.replyJson(w, "404 Not Found", "{\"errcode\":\"M_NOT_FOUND\",\"error\":\"synthetic\"}");
+        }
+        if (!std.mem.eql(u8, server.lastMethod(), "PUT")) return error.UnexpectedTarget;
+        try self.sent.print(allocator, "{s} {s}\n", .{ target, server.lastBody() });
+        defer self.sends += 1;
+        if (self.sends < self.send_errors.len) {
+            try w.writeAll(self.send_errors[self.sends]);
+            return true;
+        }
+        return TestServer.replyJson(w, "200 OK", "{\"event_id\":\"$sent\"}");
+    }
+};
+
+/// What the handlers saw, one line per call.
+const Transcript = struct {
+    lines: std.ArrayList(u8) = .empty,
+    entered: std.Io.Event = .unset,
+
+    fn deinit(self: *Transcript) void {
+        self.lines.deinit(allocator);
+    }
+
+    fn add(ctx: *bot.Context, comptime format: []const u8, args: anytype) !void {
+        try ctx.userData(Transcript).lines.print(allocator, format ++ "\n", args);
+    }
+
+    fn message(ctx: *bot.Context, value: bot.Message) !void {
+        try add(ctx, "message {s} {s} {s} edits={?s}", .{ ctx.sender, value.msgtype, value.body, value.edits });
+    }
+
+    fn reaction(ctx: *bot.Context, value: bot.Reaction) !void {
+        try add(ctx, "reaction {s} {s} {s}", .{ value.sender, value.key, value.target });
+    }
+
+    fn reactionRemoved(ctx: *bot.Context, value: bot.Reaction) !void {
+        try add(ctx, "removed by {s}: {s} {s} {s}", .{ ctx.sender, value.sender, value.key, value.target });
+    }
+
+    fn member(ctx: *bot.Context, value: matrix.community_events.Member) !void {
+        try add(ctx, "member {s} {t}", .{ value.user_id.bytes, value.membership });
+    }
+
+    fn invite(ctx: *bot.Context, value: matrix.community_events.Member) !void {
+        try std.testing.expectError(error.NotJoined, ctx.reply("hello"));
+        try add(ctx, "invite {s} by {s} id={?s} {t}", .{ ctx.room_id, ctx.sender, ctx.event_id, value.membership });
+    }
+
+    fn event(ctx: *bot.Context, value: matrix.Event) !void {
+        try add(ctx, "event {s}", .{value.event_type});
+    }
+};
+
+fn echo(ctx: *bot.Context, value: bot.Message) !void {
+    try ctx.reply(value.body);
+}
+
+fn runBot(home: *Homeserver, gpa: std.mem.Allocator, config: bot.Options) bot.RunError!void {
+    var buf: [64]u8 = undefined;
+    var all = config;
+    all.base_url = home.server.url(&buf, "") catch unreachable;
+    all.access_token = "synthetic";
+    all.scheme_policy = .allow_loopback_http;
+    return bot.run(gpa, io, all, .{});
+}
+
+/// `base_url` and `access_token` are set by `runBot`.
+fn options(handlers: bot.Handlers, user_data: ?*anyopaque) bot.Options {
+    return .{ .base_url = "", .access_token = "", .handlers = handlers, .user_data = user_data };
+}
+
+/// Runs until the server rejects the token after the last batch.
+fn runAll(home: *Homeserver, config: bot.Options) !void {
+    std.testing.log_level = .err; // Every run ends with a warning.
+    try home.start();
+    try std.testing.expectError(error.Unauthorized, runBot(home, allocator, config));
+}
+
+fn batch(comptime next_batch: []const u8, comptime rooms: []const u8) []const u8 {
+    return "{\"next_batch\":\"" ++ next_batch ++ "\",\"rooms\":{" ++ rooms ++ "}}";
+}
+
+fn joined(comptime next_batch: []const u8, comptime events: []const u8) []const u8 {
+    return batch(next_batch, "\"join\":{\"!room:example.org\":{\"timeline\":{\"events\":[" ++ events ++ "]}}}");
+}
+
+fn text(comptime id: []const u8, comptime body: []const u8) []const u8 {
+    return message(id, "@alice:example.org", "m.text", body);
+}
+
+fn message(comptime id: []const u8, comptime sender: []const u8, comptime msgtype: []const u8, comptime body: []const u8) []const u8 {
+    return "{\"type\":\"m.room.message\",\"event_id\":\"" ++ id ++ "\",\"sender\":\"" ++ sender ++
+        "\",\"content\":{\"msgtype\":\"" ++ msgtype ++ "\",\"body\":\"" ++ body ++ "\"}}";
+}
+
+test "the bot skips history and echoes a new message as a notice" {
+    var home: Homeserver = .{ .batches = &.{ joined("s1", text("$old", "old")), joined("s2", text("$new", "hello")) } };
+    defer home.deinit();
+    try runAll(&home, options(.{ .message = echo }, null));
+
+    try std.testing.expectEqual(1, home.sends);
+    const prefix = "/_matrix/client/v3/rooms/%21room%3Aexample.org/send/m.room.message/";
+    try std.testing.expectStringStartsWith(home.sent.items, prefix);
+    try std.testing.expectStringEndsWith(home.sent.items,
+        \\ {"msgtype":"m.notice","body":"hello","m.mentions":{"user_ids":["@alice:example.org"]},"m.relates_to":{"m.in_reply_to":{"event_id":"$new"}}}
+        \\
+    );
+}
+
+test "own events, notices and edits reach handlers only on request" {
+    const edit = "{\"type\":\"m.room.message\",\"event_id\":\"$edit\",\"sender\":\"@alice:example.org\",\"content\":{\"msgtype\":\"m.text\",\"body\":\"* fixed\"," ++
+        "\"m.new_content\":{\"msgtype\":\"m.text\",\"body\":\"fixed\"},\"m.relates_to\":{\"rel_type\":\"m.replace\",\"event_id\":\"$typo\"}}}";
+    const batches: []const []const u8 = &.{ joined("s1", ""), joined("s2", message("$own", "@bot:example.org", "m.text", "own") ++ "," ++
+        message("$notice", "@alice:example.org", "m.notice", "notice") ++ "," ++ edit ++ "," ++ text("$plain", "plain")) };
+    const plain = "message @alice:example.org m.text plain edits=null\nevent m.room.message\n";
+    const cases = [_]struct { own_events: bool = false, notices: bool = false, edits: bool = false, expected: []const u8 }{
+        .{ .expected = plain },
+        .{ .own_events = true, .expected = "message @bot:example.org m.text own edits=null\nevent m.room.message\n" ++ plain },
+        .{ .notices = true, .expected = "message @alice:example.org m.notice notice edits=null\nevent m.room.message\n" ++ plain },
+        .{ .edits = true, .expected = "message @alice:example.org m.text fixed edits=$typo\nevent m.room.message\n" ++ plain },
+    };
+    for (cases) |case| {
+        var home: Homeserver = .{ .batches = batches };
+        defer home.deinit();
+        var seen: Transcript = .{};
+        defer seen.deinit();
+        var config = options(.{ .message = Transcript.message, .event = Transcript.event }, &seen);
+        config.own_events = case.own_events;
+        config.notices = case.notices;
+        config.edits = case.edits;
+        try runAll(&home, config);
+        try std.testing.expectEqualStrings(case.expected, seen.lines.items);
+    }
+}
+
+test "every event type reaches its handler" {
+    const reaction = "{\"type\":\"m.reaction\",\"event_id\":\"$react\",\"sender\":\"@alice:example.org\",\"content\":" ++
+        "{\"m.relates_to\":{\"rel_type\":\"m.annotation\",\"event_id\":\"$msg\",\"key\":\"👍\"}}}";
+    const member = "{\"type\":\"m.room.member\",\"event_id\":\"$member\",\"sender\":\"@carol:example.org\",\"state_key\":\"@carol:example.org\",\"content\":{\"membership\":\"join\"}}";
+    const custom = "{\"type\":\"org.example.custom\",\"event_id\":\"$custom\",\"sender\":\"@alice:example.org\",\"content\":{}}";
+    const malformed = "{\"type\":\"m.room.message\",\"event_id\":\"$bad\",\"sender\":\"@alice:example.org\",\"content\":[]}";
+    // The last one repeats a removal.
+    const removal = "{\"type\":\"m.room.redaction\",\"event_id\":\"$gone\",\"sender\":\"@mod:example.org\",\"content\":{\"redacts\":\"$react\"}}";
+    const again = "{\"type\":\"m.room.redaction\",\"event_id\":\"$gone2\",\"sender\":\"@mod:example.org\",\"content\":{\"redacts\":\"$react\"}}";
+    var home: Homeserver = .{ .batches = &.{ joined("s1", create("11")), joined("s2", malformed ++ "," ++ reaction ++ "," ++ member ++ "," ++ custom), joined("s3", removal ++ "," ++ again) } };
+    defer home.deinit();
+    var seen: Transcript = .{};
+    defer seen.deinit();
+    try runAll(&home, options(.{
+        .reaction = Transcript.reaction,
+        .reaction_removed = Transcript.reactionRemoved,
+        .member = Transcript.member,
+        .event = Transcript.event,
+    }, &seen));
+    try std.testing.expectEqualStrings(
+        \\reaction @alice:example.org 👍 $msg
+        \\event m.reaction
+        \\member @carol:example.org join
+        \\event m.room.member
+        \\event org.example.custom
+        \\removed by @mod:example.org: @alice:example.org 👍 $msg
+        \\event m.room.redaction
+        \\event m.room.redaction
+        \\
+    , seen.lines.items);
+}
+
+fn create(comptime version: []const u8) []const u8 {
+    return "{\"type\":\"m.room.create\",\"event_id\":\"$create\",\"sender\":\"@alice:example.org\",\"state_key\":\"\",\"content\":{\"creator\":\"@alice:example.org\",\"room_version\":\"" ++ version ++ "\"}}";
+}
+
+test "a redaction names its target where the room version puts it" {
+    // A server only authorizes the target in the right place, so the other one can be forged.
+    const reaction = "{\"type\":\"m.reaction\",\"event_id\":\"$react\",\"sender\":\"@alice:example.org\",\"content\":" ++
+        "{\"m.relates_to\":{\"rel_type\":\"m.annotation\",\"event_id\":\"$msg\",\"key\":\"👍\"}}}";
+    const inside = "{\"type\":\"m.room.redaction\",\"event_id\":\"$in\",\"sender\":\"@inside:example.org\",\"redacts\":\"$x\",\"content\":{\"redacts\":\"$react\"}}";
+    const outside = "{\"type\":\"m.room.redaction\",\"event_id\":\"$out\",\"sender\":\"@outside:example.org\",\"redacts\":\"$react\",\"content\":{\"redacts\":\"$x\"}}";
+    inline for (.{ .{ "10", "outside" }, .{ "11", "inside" } }) |case| {
+        var home: Homeserver = .{ .batches = &.{ joined("s1", create(case[0])), joined("s2", reaction ++ "," ++ inside ++ "," ++ outside) } };
+        defer home.deinit();
+        var seen: Transcript = .{};
+        defer seen.deinit();
+        try runAll(&home, options(.{ .reaction_removed = Transcript.reactionRemoved }, &seen));
+        try std.testing.expectEqualStrings("removed by @" ++ case[1] ++ ":example.org: @alice:example.org 👍 $msg\n", seen.lines.items);
+    }
+}
+
+test "an unknown room version cannot authorize a reaction removal" {
+    const reaction =
+        \\{"type":"m.reaction","event_id":"$react","sender":"@alice:example.org","content":{"m.relates_to":{"rel_type":"m.annotation","event_id":"$msg","key":"x"}}}
+    ;
+    const removal =
+        \\{"type":"m.room.redaction","event_id":"$gone","sender":"@mod:example.org","redacts":"$other","content":{"redacts":"$react"}}
+    ;
+    var home: Homeserver = .{ .batches = &.{ joined("s1", create("org.example.future")), joined("s2", reaction ++ "," ++ removal) } };
+    defer home.deinit();
+    var seen: Transcript = .{};
+    defer seen.deinit();
+    try runAll(&home, options(.{ .reaction_removed = Transcript.reactionRemoved }, &seen));
+    try std.testing.expectEqualStrings("", seen.lines.items);
+}
+
+test "a pending invite is reported on the first sync and never accepted" {
+    const invite = "{\"type\":\"m.room.member\",\"sender\":\"@alice:example.org\",\"state_key\":\"@bot:example.org\",\"content\":{\"membership\":\"invite\"}}";
+    var home: Homeserver = .{ .batches = &.{batch("s1", "\"invite\":{\"!room:example.org\":{\"invite_state\":{\"events\":[" ++
+        "{\"type\":\"m.room.name\",\"sender\":\"@alice:example.org\",\"state_key\":\"\",\"content\":{\"name\":\"x\"}}," ++ invite ++ "]}}}")} };
+    defer home.deinit();
+    var seen: Transcript = .{};
+    defer seen.deinit();
+    try runAll(&home, options(.{ .invite = Transcript.invite }, &seen));
+    try std.testing.expectEqualStrings("invite !room:example.org by @alice:example.org id=null invite\n", seen.lines.items);
+    // whoami and two syncs.
+    try std.testing.expectEqual(3, home.server.requests.load(.acquire));
+}
+
+test "messages from before the bot joined a room are history" {
+    const join = "{\"type\":\"m.room.member\",\"event_id\":\"$join\",\"sender\":\"@bot:example.org\",\"state_key\":\"@bot:example.org\",\"content\":{\"membership\":\"join\"}";
+    // A new display name is not a join.
+    const rename = "{\"type\":\"m.room.member\",\"event_id\":\"$rename\",\"sender\":\"@bot:example.org\",\"state_key\":\"@bot:example.org\",\"content\":{\"membership\":\"join\",\"displayname\":\"B\"}" ++
+        ",\"unsigned\":{\"prev_content\":{\"membership\":\"join\"}}}";
+    var home: Homeserver = .{ .batches = &.{
+        batch("s1", ""),
+        joined("s2", text("$1", "before") ++ "," ++ join ++ ",\"unsigned\":{\"prev_content\":{\"membership\":\"invite\"}}}," ++ text("$2", "after")),
+        joined("s3", text("$3", "later") ++ "," ++ rename),
+    } };
+    defer home.deinit();
+    var seen: Transcript = .{};
+    defer seen.deinit();
+    try runAll(&home, options(.{ .message = Transcript.message }, &seen));
+    try std.testing.expectEqualStrings(
+        \\message @alice:example.org m.text after edits=null
+        \\message @alice:example.org m.text later edits=null
+        \\
+    , seen.lines.items);
+}
+
+fn failOnBad(ctx: *bot.Context, value: bot.Message) !void {
+    if (std.mem.eql(u8, value.body, "bad")) return error.Synthetic;
+    try Transcript.message(ctx, value);
+}
+
+test "a failed handler does not stop the other handlers or later events" {
+    var home: Homeserver = .{ .batches = &.{ joined("s1", ""), joined("s2", text("$1", "bad") ++ "," ++ text("$2", "good")) } };
+    defer home.deinit();
+    var seen: Transcript = .{};
+    defer seen.deinit();
+    try runAll(&home, options(.{ .message = failOnBad, .event = Transcript.event }, &seen));
+    try std.testing.expectEqualStrings("event m.room.message\nmessage @alice:example.org m.text good edits=null\nevent m.room.message\n", seen.lines.items);
+}
+
+test "the bot waits out a lost network at startup and while syncing" {
+    var home: Homeserver = .{ .dropped_whoami = 1, .dropped_syncs = 2, .batches = &.{ joined("s1", ""), joined("s2", text("$1", "hello")) } };
+    defer home.deinit();
+    var seen: Transcript = .{};
+    defer seen.deinit();
+    try runAll(&home, options(.{ .message = Transcript.message }, &seen));
+    try std.testing.expectEqualStrings("message @alice:example.org m.text hello edits=null\n", seen.lines.items);
+}
+
+test "errors that waiting cannot fix end the bot" {
+    std.testing.log_level = .err;
+    var home: Homeserver = .{ .sync_error = "HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n" };
+    defer home.deinit();
+    try home.start();
+    try std.testing.expectError(error.RequestFailed, runBot(&home, allocator, options(.{}, null)));
+    try std.testing.expectError(error.InvalidBaseUrl, bot.run(allocator, io, .{ .base_url = "x", .access_token = "synthetic" }, .{}));
+    try std.testing.expectError(error.InsecureBaseUrl, bot.run(allocator, io, .{ .base_url = "http://example.org", .access_token = "synthetic" }, .{}));
+    try std.testing.expectError(error.InvalidAccessToken, bot.run(allocator, io, .{ .base_url = "https://example.org", .access_token = "a b" }, .{}));
+}
+
+/// Cancels a running bot once `ready` is set. It must stop well before any poll or backoff ends.
+fn expectPromptStop(home: *Homeserver, config: bot.Options, ready: *std.Io.Event) !void {
+    var future = try io.concurrent(runBot, .{ home, allocator, config });
+    const reached = ready.waitTimeout(io, .{ .duration = .{ .raw = .fromSeconds(5), .clock = .awake } });
+    // The bot still has to read the answer of the server.
+    try io.sleep(.fromMilliseconds(100), .awake);
+    const started = std.Io.Clock.awake.now(io);
+    const result = future.cancel(io);
+    const took = started.durationTo(std.Io.Clock.awake.now(io)).toMilliseconds();
+    try reached;
+    try std.testing.expectError(error.Canceled, result);
+    try std.testing.expect(took < 5_000);
+}
+
+test "cancellation interrupts polling and backoff" {
+    std.testing.log_level = .err;
+    var polling: Homeserver = .{ .stall_at_end = true, .batches = &.{joined("s1", "")} };
+    defer polling.deinit();
+    try polling.start();
+    try expectPromptStop(&polling, options(.{}, null), &polling.server.stall_entered);
+
+    var limited: Homeserver = .{ .sync_error = "HTTP/1.1 429 Too Many Requests\r\nRetry-After: 60\r\nContent-Length: 0\r\n\r\n" };
+    defer limited.deinit();
+    try limited.start();
+    try expectPromptStop(&limited, options(.{}, null), &limited.server.stall_entered);
+}
+
+test "a server that asks for no delay is not flooded" {
+    std.testing.log_level = .err;
+    var home: Homeserver = .{ .sync_error = "HTTP/1.1 503 Service Unavailable\r\nRetry-After: 0\r\nContent-Length: 0\r\n\r\n" };
+    defer home.deinit();
+    try home.start();
+    try expectPromptStop(&home, options(.{}, null), &home.server.stall_entered);
+    // whoami and one sync, because the first wait takes at least 250 ms.
+    try std.testing.expectEqual(2, home.server.requests.load(.acquire));
+}
+
+fn slowEcho(ctx: *bot.Context, value: bot.Message) !void {
+    ctx.userData(Transcript).entered.set(ctx.io);
+    // Long enough for the test to cancel the bot.
+    try ctx.io.sleep(.fromMilliseconds(300), .awake);
+    try ctx.reply(value.body);
+    try Transcript.message(ctx, value);
+}
+
+test "cancellation lets the active handler finish and starts no other" {
+    var home: Homeserver = .{ .stall_at_end = true, .batches = &.{ joined("s1", ""), joined("s2", text("$1", "first") ++ "," ++ text("$2", "second")) } };
+    defer home.deinit();
+    var seen: Transcript = .{};
+    defer seen.deinit();
+    try home.start();
+    try expectPromptStop(&home, options(.{ .message = slowEcho, .event = Transcript.event }, &seen), &seen.entered);
+    try std.testing.expectEqualStrings("message @alice:example.org m.text first edits=null\n", seen.lines.items);
+    try std.testing.expectEqual(1, home.sends);
+}
+
+fn replyTwice(ctx: *bot.Context, _: bot.Message) !void {
+    try ctx.reply("one");
+    try ctx.reply("two");
+}
+
+test "replies stay in the thread, repeat their transaction ID and differ from each other" {
+    const threaded = "{\"type\":\"m.room.message\",\"event_id\":\"$msg\",\"sender\":\"@alice:example.org\",\"content\":{\"msgtype\":\"m.text\",\"body\":\"x\"," ++
+        "\"m.relates_to\":{\"rel_type\":\"m.thread\",\"event_id\":\"$root\"}}}";
+    var home: Homeserver = .{
+        .batches = &.{ joined("s1", ""), joined("s2", threaded) },
+        .send_errors = &.{"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\n\r\n"},
+    };
+    defer home.deinit();
+    try runAll(&home, options(.{ .message = replyTwice }, null));
+
+    var lines = std.mem.splitScalar(u8, home.sent.items, '\n');
+    const first = lines.next().?;
+    try std.testing.expectEqualStrings(first, lines.next().?);
+    const second = lines.next().?;
+    try std.testing.expect(!std.mem.eql(u8, first[0..std.mem.findScalar(u8, first, ' ').?], second[0..std.mem.findScalar(u8, second, ' ').?]));
+    try std.testing.expectStringEndsWith(first,
+        \\"m.relates_to":{"rel_type":"m.thread","event_id":"$root","is_falling_back":false,"m.in_reply_to":{"event_id":"$msg"}}}
+    );
+}
+
+fn expectForbidden(ctx: *bot.Context, _: bot.Message) !void {
+    try std.testing.expectError(error.RequestFailed, ctx.reply("x"));
+    const failure = ctx.lastFailure().?;
+    try std.testing.expectEqual(403, failure.status.?);
+    try std.testing.expectEqualStrings("M_FORBIDDEN", failure.errcode.?);
+    try std.testing.expectEqual(7_000, failure.retry_after_ms.?);
+    try ctx.reply("y");
+    try std.testing.expectEqual(null, ctx.lastFailure());
+    ctx.userData(Transcript).entered.set(ctx.io);
+}
+
+test "a failed action exposes the Matrix error until the next one" {
+    var home: Homeserver = .{
+        .batches = &.{ joined("s1", ""), joined("s2", text("$1", "x")) },
+        .send_errors = &.{"HTTP/1.1 403 Forbidden\r\nRetry-After: 7\r\nContent-Length: 42\r\n\r\n{\"errcode\":\"M_FORBIDDEN\",\"error\":\"denied\"}"},
+    };
+    defer home.deinit();
+    var seen: Transcript = .{};
+    defer seen.deinit();
+    try runAll(&home, options(.{ .message = expectForbidden }, &seen));
+    try std.testing.expect(seen.entered.isSet());
+}
+
+fn expectEncrypted(ctx: *bot.Context, _: bot.Message) !void {
+    try std.testing.expectError(error.EncryptedRoom, ctx.reply("x"));
+    ctx.userData(Transcript).entered.set(ctx.io);
+}
+
+test "an encrypted room never receives plaintext" {
+    var home: Homeserver = .{ .encrypted = true, .batches = &.{ joined("s1", ""), joined("s2", text("$1", "x")) } };
+    defer home.deinit();
+    var seen: Transcript = .{};
+    defer seen.deinit();
+    try runAll(&home, options(.{ .message = expectEncrypted }, &seen));
+    try std.testing.expect(seen.entered.isSet());
+    try std.testing.expectEqual(0, home.sends);
+}
+
+test "the bot cleans up after every allocation failure" {
+    std.testing.log_level = .err;
+    const reaction = "{\"type\":\"m.reaction\",\"event_id\":\"$react\",\"sender\":\"@alice:example.org\",\"content\":" ++
+        "{\"m.relates_to\":{\"rel_type\":\"m.annotation\",\"event_id\":\"$msg\",\"key\":\"👍\"}}}";
+    var home: Homeserver = .{ .batches = &.{ joined("s1", create("11")), joined("s2", text("$1", "x") ++ "," ++ reaction) } };
+    defer home.deinit();
+    try home.start();
+    var seen: Transcript = .{};
+    defer seen.deinit();
+    const config = options(.{ .message = echo, .reaction_removed = Transcript.reactionRemoved }, &seen);
+    var fail_index: usize = 0;
+    while (true) : (fail_index += 1) {
+        var failing = std.testing.FailingAllocator.init(allocator, .{ .fail_index = fail_index, .resize_fail_index = 0 });
+        const result = runBot(&home, failing.allocator(), config);
+        try std.testing.expectEqual(failing.allocated_bytes, failing.freed_bytes);
+        if (!failing.has_induced_failure) {
+            try std.testing.expectError(error.Unauthorized, result);
+            break;
+        }
+        try std.testing.expectError(error.OutOfMemory, result);
+    }
+    try std.testing.expect(fail_index > 0);
+}

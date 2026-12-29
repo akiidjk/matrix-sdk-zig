@@ -1,7 +1,7 @@
 # 3. Build bots on the client SDK
 
-Accepted for design. The initial module only reserves the import. The API below
-is the target for command handling and room actions.
+Accepted for design. The module runs event handlers in memory and replies to
+events. The API below is the target for command handling and room actions.
 
 ## Public API
 

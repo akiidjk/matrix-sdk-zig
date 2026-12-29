@@ -2,11 +2,38 @@
 
 How to use each part of the SDK. For installation and a first program, see the [README](../README.md).
 
-[Examples](#examples) · [Sync](#sync) · [Storage](#storage) · [Rooms](#rooms) · [Send text](#send-text) · [Encryption](#encryption) · [Media](#media) · [Relations](#relations) · [Spaces](#spaces) · [Room directory](#room-directory) · [Profiles](#profiles) · [Devices](#devices) · [Search, push rules and calls](#search-push-rules-and-calls) · [HTTP retries](#http-retries) · [Protocol](#protocol)
+[Bots](#bots) · [Examples](#examples) · [Sync](#sync) · [Storage](#storage) · [Rooms](#rooms) · [Send text](#send-text) · [Encryption](#encryption) · [Media](#media) · [Relations](#relations) · [Spaces](#spaces) · [Room directory](#room-directory) · [Profiles](#profiles) · [Devices](#devices) · [Search, push rules and calls](#search-push-rules-and-calls) · [HTTP retries](#http-retries) · [Protocol](#protocol)
 
 ## Bots
 
-The Experimental `matrix_bot` module can be imported but has no runtime yet. [ADR 3](adr/003-bots.md) shows the proposed command API. For a working sync loop today, see [Sync](#sync).
+The Experimental `matrix_bot` module runs a bot with an access token. Its API can change in any version. This bot echoes incoming messages that pass the default filters.
+
+```zig
+const std = @import("std");
+const bot = @import("matrix_bot");
+
+pub fn run(allocator: std.mem.Allocator, io: std.Io, url: []const u8, token: []const u8) !void {
+    try bot.run(allocator, io, .{
+        .base_url = url,
+        .access_token = token,
+        .handlers = .{ .message = echo },
+    }, .{});
+}
+
+fn echo(ctx: *bot.Context, message: bot.Message) !void {
+    try ctx.reply(message.body);
+}
+```
+
+`Handlers` also has `reaction`, `reaction_removed`, `member`, `invite` and `event`, which receives timeline events that pass the filters. Reaction removals require a known room version and a cached reaction. The bot remembers up to 4096 reactions with keys up to 256 bytes each. Handlers run one at a time. If one returns an error, the bot logs its name and continues. Copy any event data you need after the handler returns. A slow handler delays the next sync and shutdown. Pass your own state as `user_data` and read it with `ctx.userData(T)`.
+
+The bot ignores its own events, notices and edits unless `own_events`, `notices` or `edits` is set. It skips messages from before it started or joined a room. It never accepts an invite by itself. To accept, call `matrix.rooms.join` with `ctx.client.http` and `ctx.client.session` in the `invite` handler.
+
+`reply` sends a notice in the thread of the event and repeats it after a transient failure. If it returns `error.RequestFailed`, `ctx.lastFailure()` holds the HTTP status and the Matrix error code. It sends nothing to an encrypted room and returns `error.EncryptedRoom`.
+
+`run` waits and tries again when the network or the server fails. It returns when the server rejects the token or refuses a request for good. To stop it, start it with `io.concurrent` and cancel the future: `run` then returns `error.Canceled`, after an active handler has finished.
+
+The last argument is reserved for the commands of [ADR 3](adr/003-bots.md), which are not implemented yet. State is kept in memory only, so events sent while the bot is stopped are lost.
 
 ## Examples
 
