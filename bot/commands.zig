@@ -306,6 +306,11 @@ fn explain(w: *std.Io.Writer, names: []const [:0]const u8, values: []const []con
 
 const Color = enum { red, green };
 
+test {
+    // Its tests share this module.
+    _ = @import("Encryption.zig");
+}
+
 test "arguments are parsed into the types of the handler" {
     const Args = struct { name: []const u8, count: i8, on: bool, color: Color, user: matrix.UserId, room: matrix.RoomId, note: ?[]const u8, more: u8 = 3 };
     const args = parse(Args, " \"Team  room\"\t-128 true green\n@Al:x.org !abc \"\"").arguments;

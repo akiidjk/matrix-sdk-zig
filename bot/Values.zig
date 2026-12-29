@@ -19,6 +19,8 @@ pub const max_key_len = 1024;
 pub const max_value_len = 1024 * 1024;
 
 pub const DataError = error{
+    /// See `EncryptionOptions.decrypted_data`. Nothing changed.
+    UnencryptedStorage,
     /// The namespace, the key or the JSON of the value is too long, or the value has no JSON form, as an
     /// infinite number. Nothing changed.
     InvalidRequest,
@@ -34,6 +36,8 @@ pub const Data = struct {
     values: *Values,
     arena: std.mem.Allocator,
     namespace: []const u8,
+    // Internal.
+    is_read_only: bool = false,
 
     /// Null if there is no such value. Fails with `UnreadableValue` if there is one that is not a `T`, and
     /// `put` or `delete` can then replace or remove it. Fields that `T` lacks are ignored, and its fields
@@ -51,6 +55,7 @@ pub const Data = struct {
     /// happens to the handler afterwards. On error the earlier value stays.
     pub fn put(self: Data, key: []const u8, value: anytype) DataError!void {
         try self.check(key);
+        if (self.is_read_only) return error.UnencryptedStorage;
         const json = try self.values.encode(self.arena, value, max_value_len);
         return self.values.write(self.arena, self.namespace, key, json);
     }
@@ -76,7 +81,10 @@ pub const Database = struct {
     delete_timer: *const fn (*anyopaque, std.mem.Allocator, TimerKind, []const u8) anyerror!void,
     put_votes: *const fn (*anyopaque, std.mem.Allocator, []const u8, []const u8, []const u8) anyerror!void,
 
-    pub const TimerKind = enum { schedule, poll };
+    claim_message: *const fn (*anyopaque, []const u8, []const u8) anyerror!bool,
+
+    /// `encrypted` holds the events that wait for a key.
+    pub const TimerKind = enum { schedule, poll, encrypted };
 
     /// Borrows `store`.
     pub fn init(comptime Store: type, store: *Store) Database {
@@ -106,6 +114,9 @@ pub const Database = struct {
             fn putVotes(erased: *anyopaque, gpa: std.mem.Allocator, poll: []const u8, user_id: []const u8, json: []const u8) anyerror!void {
                 return cast(erased).putBotVotes(gpa, poll, .{ .user_id = user_id, .json = json });
             }
+            fn claimMessage(erased: *anyopaque, message_key: []const u8, event_id: []const u8) anyerror!bool {
+                return cast(erased).claimBotMessage(message_key, event_id);
+            }
         };
         return .{
             .store = store,
@@ -115,6 +126,7 @@ pub const Database = struct {
             .put_timer = typed.putTimer,
             .delete_timer = typed.deleteTimer,
             .put_votes = typed.putVotes,
+            .claim_message = typed.claimMessage,
         };
     }
 };
@@ -140,6 +152,12 @@ pub fn saveVotes(self: *Values, poll: []const u8, user_id: []const u8, votes: an
     const json = std.json.Stringify.valueAlloc(self.allocator, votes, .{}) catch |err| return self.fail(err);
     defer self.allocator.free(json);
     database.put_votes(database.store, self.allocator, poll, user_id, json) catch |err| return self.fail(err);
+}
+
+/// Whether the message was not seen before, or only as this event. Only with a database.
+pub fn claimMessage(self: *Values, message_key: []const u8, event_id: []const u8) Failure!bool {
+    const database = self.database.?;
+    return database.claim_message(database.store, message_key, event_id) catch |err| self.fail(err);
 }
 
 pub fn encode(self: *Values, arena: std.mem.Allocator, value: anytype, max_len: usize) DataError![]const u8 {
