@@ -138,12 +138,16 @@ fn echo(ctx: *bot.Context, value: bot.Message) !void {
 }
 
 fn runBot(home: *Homeserver, gpa: std.mem.Allocator, config: bot.Options) bot.RunError!void {
+    return runTable(home, gpa, config, .{});
+}
+
+fn runTable(home: *Homeserver, gpa: std.mem.Allocator, config: bot.Options, comptime commands: anytype) bot.RunError!void {
     var buf: [64]u8 = undefined;
     var all = config;
     all.base_url = home.server.url(&buf, "") catch unreachable;
     all.access_token = "synthetic";
     all.scheme_policy = .allow_loopback_http;
-    return bot.run(gpa, io, all, .{});
+    return bot.run(gpa, io, all, commands);
 }
 
 /// `base_url` and `access_token` are set by `runBot`.
@@ -672,4 +676,126 @@ test "a different inviter ends the prior decision even when the policy refuses t
     config.invites = .{ .users = &.{"@alice:example.org"} };
     try runAll(&home, config);
     try std.testing.expectEqual(2, home.joins);
+}
+
+const Commands = struct {
+    const Color = enum { red, green };
+
+    fn ping(ctx: *bot.Context, _: struct {}) !void {
+        try Transcript.add(ctx, "ping", .{});
+        try ctx.reply("pong");
+    }
+
+    fn add(ctx: *bot.Context, args: struct { count: u8, color: Color = .red, note: ?bot.Rest = null }) !void {
+        try Transcript.add(ctx, "add {d} {t} {s}", .{ args.count, args.color, if (args.note) |note| note.text else "-" });
+    }
+
+    fn fail(_: *bot.Context, _: struct {}) !void {
+        return error.Synthetic;
+    }
+
+    const table = .{
+        .ping = .{ .run = ping, .help = "Check that the bot is alive" },
+        .add = .{ .run = add },
+        .fail = .{ .run = fail },
+    };
+};
+
+/// Runs one batch of messages against the command table with every handler for messages.
+fn expectCommands(home: *Homeserver, config: bot.Options, expected: []const u8) !void {
+    std.testing.log_level = .err;
+    defer home.deinit();
+    var seen: Transcript = .{};
+    defer seen.deinit();
+    var all = config;
+    all.user_data = &seen;
+    all.handlers = .{ .message = Transcript.message };
+    try home.start();
+    try std.testing.expectError(error.Unauthorized, runTable(home, allocator, all, Commands.table));
+    try std.testing.expectEqualStrings(expected, seen.lines.items);
+}
+
+test "commands get typed arguments, and other messages go to the message handler" {
+    var home: Homeserver = .{ .batches = &.{ joined("s1", text("$0", "!ping")), joined("s2", text("$1", "!ping") ++ "," ++
+        text("$2", "!add 7 green two  words \\\"x\\\"") ++ "," ++ text("$3", "!add 8") ++ "," ++ text("$4", "!fail") ++ "," ++
+        text("$5", "!pings") ++ "," ++ text("$6", "hello !ping") ++ "," ++ text("$7", "!") ++ "," ++ message("$8", "@alice:example.org", "m.emote", "!ping")) } };
+    try expectCommands(&home, options(.{}, null),
+        \\ping
+        \\add 7 green two  words "x"
+        \\add 8 red -
+        \\message @alice:example.org m.text !pings edits=null
+        \\message @alice:example.org m.text hello !ping edits=null
+        \\message @alice:example.org m.text ! edits=null
+        \\message @alice:example.org m.emote !ping edits=null
+        \\
+    );
+}
+
+test "a mention of the bot runs a command, with a custom prefix too" {
+    const pill = "{\"type\":\"m.room.message\",\"event_id\":\"$pill\",\"sender\":\"@alice:example.org\",\"content\":{\"msgtype\":\"m.text\",\"body\":\"Mr Bot: ping\"," ++
+        "\"format\":\"org.matrix.custom.html\",\"formatted_body\":\"<a href=\\\"https://matrix.to/#/@bot:example.org\\\">Mr Bot</a>: ping\"}}";
+    var home: Homeserver = .{ .batches = &.{ joined("s1", ""), joined("s2", pill ++ "," ++ text("$1", "@bot:example.org ping") ++ "," ++
+        text("$2", "bot, ping") ++ "," ++ text("$3", "!ping") ++ "," ++ text("$4", "@bot:example.org:8448 ping")) } };
+    var config = options(.{}, null);
+    config.prefix = "bot, ";
+    try expectCommands(&home, config,
+        \\ping
+        \\ping
+        \\ping
+        \\message @alice:example.org m.text !ping edits=null
+        \\message @alice:example.org m.text @bot:example.org:8448 ping edits=null
+        \\
+    );
+}
+
+test "a wrong argument is answered with the usage and never repeated" {
+    var home: Homeserver = .{ .batches = &.{ joined("s1", ""), joined("s2", text("$1", "!add hunter2") ++ "," ++ text("$2", "!ping hunter2")) } };
+    defer home.deinit();
+    std.testing.log_level = .err;
+    try home.start();
+    try std.testing.expectError(error.Unauthorized, runTable(&home, allocator, options(.{}, null), Commands.table));
+    try std.testing.expectEqual(2, home.sends);
+    try std.testing.expect(std.mem.find(u8, home.sent.items, "hunter2") == null);
+    try std.testing.expect(std.mem.find(u8, home.sent.items,
+        \\{"msgtype":"m.notice","body":"Argument \"count\" must be a whole number from 0 to 255.\nUsage: !add <count> [color] [note...]",
+    ) != null);
+    try std.testing.expect(std.mem.find(u8, home.sent.items, "\\nUsage: !ping\"") != null);
+}
+
+test "commands in own events, notices and edits run only on request" {
+    const edit = "{\"type\":\"m.room.message\",\"event_id\":\"$edit\",\"sender\":\"@alice:example.org\",\"content\":{\"msgtype\":\"m.text\",\"body\":\"* !add 3\"," ++
+        "\"m.new_content\":{\"msgtype\":\"m.text\",\"body\":\"!add 3\"},\"m.relates_to\":{\"rel_type\":\"m.replace\",\"event_id\":\"$typo\"}}}";
+    const batches: []const []const u8 = &.{ joined("s1", ""), joined("s2", message("$own", "@bot:example.org", "m.text", "!add 1") ++ "," ++
+        message("$notice", "@alice:example.org", "m.notice", "!add 2") ++ "," ++ edit) };
+    var skipped: Homeserver = .{ .batches = batches };
+    try expectCommands(&skipped, options(.{}, null), "");
+    var config = options(.{}, null);
+    config.own_events = true;
+    config.notices = true;
+    config.edits = true;
+    var requested: Homeserver = .{ .batches = batches };
+    try expectCommands(&requested, config, "add 1 red -\nadd 2 red -\nadd 3 red -\n");
+}
+
+test "a plaintext command in a room known to be encrypted does not run" {
+    const encryption = "{\"type\":\"m.room.encryption\",\"event_id\":\"$enc\",\"sender\":\"@alice:example.org\",\"state_key\":\"\",\"content\":{\"algorithm\":\"m.megolm.v1.aes-sha2\"}}";
+    var home: Homeserver = .{ .batches = &.{ joined("s1", encryption), joined("s2", text("$1", "!ping") ++ "," ++ text("$2", "!add x")) } };
+    try expectCommands(&home, options(.{}, null),
+        \\message @alice:example.org m.text !ping edits=null
+        \\message @alice:example.org m.text !add x edits=null
+        \\
+    );
+}
+
+test "an empty or invalid command prefix is refused before any request" {
+    std.testing.log_level = .err;
+    var home: Homeserver = .{};
+    defer home.deinit();
+    try home.start();
+    for ([_][]const u8{ "", "\xff" }) |prefix| {
+        var config = options(.{}, null);
+        config.prefix = prefix;
+        try std.testing.expectError(error.InvalidPrefix, runBot(&home, allocator, config));
+    }
+    try std.testing.expectEqual(0, home.server.requests.load(.acquire));
 }

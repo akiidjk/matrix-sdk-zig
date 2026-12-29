@@ -41,12 +41,28 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(&run_unit.step);
     b.step("test-unit", "Run SDK unit tests").dependOn(&run_unit.step);
     const fuzz_filter = b.option([]const u8, "fuzz-filter", "Mutate only the fuzz test matching this name");
-    const fuzz = b.addTest(.{
-        .root_module = matrix,
-        .use_llvm = true,
-        .filters = if (fuzz_filter) |name| b.dupeStrings(&.{name}) else &.{},
+    const fuzz_step = b.step("fuzz", "Exercise parser corpus (use --fuzz=10000 to mutate)");
+    // Zig requires distinct files for the matrix and command test modules.
+    const fuzz_helper = b.createModule(.{ .root_source_file = b.addWriteFiles().addCopyFile(b.path("src/fuzz_input.zig"), "fuzz_input.zig") });
+    const command_tests = b.createModule(.{
+        .root_source_file = b.path("bot/commands.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{ .{ .name = "matrix", .module = matrix }, .{ .name = "fuzz", .module = fuzz_helper } },
     });
-    b.step("fuzz", "Exercise parser corpus (use --fuzz=10000 to mutate)").dependOn(&b.addRunArtifact(fuzz).step);
+    for ([_]*std.Build.Module{ matrix, command_tests }) |module| {
+        const fuzz = b.addTest(.{
+            .root_module = module,
+            .use_llvm = true,
+            .filters = if (fuzz_filter) |name| b.dupeStrings(&.{name}) else &.{},
+        });
+        fuzz_step.dependOn(&b.addRunArtifact(fuzz).step);
+    }
+    const command_unit = b.addTest(.{ .use_llvm = use_llvm, .root_module = command_tests });
+    check.dependOn(&command_unit.step);
+    const run_command_unit = b.addRunArtifact(command_unit);
+    test_step.dependOn(&run_command_unit.step);
+    b.step("test-bot-commands", "Run tests of the bot command parser").dependOn(&run_command_unit.step);
     const tests = b.addTest(.{ .use_llvm = use_llvm, .root_module = consumer });
     check.dependOn(&tests.step);
     test_step.dependOn(&b.addRunArtifact(tests).step);
