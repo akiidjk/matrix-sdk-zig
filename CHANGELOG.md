@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## [v1.5.0] - 2026-12-29
+
 Additions:
 
 - Add the Experimental `matrix_bot` module. `run` takes an access token and calls handlers for messages, reactions, removed reactions, member changes, invites and any other event, and `Context.reply` answers with a notice. It keeps its state in memory.
