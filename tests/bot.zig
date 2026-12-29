@@ -2412,7 +2412,7 @@ test "cancellation at the end of a poll still delivers its result" {
     var seen: Transcript = .{};
     defer seen.deinit();
     try home.start();
-    try expectPromptStop(&home, options(.{
+    const stopped = expectPromptStop(&home, options(.{
         .message = askLunch,
         .poll_ended = struct {
             fn run(ctx: *bot.Context, result: bot.PollResult) !void {
@@ -2423,20 +2423,28 @@ test "cancellation at the end of a poll still delivers its result" {
                     defer _ = ctx.io.swapCancelProtection(protection);
                     try std.testing.expectEqual(.blocked, protection);
                     ctx.userData(Transcript).entered.set(ctx.io);
-                    // A single nanosleep can miss the interrupt on macOS.
+                    // Stay out of OS sleeps so cancellation is observed at a known point.
                     const start = std.Io.Clock.awake.now(ctx.io);
                     while (start.durationTo(std.Io.Clock.awake.now(ctx.io)).toMilliseconds() < 4_000) {
                         ctx.io.checkCancel() catch break;
-                        ctx.io.sleep(.fromMilliseconds(10), .awake) catch break;
+                        std.Thread.yield() catch {};
                     } else return error.MissedCancellation;
                     ctx.io.recancel();
                 }
                 try announceResult(ctx, result);
+                // The protected sends must leave the stop request pending for the loop.
+                const previous = ctx.io.swapCancelProtection(.unblocked);
+                defer _ = ctx.io.swapCancelProtection(previous);
+                try std.testing.expectEqual(.blocked, previous);
+                try std.testing.expectError(error.Canceled, ctx.io.checkCancel());
+                ctx.io.recancel();
+                try Transcript.add(ctx, "pending", .{});
             }
         }.run,
     }, &seen), &seen.entered);
-    try std.testing.expectEqualStrings("$first Lunch? voters=0 closed=true\np=0\ns=0\n", seen.lines.items);
+    try std.testing.expectEqualStrings("$first Lunch? voters=0 closed=true\np=0\ns=0\npending\n", seen.lines.items);
     try std.testing.expectEqual(4, home.sends);
+    try stopped;
 }
 
 test "polls and menus clean up after every allocation failure" {
