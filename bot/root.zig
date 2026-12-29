@@ -2,6 +2,7 @@
 const std = @import("std");
 const matrix = @import("matrix");
 const command_line = @import("commands.zig");
+const OpenPoll = @import("OpenPoll.zig");
 const Member = matrix.community_events.Member;
 const log = std.log.scoped(.matrix_bot);
 
@@ -70,7 +71,10 @@ pub const InvitePolicy = union(enum) {
 pub const Handlers = struct {
     /// Not called for a message that runs a command, or that gets a usage error in reply.
     message: ?*const fn (*Context, Message) anyerror!void = null,
+    /// Not called for a choice that goes to `choice`.
     reaction: ?*const fn (*Context, Reaction) anyerror!void = null,
+    /// `Context.sender` chose from a menu of `Context.offerChoices`, which is closed now.
+    choice: ?*const fn (*Context, Choice) anyerror!void = null,
     /// `Context.sender` removed the reaction. Only for reactions that this run received: the latest
     /// `max_known_reactions`, with keys of at most `max_reaction_key_len` bytes.
     reaction_removed: ?*const fn (*Context, Reaction) anyerror!void = null,
@@ -81,12 +85,22 @@ pub const Handlers = struct {
     /// join if `Options.invites` allows it. Join only what `InvitePolicy.allows` refuses, or the bot
     /// joins twice.
     invite: ?*const fn (*Context, Member) anyerror!void = null,
+    /// A poll of `Context.startPoll` reached its deadline. `Context.event` is the start of the poll, and the
+    /// bot is the sender, so `Context.reply` answers the poll.
+    poll_ended: ?*const fn (*Context, PollResult) anyerror!void = null,
     /// Every timeline event, after its specific handler. Includes `m.room.encrypted` events.
     event: ?*const fn (*Context, matrix.Event) anyerror!void = null,
 };
 
 pub const max_known_reactions = 4096;
 pub const max_reaction_key_len = 256;
+/// How many polls can be open at once.
+pub const max_open_polls = 256;
+/// How many choice menus can be open at once.
+pub const max_open_menus = 1024;
+pub const max_choices = 20;
+/// Votes of further users in one poll are ignored, with a warning in the log.
+pub const max_poll_voters = OpenPoll.max_voters;
 
 /// An `m.room.message` event. Valid until the handler returns.
 pub const Message = struct {
@@ -105,6 +119,38 @@ pub const Reaction = struct {
     key: []const u8,
     /// Who reacted.
     sender: []const u8,
+};
+
+/// Valid until the handler returns.
+pub const Choice = struct {
+    /// The event with the menu.
+    target: []const u8,
+    key: []const u8,
+    /// The place of `key` in `Choices.keys`.
+    index: usize,
+};
+
+/// Slices are borrowed for the duration of the call.
+pub const Choices = struct {
+    /// Usually emojis, all different, at most `max_choices` of up to `max_reaction_key_len` bytes.
+    keys: []const []const u8,
+    /// The only user who can choose. Null lets everyone in the room choose, and the first one decides.
+    user: ?[]const u8 = null,
+    /// Positive. The menu then closes without a call.
+    duration_ms: u64,
+};
+
+/// Valid until the handler returns.
+pub const PollResult = struct {
+    question: []const u8,
+    /// All answers with their votes, in the order given to `Context.startPoll`.
+    answers: []const matrix.polls.Answer,
+    /// The answers with the most votes: several in a tie, none without votes.
+    winners: []const matrix.polls.Answer,
+    /// Users whose vote counts.
+    voters: usize,
+    /// False if the bot could not send the end of the poll. Clients then show it as open.
+    is_closed: bool,
 };
 
 /// Null fields are unknown. A failure without a status got no usable HTTP response.
@@ -192,6 +238,11 @@ pub const MoveError = ActionError || error{
     NotASpace,
     /// The room is in the new Space, and perhaps still in the old one. See `Context.lastFailure`.
     PartialMove,
+};
+
+pub const OpenError = ActionError || error{
+    /// The bot has too many open polls or choice menus. Nothing was sent.
+    TooManyOpen,
 };
 
 /// Everything reached through it, except `client` and `user_data`, is valid until the handler returns.
@@ -284,6 +335,57 @@ pub const Context = struct {
         self.begin();
         const content = matrix.relations.editContentAlloc(self.allocator, .{ .event_id = event_id, .previous_mentions = message.mentions }, message);
         return self.deliver(room_id, "m.room.message", content catch |err| return invalid(err));
+    }
+
+    /// Starts a poll in a joined room and ends it after `duration_ms`, which must be positive. The bot then
+    /// sends the result to the room and calls `Handlers.poll_ended`. `lastEventId` identifies the poll.
+    ///
+    /// Only this run knows the poll. If the bot stops before the deadline, with a database too, the poll
+    /// stays open and the handler is never called.
+    pub fn startPoll(self: *Context, room_id: []const u8, start: matrix.polls.Start, duration_ms: u64) OpenError!void {
+        self.begin();
+        if (duration_ms == 0) return error.InvalidRequest;
+        const content = matrix.polls.startContentAlloc(self.allocator, start) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.InvalidPoll => return error.InvalidRequest,
+        };
+        if (self.bot.polls.items.len == max_open_polls) return error.TooManyOpen;
+        try self.bot.polls.ensureUnusedCapacity(self.bot.allocator, 1);
+        try self.deliver(room_id, matrix.polls.eventType(.start, start.format), content);
+        self.bot.polls.appendAssumeCapacity(try .init(
+            self.bot.allocator,
+            room_id,
+            self.sent_event_id.?,
+            self.client.session.user_id,
+            start.format,
+            content,
+            duration_ms,
+            self.bot.deadlineAfter(duration_ms),
+        ));
+    }
+
+    /// Adds a reaction for each key to an event in a joined room, and passes the first choice of a user to
+    /// `Handlers.choice`. Reactions with other keys, from other users or after that are ordinary ones.
+    ///
+    /// Sends one request per key. After an error no menu is open, but the reactions sent before stay. As
+    /// with `startPoll`, only this run knows the menu.
+    pub fn offerChoices(self: *Context, room_id: []const u8, event_id: []const u8, choices: Choices) OpenError!void {
+        self.begin();
+        if (choices.keys.len == 0 or choices.keys.len > max_choices or choices.duration_ms == 0) return error.InvalidRequest;
+        if (choices.user) |user| _ = matrix.UserId.parseHistorical(user) catch return error.InvalidRequest;
+        var contents: [max_choices][]const u8 = undefined;
+        for (choices.keys, contents[0..choices.keys.len], 0..) |key, *content, index| {
+            if (key.len == 0 or key.len > max_reaction_key_len) return error.InvalidRequest;
+            for (choices.keys[0..index]) |other| if (std.mem.eql(u8, key, other)) return error.InvalidRequest;
+            content.* = matrix.relations.reactionContentAlloc(self.allocator, event_id, key) catch |err| return invalid(err);
+        }
+        if (self.bot.menus.items.len == max_open_menus) return error.TooManyOpen;
+        try self.bot.menus.ensureUnusedCapacity(self.bot.allocator, 1);
+        var menu: Bot.Menu = try .init(self.bot.allocator, room_id, event_id, choices);
+        errdefer menu.arena.deinit();
+        for (contents[0..choices.keys.len]) |content| try self.deliver(room_id, "m.reaction", content);
+        menu.deadline = self.bot.deadlineAfter(choices.duration_ms);
+        self.bot.menus.appendAssumeCapacity(menu);
     }
 
     /// Removes the content of an event. Matrix never encrypts redactions, so this works in encrypted rooms too.
@@ -848,10 +950,13 @@ fn runAny(allocator: std.mem.Allocator, io: std.Io, options: Options, comptime c
     var resumed = true;
     var failures: u8 = 0;
     while (true) {
+        // A protected handler may have finished with cancellation pending.
+        try io.checkCancel();
         const first = client.store.next_batch == null;
+        const asked_at = Bot.clock.now(io);
         var outcome = try client.next(.{
             // Waiting invites should not wait for the next event too.
-            .timeout_ms = if (resumed) 0 else 30_000,
+            .timeout_ms = if (resumed) 0 else bot.pollTimeoutMs(asked_at),
             .filter = "{\"room\":{\"state\":{\"lazy_load_members\":true}}}",
             // The first sync of a large account is slow.
             .timeout = if (first) .{ .duration = .{ .raw = .fromSeconds(10 * 60), .clock = .awake } } else null,
@@ -878,6 +983,7 @@ fn runAny(allocator: std.mem.Allocator, io: std.Io, options: Options, comptime c
                     if (first) db.startBot() catch |err| return storageError(err);
                     try bot.drain(&db, resumed, true);
                 } else for (update.changes.rooms) |room| try bot.handleRoom(room, first);
+                try bot.closeDue(asked_at);
             },
         }
     }
@@ -991,9 +1097,16 @@ const Bot = struct {
     settled: std.array_hash_map.String([]const u8) = .empty,
     /// Rooms that the server named after it created them and that no sync has listed yet.
     created: std.ArrayList(CreatedRoom) = .empty,
+    /// Polls that wait for their deadline.
+    polls: std.ArrayList(OpenPoll) = .empty,
+    menus: std.ArrayList(Menu) = .empty,
     warned_encrypted: bool = false,
+    warned_voters: bool = false,
     /// `handleEvent` was canceled when only the `event` handler was left.
     canceled_partial: bool = false,
+
+    /// For deadlines. Goes on while the system sleeps.
+    const clock: std.Io.Clock = .boot;
 
     const CreatedRoom = struct {
         len: u8,
@@ -1017,12 +1130,205 @@ const Bot = struct {
         value: Reaction,
     };
 
+    const Menu = struct {
+        arena: std.heap.ArenaAllocator,
+        room_id: []const u8,
+        target: []const u8,
+        keys: []const []const u8,
+        user: ?[]const u8,
+        duration_ms: u64,
+        /// Set once all reactions are sent.
+        deadline: std.Io.Timestamp = undefined,
+        /// When the server of the bot received the last of them. Null until a sync brings one.
+        started_ms: ?i64 = null,
+
+        fn init(allocator: std.mem.Allocator, room_id: []const u8, target: []const u8, choices: Choices) error{OutOfMemory}!Menu {
+            var arena: std.heap.ArenaAllocator = .init(allocator);
+            errdefer arena.deinit();
+            const a = arena.allocator();
+            const keys = try a.alloc([]const u8, choices.keys.len);
+            for (choices.keys, keys) |key, *copy| copy.* = try a.dupe(u8, key);
+            const room = try a.dupe(u8, room_id);
+            const event = try a.dupe(u8, target);
+            const user = if (choices.user) |user| try a.dupe(u8, user) else null;
+            return .{ .arena = arena, .room_id = room, .target = event, .keys = keys, .user = user, .duration_ms = choices.duration_ms };
+        }
+
+        fn isOn(self: *const Menu, room_id: []const u8, event_id: []const u8) bool {
+            return std.mem.eql(u8, self.room_id, room_id) and std.mem.eql(u8, self.target, event_id);
+        }
+    };
+
     fn deinit(self: *Bot) void {
         for (self.reactions.items) |*known| known.arena.deinit();
         self.reactions.deinit(self.allocator);
         for (self.settled.values()) |entry| self.allocator.free(entry);
         self.settled.deinit(self.allocator);
         self.created.deinit(self.allocator);
+        for (self.polls.items) |*poll| poll.deinit();
+        self.polls.deinit(self.allocator);
+        for (self.menus.items) |*menu| menu.arena.deinit();
+        self.menus.deinit(self.allocator);
+    }
+
+    fn deadlineAfter(self: *const Bot, duration_ms: u64) std.Io.Timestamp {
+        return .{ .nanoseconds = clock.now(self.io).nanoseconds +| @as(i96, duration_ms) * std.time.ns_per_ms };
+    }
+
+    /// How long a sync may wait for events, so that it ends by the next deadline.
+    fn pollTimeoutMs(self: *const Bot, now: std.Io.Timestamp) u32 {
+        var wait_ns: i96 = 30 * std.time.ns_per_s;
+        for (self.polls.items) |poll| wait_ns = @min(wait_ns, poll.deadline.nanoseconds - now.nanoseconds);
+        for (self.menus.items) |menu| wait_ns = @min(wait_ns, menu.deadline.nanoseconds - now.nanoseconds);
+        return @intCast(@divFloor(@max(0, wait_ns) + std.time.ns_per_ms - 1, std.time.ns_per_ms));
+    }
+
+    /// Ends what was due at `asked_at`, when the bot requested the last sync. That sync has thus brought
+    /// everything that reached the server in time, even if a slow handler delayed the bot.
+    fn closeDue(self: *Bot, asked_at: std.Io.Timestamp) RunError!void {
+        var index: usize = self.menus.items.len;
+        while (index != 0) {
+            index -= 1;
+            if (self.menus.items[index].deadline.nanoseconds <= asked_at.nanoseconds) self.closeMenu(index);
+        }
+        while (index < self.polls.items.len) {
+            if (self.polls.items[index].deadline.nanoseconds > asked_at.nanoseconds) {
+                index += 1;
+                continue;
+            }
+            try self.io.checkCancel();
+            // The handler can start another poll, which goes to the end of the list.
+            var poll = self.polls.orderedRemove(index);
+            defer poll.deinit();
+            try self.closePoll(&poll);
+        }
+    }
+
+    fn closePoll(self: *Bot, poll: *const OpenPoll) RunError!void {
+        var arena: std.heap.ArenaAllocator = .init(self.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        const counted = try poll.count(a) orelse return;
+        var most: usize = 1;
+        for (counted.answers()) |entry| most = @max(most, entry.votes);
+        var winners: std.ArrayList(matrix.polls.Answer) = .empty;
+        for (counted.answers()) |entry| if (entry.votes == most) try winners.append(a, entry);
+        const content = matrix.polls.endContentAlloc(a, .{
+            .event_id = poll.id(),
+            .text = try matrix.polls.closingTextAlloc(a, &counted),
+            .results = counted.answers(),
+            .format = poll.format,
+        }) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.InvalidPoll => unreachable, // `startPoll` checked it.
+        };
+
+        var ctx: Context = .{
+            .bot = self,
+            .allocator = a,
+            .io = self.io,
+            .client = self.client,
+            .room_id = poll.room_id,
+            .sender = self.client.session.user_id,
+            .event_id = poll.id(),
+            .event = poll.start,
+            .user_data = self.options.user_data,
+            .prefix = self.options.prefix,
+            .relation = .none,
+            // The handlers of the start event, which `Options.own_events` allows, must not share these IDs.
+            .actions = 4 << 32,
+        };
+        // A cancellation takes effect after both, so that no ended poll loses its result.
+        self.call(&ctx, "poll end", @as(?*const fn (*Context, End) anyerror!void, End.send), End{ .event_type = matrix.polls.eventType(.end, poll.format), .content = content });
+        self.call(&ctx, "poll_ended", self.options.handlers.poll_ended, PollResult{
+            .question = counted.question,
+            .answers = counted.answers(),
+            .winners = winners.items,
+            .voters = counted.voters,
+            .is_closed = ctx.sent_event_id != null,
+        });
+        try self.io.checkCancel();
+    }
+
+    const End = struct {
+        event_type: []const u8,
+        content: []const u8,
+
+        fn send(ctx: *Context, end: End) !void {
+            try ctx.deliver(ctx.room_id, end.event_type, end.content);
+        }
+    };
+
+    /// Notes what a timeline event means for the open polls, whether or not a handler gets it.
+    fn observe(self: *Bot, room_id: []const u8, event: matrix.Event) error{OutOfMemory}!void {
+        if (self.polls.items.len == 0 and self.menus.items.len == 0) return;
+        const event_id = (event.event_id orelse return).bytes;
+        const sender = (event.sender orelse return).bytes;
+        if (std.mem.eql(u8, event.event_type, "m.room.redaction")) {
+            const target = try self.redactedEvent(room_id, event) orelse return;
+            var position = self.menus.items.len;
+            while (position != 0) {
+                position -= 1;
+                if (self.menus.items[position].isOn(room_id, target)) self.closeMenu(position);
+            }
+            for (self.polls.items, 0..) |*poll, index| {
+                if (!std.mem.eql(u8, poll.room_id, room_id)) continue;
+                if (std.mem.eql(u8, poll.id(), target)) {
+                    var redacted = self.polls.orderedRemove(index);
+                    redacted.deinit();
+                    return;
+                }
+                poll.redact(target);
+            }
+            return;
+        }
+        const sent_ms = timestamp(event) orelse return;
+        if (self.isOwn(sender)) {
+            const relation = matrix.relations.decode(event.raw);
+            if (relation == .reaction) for (self.menus.items) |*menu| {
+                if (!menu.isOn(room_id, relation.reaction.target)) continue;
+                for (menu.keys) |key| if (std.mem.eql(u8, key, relation.reaction.key)) {
+                    menu.started_ms = @max(sent_ms, menu.started_ms orelse sent_ms);
+                    break;
+                };
+            };
+        }
+        for (self.polls.items) |*poll| {
+            if (!std.mem.eql(u8, poll.room_id, room_id)) continue;
+            if (self.isOwn(sender) and std.mem.eql(u8, poll.id(), event_id)) {
+                poll.started_ms = sent_ms;
+            } else if (poll.isVote(event) and !self.isEncrypted(room_id) and !try poll.add(event, sent_ms) and !self.warned_voters) {
+                self.warned_voters = true;
+                log.warn("ignored votes because a poll has more than {d} voters", .{OpenPoll.max_voters});
+            }
+        }
+    }
+
+    fn closeMenu(self: *Bot, position: usize) void {
+        var menu = self.menus.orderedRemove(position);
+        menu.arena.deinit();
+    }
+
+    /// Closes the menu that offers the reaction to its sender, and returns the place of the key in it.
+    fn takeChoice(self: *Bot, room_id: []const u8, reaction: Reaction, sent_ms: ?i64) ?usize {
+        // Not the reactions that make the menu, which `Options.own_events` lets through.
+        if (self.isOwn(reaction.sender) or self.options.handlers.choice == null or self.isEncrypted(room_id)) return null;
+        for (self.menus.items, 0..) |*menu, position| {
+            if (!menu.isOn(room_id, reaction.target)) continue;
+            if (menu.user) |user| if (!std.mem.eql(u8, user, reaction.sender)) continue;
+            if (menu.started_ms) |started_ms| if (sent_ms) |ms| if (ms -| started_ms > menu.duration_ms) continue;
+            for (menu.keys, 0..) |key, index| if (std.mem.eql(u8, key, reaction.key)) {
+                self.closeMenu(position);
+                return index;
+            };
+        }
+        return null;
+    }
+
+    /// Plaintext in such a room proves no sender, because anyone between the sender and the bot can write it.
+    fn isEncrypted(self: *const Bot, room_id: []const u8) bool {
+        const room = self.client.store.room(room_id) orelse return false;
+        return room.stateEvent("m.room.encryption", "") != null;
     }
 
     fn isCreated(self: *const Bot, room_id: []const u8) bool {
@@ -1085,6 +1391,8 @@ const Bot = struct {
                     const recovered = resumed or gap_room == it.room.key;
                     if (recovered and try self.isTooOld(arena.allocator(), it.event) orelse true) {
                         too_old += 1;
+                        // Not for a vote, as long as the poll is open.
+                        if (self.polls.items.len != 0) if (try decodeEvent(arena.allocator(), it.event)) |event| try self.observe(it.room.id, event);
                     } else self.handleEvent(it.room.id, it.event, .timeline, it.partial) catch |err| {
                         if (self.canceled_partial) db.markBotPartial(item) catch |failure| return storageError(failure);
                         return err;
@@ -1169,9 +1477,7 @@ const Bot = struct {
             error.OutOfMemory => return error.OutOfMemory,
             error.InvalidEvent => return null,
         };
-        const sent = field(decoded.value.raw, "origin_server_ts") orelse return null;
-        if (sent != .number_string) return null; // How `decode` returns numbers.
-        const sent_ms = std.fmt.parseInt(i64, sent.number_string, 10) catch return null;
+        const sent_ms = timestamp(decoded.value) orelse return null;
         const age = std.Io.Clock.real.now(self.io).toMilliseconds() -| sent_ms;
         return age > 0 and @as(u64, @intCast(age)) > limit;
     }
@@ -1213,6 +1519,7 @@ const Bot = struct {
         };
         const event = decoded.value;
         const sender = (event.sender orelse return).bytes;
+        if (source == .timeline) try self.observe(room_id, event);
         if (!self.options.own_events and self.isOwn(sender)) return;
         var ctx: Context = .{
             .bot = self,
@@ -1256,7 +1563,11 @@ const Bot = struct {
         } else if (ctx.relation == .reaction) {
             const reaction: Reaction = .{ .target = ctx.relation.reaction.target, .key = ctx.relation.reaction.key, .sender = sender };
             if (handlers.reaction_removed != null) try self.remember(room_id, ctx.event_id.?, reaction);
-            self.call(&ctx, "reaction", handlers.reaction, reaction);
+            if (self.takeChoice(room_id, reaction, timestamp(event))) |index| {
+                // After a restart the event goes to `reaction`, which must not reuse these transaction IDs.
+                ctx.actions = 3 << 32;
+                self.call(&ctx, "choice", handlers.choice, Choice{ .target = reaction.target, .key = reaction.key, .index = index });
+            } else self.call(&ctx, "reaction", handlers.reaction, reaction);
         } else if (std.mem.eql(u8, event.event_type, "m.room.redaction")) {
             if (try self.forget(room_id, event)) |found| {
                 var known = found;
@@ -1381,14 +1692,19 @@ const Bot = struct {
     /// Returns the reaction that `redaction` removes, if it is known. The caller owns it.
     fn forget(self: *Bot, room_id: []const u8, redaction: matrix.Event) error{OutOfMemory}!?KnownReaction {
         if (self.reactions.items.len == 0) return null;
-        // Version 11 moved it. The homeserver authorizes only the one that the version defines, so the
-        // other can name any event.
-        const inside = try self.redactsInContent(room_id) orelse return null;
-        const target = string(field(if (inside) field(redaction.raw, "content") else redaction.raw, "redacts")) orelse return null;
+        const target = try self.redactedEvent(room_id, redaction) orelse return null;
         for (self.reactions.items, 0..) |known, index| {
             if (std.mem.eql(u8, known.event_id, target) and std.mem.eql(u8, known.room_id, room_id)) return self.reactions.orderedRemove(index);
         }
         return null;
+    }
+
+    /// The event ID that an `m.room.redaction` names. Null if the room version is unknown.
+    fn redactedEvent(self: *Bot, room_id: []const u8, redaction: matrix.Event) error{OutOfMemory}!?[]const u8 {
+        // Version 11 moved it. The homeserver authorizes only the one that the version defines, so the
+        // other can name any event.
+        const inside = try self.redactsInContent(room_id) orelse return null;
+        return string(field(if (inside) field(redaction.raw, "content") else redaction.raw, "redacts"));
     }
 
     fn redactsInContent(self: *Bot, room_id: []const u8) error{OutOfMemory}!?bool {
@@ -1597,6 +1913,13 @@ fn Router(comptime commands: anytype) type {
             return std.mem.concat(ctx.allocator, u8, &.{ "Commands you can use:", out.written() });
         }
     };
+}
+
+/// When the server of the sender says that it was sent.
+fn timestamp(event: matrix.Event) ?i64 {
+    const sent = field(event.raw, "origin_server_ts") orelse return null;
+    if (sent != .number_string) return null; // How `RawEvent.decode` returns numbers.
+    return std.fmt.parseInt(i64, sent.number_string, 10) catch null;
 }
 
 fn isNotice(msgtype: []const u8) bool {

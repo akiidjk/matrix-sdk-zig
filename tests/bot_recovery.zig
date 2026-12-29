@@ -890,3 +890,43 @@ test "a command canceled during its permission check runs in full after a restar
     try std.testing.expectError(error.Unauthorized, runRestricted(&restarted, &database, &seen, setup));
     try std.testing.expectEqualStrings("ran m.room.message ", seen.lines.items);
 }
+
+/// Opens a poll of 200 ms, which the server names `$sent`, or for `wait` blocks the bot until it is over.
+fn pollOrWait(ctx: *bot.Context, value: bot.Message) !void {
+    if (std.mem.eql(u8, value.body, "wait")) return ctx.io.sleep(.fromMilliseconds(300), .awake);
+    try ctx.startPoll(ctx.room_id, .{ .question = "Lunch?", .answers = &.{ .{ .id = "p", .text = "Pizza" }, .{ .id = "s", .text = "Soup" } } }, 200);
+    try Transcript.message(ctx, value);
+}
+
+fn noteResult(ctx: *bot.Context, result: bot.PollResult) !void {
+    try ctx.userData(Transcript).lines.print(allocator, "result {d} ", .{result.voters});
+}
+
+const polling: Setup = .{ .handlers = .{ .message = pollOrWait, .poll_ended = noteResult } };
+
+test "votes over the age limit still count in an open poll" {
+    var database = Database.init();
+    defer database.tmp.cleanup();
+    const old_vote = "{\"type\":\"org.matrix.msc3381.poll.response\",\"event_id\":\"$v\",\"sender\":\"@alice:example.org\",\"origin_server_ts\":1000,\"content\":" ++
+        "{\"m.relates_to\":{\"rel_type\":\"m.reference\",\"event_id\":\"$sent\"},\"org.matrix.msc3381.poll.response\":{\"answers\":[\"p\"]}}}";
+    var home: Homeserver = .{
+        .batches = &.{ start, joined("s2", events(text("a", .fresh))), joined("s3", limited("p", old_vote ++ "," ++ text("wait", .fresh))), joined("s4", events("")) },
+        .pages = &.{page("p", null, "")},
+    };
+    try expectRun(&home, &database, polling, error.Unauthorized, "a result 1 ");
+}
+
+test "a poll that is open at a restart is not ended and has no result" {
+    var database = Database.init();
+    defer database.tmp.cleanup();
+    var first: Homeserver = .{ .batches = &.{ start, joined("s2", events(text("a", .fresh))) } };
+    try expectRun(&first, &database, polling, error.Unauthorized, "a ");
+    var second: Homeserver = .{ .batches = &.{ "", "", joined("s3", events(text("wait", .fresh))), joined("s4", events("")) } };
+    try second.start();
+    defer second.deinit();
+    var seen: Transcript = .{};
+    defer seen.deinit();
+    try std.testing.expectError(error.Unauthorized, runBot(&second, &database, &seen, polling));
+    try std.testing.expectEqualStrings("", seen.lines.items);
+    try std.testing.expectEqualStrings("sync 2\nsync 3\nsync 4\n", second.log.items);
+}
