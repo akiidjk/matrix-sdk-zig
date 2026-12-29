@@ -29,7 +29,7 @@ fn echo(ctx: *bot.Context, message: bot.Message) !void {
 
 The bot ignores its own events, notices and edits unless `own_events`, `notices` or `edits` is set. It skips messages from before it started or joined a room. By default it accepts no [invite](#bot-invites).
 
-`reply` sends a notice in the thread of the event and repeats it after a transient failure. If it returns `error.RequestFailed`, `ctx.lastFailure()` holds the HTTP status and the Matrix error code. It sends nothing to an encrypted room and returns `error.EncryptedRoom`.
+`reply` sends a notice in the thread of the event. See [Bot actions](#bot-actions) for the others.
 
 `run` waits and tries again when the network or the server fails. It returns when the server rejects the token or refuses a request for good. To stop it, start it with `io.concurrent` and cancel the future: `run` then returns `error.Canceled`, after an active handler has finished.
 
@@ -49,13 +49,52 @@ try bot.runWithStore(allocator, io, .{
 - The first run skips the history, like `run`. Later runs resume from the last saved sync, handle what is left of it and then continue.
 - When the server leaves events out of a sync, the bot fetches them and handles them in order before the newer ones. It goes back at most to its own join.
 - Recovered events older than `max_recovered_age_ms` are skipped, 5 minutes by default, so that the bot does not answer old commands. This applies to what a run finds in the database, to the first sync after a start or a failed request, and to rooms with missing events. Other live events have no age limit. The time comes from the server of the sender and can be wrong. Null recovers everything.
-- The bot records completion after the handlers return, even if a handler returned an error. A crash before that write can repeat the event, including handlers that already returned (at-least-once delivery within the age limit). A repeated `reply` reuses its transaction ID when the handler sends the same actions in the same order. Make other effects safe to repeat.
+- The bot records completion after the handlers return, even if a handler returned an error. A crash before that write can repeat the event, including handlers that already returned (at-least-once delivery within the age limit). A repeated [action](#bot-actions) reuses its transaction ID when the handler takes the same actions in the same order. Make other effects safe to repeat.
 - The bot logs a warning and skips a gap if the server refuses access, omits the pagination token, stops making progress or repeatedly returns invalid responses or server errors. Rate limits and network outages can delay recovery for longer.
 - `reaction_removed` still knows only the reactions of the current run.
 
 If the database fails, `runWithStore` returns `error.StorageFailed` and the log has the reason. The next start continues from the last saved state. A database belongs to one user and device, so a new login needs a new file or the same device ID. Only one bot may use it at a time.
 
 The database is **not encrypted**. It contains the messages of all unencrypted rooms of the bot and is never pruned. It never contains the access token. Keep it in a directory that only the user of the bot can access, on an encrypted disk if needed.
+
+### Bot actions
+
+A handler or command answers and changes rooms with the functions of its `Context`:
+
+```zig
+fn deploy(ctx: *bot.Context, _: struct {}) !void {
+    try ctx.reply("Deploying...");
+    const progress = ctx.lastEventId().?;
+    // ...
+    try ctx.edit(ctx.room_id, progress, .{ .msgtype = .notice, .body = "Deployed." });
+    try ctx.send("!news:example.org", .{ .body = "A new version is out." });
+    try ctx.react("✅");
+}
+
+fn chart(ctx: *bot.Context, _: struct {}) !void {
+    const source = try ctx.upload(ctx.room_id, png, .{ .content_type = "image/png" });
+    try ctx.sendMedia(ctx.room_id, .{ .msgtype = .image, .body = "chart.png", .source = source });
+}
+```
+
+| Action | Effect |
+| --- | --- |
+| `reply(body)` | Answers with a notice that mentions the sender, in the thread of the event |
+| `react(key)` | Reacts to the event |
+| `send(room_id, message)` | Sends an `m.text`, or another `msgtype`, to a joined room |
+| `edit(room_id, event_id, message)` | Replaces a text message of the bot and notifies nobody |
+| `redact(room_id, event_id)` | Removes the content of an event |
+| `upload(room_id, bytes, options)` | Uploads a file for that room and returns its source |
+| `sendMedia(room_id, content)` | Sends an uploaded image, file, audio or video to a joined room |
+
+After an edit or a reaction, `reply` and `react` refer to the original message. For HTML and mentions in `send` and `edit`, pass `text.message(.text)` of a [`matrix.FormattedText`](#send-text). `send` and `sendMedia` do not post into threads.
+
+`lastEventId()` returns the ID of the event that the last action sent. Copy it to use it after the handler. If an action returns `error.RequestFailed`, `lastFailure()` holds the HTTP status and the Matrix error code.
+
+- The bot repeats an action after a rate limit or another transient failure, for up to 30 seconds in total (5 minutes by default for uploads). It gives up at once if the server asks for a longer delay. It repeats an upload only after a rate limit, because the server may have stored it after any other failure. `matrix.rooms` functions make a single attempt.
+- A transaction ID depends on the event and on the number of actions before it. If a handler runs again after a crash and takes the same actions, the server recognizes them. If it takes others, the server can mistake a new message for an old one. An upload has no transaction ID, so it is stored again.
+- Encrypted rooms receive nothing: actions return `error.EncryptedRoom`, and `upload` checks the room before each attempt. If the server does not say whether the room is encrypted, they fail too. Only `redact` works there, because Matrix never encrypts redactions.
+- An `invite` handler can only `upload`. An invite has no event ID, so `reply` and `react` return `error.NotJoined` and the others `error.MissingEventId`.
 
 ### Bot commands
 

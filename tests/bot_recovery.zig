@@ -466,6 +466,50 @@ test "both handlers of an event keep their own transaction IDs, however the run 
     try std.testing.expectEqualStrings(expected, sends(home.log.items, &bufs[2]));
 }
 
+fn allActions(ctx: *bot.Context, value: bot.Message) !void {
+    try Transcript.message(ctx, value);
+    try ctx.reply("one");
+    try ctx.react("x");
+    try ctx.send(ctx.room_id, .{ .body = "two" });
+    try ctx.edit(ctx.room_id, ctx.lastEventId().?, .{ .body = "three" });
+    try ctx.redact(ctx.room_id, ctx.event_id.?);
+}
+
+test "a replay in a thread repeats every action with its transaction ID" {
+    std.testing.log_level = .err;
+    const threaded = "{\"type\":\"m.room.message\",\"event_id\":\"$a\",\"sender\":\"@alice:example.org\",\"origin_server_ts\":4102444800000,\"content\":" ++
+        "{\"msgtype\":\"m.text\",\"body\":\"a\",\"m.relates_to\":{\"rel_type\":\"m.thread\",\"event_id\":\"$root\"}}}";
+    var database = Database.init();
+    defer database.tmp.cleanup();
+    try database.save(start);
+    try database.exec("CREATE TRIGGER fail BEFORE UPDATE OF cursor ON bot_progress BEGIN SELECT RAISE(ABORT, 'test'); END");
+    var home: Homeserver = .{ .batches = &.{ "", joined("s2", events(threaded)) } };
+    try home.start();
+    defer home.deinit();
+    var seen: Transcript = .{};
+    defer seen.deinit();
+    const setup: Setup = .{ .handlers = .{ .message = allActions, .event = Transcript.replyToEvent } };
+    // SHA-256 of the event ID and the position of the action, as in earlier versions.
+    const expected =
+        \\send a25acf7c600a7db414e3d36718f9ba5281be20c56cf294cee83e32eb2844744b
+        \\send ad0f50b8d10592383e92f2f15bc2ea67c4b4379a32c214b8c93183c7e80d3b18
+        \\send c09f8f82745cf27803926bc3fcf88114104b423865174fe0f89651c75b9731e4
+        \\send fb1acb0bcbdb481d5327c07d4785265772c07e2c412a2af41f83372ea168688b
+        \\send b78333a73841ada9d2a54636bea08e2ff80ad8ec4b02678fa97ebda7886ac1af
+        \\send f289cdd6590574c95fcb59b33d2526037a20938f3e572c1e6f0d3ef652545a50
+        \\
+    ;
+    var buf: [1024]u8 = undefined;
+    try std.testing.expectError(error.StorageFailed, runBot(&home, &database, &seen, setup));
+    try std.testing.expectEqualStrings(expected, sends(home.log.items, &buf));
+    // The server knows these IDs, so it sends nothing twice.
+    home.log.clearRetainingCapacity();
+    try database.exec("DROP TRIGGER fail");
+    try std.testing.expectError(error.Unauthorized, runBot(&home, &database, &seen, setup));
+    try std.testing.expectEqualStrings(expected, sends(home.log.items, &buf));
+    try std.testing.expectEqualStrings("a a ", seen.lines.items);
+}
+
 test "a gap applies the age limit to its own room only" {
     // Arrives while the bot runs, so only the gap makes an event a recovered one.
     const batch = comptime "{\"next_batch\":\"s2\",\"rooms\":{\"join\":{" ++

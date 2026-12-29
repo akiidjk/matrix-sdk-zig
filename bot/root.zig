@@ -152,12 +152,15 @@ pub const RunError = error{
     OutOfMemory,
 };
 
-/// The message may have been sent after `RequestFailed`, `Canceled` and `OutOfMemory`.
+/// The action may have taken effect after `RequestFailed`, `Canceled` and `OutOfMemory`.
 pub const ActionError = error{
     NotJoined,
-    /// Nothing was sent, because the bot cannot encrypt yet.
+    /// Nothing was sent or uploaded, because the bot cannot encrypt yet.
     EncryptedRoom,
+    /// An argument is invalid. Nothing was sent.
     InvalidRequest,
+    /// An invite has no event ID to derive a transaction ID from, so a repeated action could take effect twice.
+    MissingEventId,
     /// See `Context.lastFailure`.
     RequestFailed,
     Canceled,
@@ -170,8 +173,8 @@ pub const Context = struct {
     /// Freed when the handler returns.
     allocator: std.mem.Allocator,
     io: std.Io,
-    /// For its store and for requests such as `matrix.rooms.join`. Never call `next`, and send
-    /// messages with the functions of `Context` only.
+    /// For its store and for requests such as `matrix.rooms.join`, which make a single attempt. Never call
+    /// `next`, and send messages with the functions of `Context` only.
     client: *matrix.SyncClient,
     room_id: []const u8,
     sender: []const u8,
@@ -184,6 +187,7 @@ pub const Context = struct {
     relation: matrix.relations.Relation,
     actions: u64 = 0,
     failure: ?RequestFailure = null,
+    sent_event_id: ?[]const u8 = null,
 
     /// `Options.user_data`, which must be a `*T`.
     pub fn userData(self: *const Context, comptime T: type) *T {
@@ -195,12 +199,20 @@ pub const Context = struct {
         return self.failure;
     }
 
-    /// Answers with a plain text notice that notifies the sender, in the thread of the event. After a
-    /// reaction or an edit it replies to the original message. Repeats transient failures for up to
-    /// 30 seconds in total.
+    /// The event that the last action sent, to `edit` or `redact` it later. Null if the action failed or
+    /// was an `upload`. Copy it to keep it after the handler.
+    pub fn lastEventId(self: *const Context) ?[]const u8 {
+        return self.sent_event_id;
+    }
+
+    /// Answers with a plain text notice that mentions the sender, in the thread of the event. After a
+    /// reaction or an edit it replies to the original message.
+    ///
+    /// Like every action except `upload`, repeats transient failures for up to 30 seconds in total, always
+    /// with the same transaction ID.
     pub fn reply(self: *Context, body: []const u8) ActionError!void {
-        self.failure = null;
-        const event_id = self.event_id orelse return error.NotJoined;
+        self.begin();
+        const target = try self.answered();
         const users = [_][]const u8{self.sender};
         const own = std.mem.eql(u8, self.sender, self.client.session.user_id);
         const message: matrix.relations.Message = .{
@@ -208,58 +220,210 @@ pub const Context = struct {
             .body = body,
             .mentions = .{ .user_ids = if (own) &.{} else &users },
         };
-        const content = switch (self.relation) {
-            .thread => |thread| matrix.relations.threadContentAlloc(self.allocator, .{ .root = thread.root, .target = .{ .reply_to = event_id } }, message),
-            .edit => |edit| matrix.relations.replyContentAlloc(self.allocator, edit.target, message),
-            .reaction => |reaction| matrix.relations.replyContentAlloc(self.allocator, reaction.target, message),
-            else => matrix.relations.replyContentAlloc(self.allocator, event_id, message),
-        } catch |err| switch (err) {
-            error.OutOfMemory => return error.OutOfMemory,
-            error.InvalidRelation => return error.InvalidRequest,
-        };
-        return self.send(event_id, "m.room.message", content);
+        const content = if (self.relation == .thread)
+            matrix.relations.threadContentAlloc(self.allocator, .{ .root = self.relation.thread.root, .target = .{ .reply_to = target } }, message)
+        else
+            matrix.relations.replyContentAlloc(self.allocator, target, message);
+        return self.deliver(self.room_id, "m.room.message", content catch |err| return invalid(err));
     }
 
-    /// The only way out for timeline events, so that encryption has one place to go. `sendEvent` refuses
-    /// rooms that are encrypted, that do not say so, or that the bot has not joined.
-    fn send(self: *Context, event_id: []const u8, event_type: []const u8, content: []const u8) ActionError!void {
-        // The same event and action always give the same ID, so that a repeated send cannot duplicate.
-        var hash: std.crypto.hash.sha2.Sha256 = .init(.{});
-        hash.update(event_id);
-        hash.update(std.mem.asBytes(&std.mem.nativeToLittle(u64, self.actions)));
-        const transaction_id = std.fmt.bytesToHex(hash.finalResult(), .lower);
-        self.actions += 1;
+    /// Reacts to the event, or to the original message after a reaction or an edit. `key` is usually an
+    /// emoji. The server refuses a second reaction with the same key.
+    pub fn react(self: *Context, key: []const u8) ActionError!void {
+        self.begin();
+        const content = matrix.relations.reactionContentAlloc(self.allocator, try self.answered(), key);
+        return self.deliver(self.room_id, "m.reaction", content catch |err| return invalid(err));
+    }
 
+    /// Sends a message to any joined room, outside of threads. It is an `m.text` by default, which suits
+    /// announcements. See `matrix.FormattedText.message` for formatted text.
+    pub fn send(self: *Context, room_id: []const u8, message: matrix.relations.Message) ActionError!void {
+        self.begin();
+        const text: matrix.send.TextMessage = .{
+            .room_id = room_id,
+            .transaction_id = "unused", // `deliver` sets it.
+            .msgtype = message.msgtype,
+            .body = message.body,
+            .formatted_body = message.formatted_body,
+            .mentions = message.mentions,
+        };
+        if (!matrix.send.isValid(text)) return error.InvalidRequest;
+        return self.deliver(room_id, "m.room.message", try matrix.send.textContentAlloc(self.allocator, text));
+    }
+
+    /// Replaces a text message of the bot. `event_id` is the original one, never an earlier edit. Set the
+    /// `msgtype` of the original, which is `.notice` for a `reply`. The edit notifies nobody.
+    pub fn edit(self: *Context, room_id: []const u8, event_id: []const u8, message: matrix.relations.Message) ActionError!void {
+        self.begin();
+        const content = matrix.relations.editContentAlloc(self.allocator, .{ .event_id = event_id, .previous_mentions = message.mentions }, message);
+        return self.deliver(room_id, "m.room.message", content catch |err| return invalid(err));
+    }
+
+    /// Removes the content of an event. Matrix never encrypts redactions, so this works in encrypted rooms too.
+    pub fn redact(self: *Context, room_id: []const u8, event_id: []const u8) ActionError!void {
+        self.begin();
+        const transaction_id = try self.nextTransactionId();
         const timeout = matrix.HttpClient.default_timeout.toDeadline(self.io);
         var retries: u8 = 0;
+        while (true) : (retries += 1) switch (try matrix.rooms.redact(self.client.http, self.allocator, self.client.session, .{
+            .room_id = room_id,
+            .event_id = event_id,
+            .transaction_id = &transaction_id,
+        }, .{ .timeout = timeout })) {
+            .sent => |sent| return self.finish(sent.event_id),
+            .failed => |reason| try self.waitToRepeat(sendFailure(reason), retries, timeout),
+        };
+    }
+
+    /// Uploads a file for `sendMedia` to `room_id`. Blocks the bot for up to `options.timeout`, 5 minutes by
+    /// default. Repeats only a rate limited upload, because the server may have stored any other. A handler
+    /// that runs again uploads again.
+    pub fn upload(self: *Context, room_id: []const u8, bytes: []const u8, options: matrix.media.UploadOptions) ActionError!matrix.media_events.Source {
+        self.begin();
+        var attempt = options;
+        attempt.timeout = options.timeout.toDeadline(self.io);
+        var retries: u8 = 0;
         while (true) : (retries += 1) {
-            // The arena frees the outcome.
-            const reason = switch (try self.client.sendEvent(self.allocator, .{
-                .room_id = self.room_id,
-                .transaction_id = &transaction_id,
-                .event_type = event_type,
-                .content_json = content,
-            }, .{ .timeout = timeout })) {
-                .sent => {
+            // The room may have enabled encryption while we waited for a rate limit.
+            try self.checkUnencrypted(room_id, attempt.timeout);
+            self.failure = null;
+            var reader: std.Io.Reader = .fixed(bytes);
+            const reason = switch (try matrix.media.upload(self.client.http, self.allocator, self.client.session, &reader, bytes.len, attempt)) {
+                .uploaded => |content_uri| {
                     self.failure = null;
-                    return;
+                    return .{ .plain = matrix.MxcUri.parse(content_uri) catch unreachable }; // `upload` checked it.
                 },
                 .failed => |reason| reason,
             };
             switch (reason) {
-                .encrypted_room => return error.EncryptedRoom,
-                .not_joined => return error.NotJoined,
-                .invalid_request => return error.InvalidRequest,
-                .encryption_check => |check| self.failure = .init(self.io, check),
-                else => self.failure = .init(self.io, reason),
+                .invalid_request, .file_too_large => return error.InvalidRequest,
+                .matrix_error => |err| if (err.value.status == 429) {
+                    try self.waitToRepeat(.{ .matrix_error = err }, retries, attempt.timeout);
+                    continue;
+                },
+                .http_status => |response| if (response.status == 429) {
+                    try self.waitToRepeat(.{ .http_status = response }, retries, attempt.timeout);
+                    continue;
+                },
+                else => {},
             }
-            const now_ms = std.Io.Clock.real.now(self.io).toMilliseconds();
-            const delay = matrix.Outbox.retryDelayMs(reason, .default, retries, now_ms, randomU64(self.io)) orelse return error.RequestFailed;
-            matrix.HttpClient.sleepBeforeRetry(self.io, timeout.toTimestamp(self.io), delay, null) catch |err| switch (err) {
-                error.Timeout => return error.RequestFailed,
-                error.Canceled => return error.Canceled,
-            };
+            self.failure = .init(self.io, reason);
+            return error.RequestFailed;
         }
+    }
+
+    /// Sends an image, file, audio or video from `upload` to a joined room, outside of threads.
+    pub fn sendMedia(self: *Context, room_id: []const u8, content: matrix.media_events.MediaContent) ActionError!void {
+        self.begin();
+        // The event would show the keys to the server.
+        if (content.source == .encrypted) return error.InvalidRequest;
+        if (content.info) |info| if (info.thumbnail_source) |thumbnail| if (thumbnail == .encrypted) return error.InvalidRequest;
+        const json = matrix.media_events.toJsonAlloc(self.allocator, content) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.InvalidMediaEvent => return error.InvalidRequest,
+        };
+        return self.deliver(room_id, "m.room.message", json);
+    }
+
+    fn begin(self: *Context) void {
+        self.failure = null;
+        self.sent_event_id = null;
+    }
+
+    fn finish(self: *Context, event_id: []const u8) void {
+        self.failure = null;
+        self.sent_event_id = event_id;
+    }
+
+    /// The event that an answer refers to.
+    fn answered(self: *const Context) error{NotJoined}![]const u8 {
+        const event_id = self.event_id orelse return error.NotJoined;
+        return switch (self.relation) {
+            .edit => |original| original.target,
+            .reaction => |reaction| reaction.target,
+            else => event_id,
+        };
+    }
+
+    fn invalid(err: matrix.relations.BuildError) ActionError {
+        return switch (err) {
+            error.OutOfMemory => error.OutOfMemory,
+            error.InvalidRelation => error.InvalidRequest,
+        };
+    }
+
+    /// The same event and action always give the same ID, so that a repeated request cannot act twice.
+    fn nextTransactionId(self: *Context) error{MissingEventId}![64]u8 {
+        var hash: std.crypto.hash.sha2.Sha256 = .init(.{});
+        hash.update(self.event_id orelse return error.MissingEventId);
+        hash.update(std.mem.asBytes(&std.mem.nativeToLittle(u64, self.actions)));
+        self.actions += 1;
+        return std.fmt.bytesToHex(hash.finalResult(), .lower);
+    }
+
+    /// The only way out for timeline events except redactions, so that encryption has one place to go.
+    /// `sendEvent` refuses rooms that are encrypted, that do not say so, or that the bot has not joined.
+    fn deliver(self: *Context, room_id: []const u8, event_type: []const u8, content: []const u8) ActionError!void {
+        const transaction_id = try self.nextTransactionId();
+        const timeout = matrix.HttpClient.default_timeout.toDeadline(self.io);
+        var retries: u8 = 0;
+        // The arena frees the outcomes.
+        while (true) : (retries += 1) switch (try self.client.sendEvent(self.allocator, .{
+            .room_id = room_id,
+            .transaction_id = &transaction_id,
+            .event_type = event_type,
+            .content_json = content,
+        }, .{ .timeout = timeout })) {
+            .sent => |sent| return self.finish(sent.event_id),
+            .failed => |reason| try self.waitToRepeat(reason, retries, timeout),
+        };
+    }
+
+    /// Makes the check of `sendEvent` before an upload.
+    fn checkUnencrypted(self: *Context, room_id: []const u8, timeout: std.Io.Timeout) ActionError!void {
+        const room = self.client.store.room(room_id) orelse return error.NotJoined;
+        if (room.stateEvent("m.room.encryption", "") != null) return error.EncryptedRoom;
+        if (room.membership != .join) return error.NotJoined;
+        var retries: u8 = 0;
+        while (true) : (retries += 1) {
+            self.failure = null;
+            switch (try matrix.rooms.getState(self.client.http, self.allocator, self.client.session, .{
+                .room_id = room_id,
+                .event_type = "m.room.encryption",
+            }, .{ .timeout = timeout })) {
+                .content => return error.EncryptedRoom,
+                .failed => |reason| {
+                    if (reason == .matrix_error and reason.matrix_error.value.status == 404 and
+                        std.mem.eql(u8, reason.matrix_error.value.errcode, "M_NOT_FOUND")) return;
+                    // A 200 without valid content still means that the event exists.
+                    if (reason == .invalid_response) return error.EncryptedRoom;
+                    try self.waitToRepeat(sendFailure(reason), retries, timeout);
+                },
+            }
+        }
+    }
+
+    /// Returns when a request that is safe to repeat can be repeated, or else the error of the action.
+    fn waitToRepeat(self: *Context, reason: matrix.send.Failure, retries: u8, timeout: std.Io.Timeout) ActionError!void {
+        switch (reason) {
+            .encrypted_room => return error.EncryptedRoom,
+            .not_joined => return error.NotJoined,
+            .invalid_request => return error.InvalidRequest,
+            .encryption_check => |check| self.failure = .init(self.io, check),
+            else => self.failure = .init(self.io, reason),
+        }
+        const now_ms = std.Io.Clock.real.now(self.io).toMilliseconds();
+        const delay = matrix.Outbox.retryDelayMs(reason, .default, retries, now_ms, randomU64(self.io)) orelse return error.RequestFailed;
+        matrix.HttpClient.sleepBeforeRetry(self.io, timeout.toTimestamp(self.io), delay, null) catch |err| switch (err) {
+            error.Timeout => return error.RequestFailed,
+            error.Canceled => return error.Canceled,
+        };
+    }
+
+    fn sendFailure(reason: matrix.rooms.Failure) matrix.send.Failure {
+        return switch (reason) {
+            inline else => |payload, tag| @unionInit(matrix.send.Failure, @tagName(tag), payload),
+        };
     }
 };
 
@@ -300,7 +464,8 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, options: Options, comptime 
 /// Recovers what arrived while the bot was not running or was left out of a limited timeline, up to
 /// `Options.max_recovered_age_ms`. Each batch is saved before its first handler starts. A finished event
 /// is never handled again, but a crash repeats the event it interrupted, so handlers must tolerate that.
-/// `Context.reply` then repeats its transaction ID, which the server recognizes.
+/// The actions of `Context` then repeat their transaction IDs, which the server recognizes. Only
+/// `Context.upload` has none.
 ///
 /// Only one bot may use the database at a time. Calls to it block the thread.
 pub fn runWithStore(allocator: std.mem.Allocator, io: std.Io, options: Options, comptime commands: anytype, comptime Store: type, path: []const u8) RunError!void {
@@ -812,7 +977,7 @@ const Bot = struct {
         // Cancellation takes effect after the handler.
         const protection = self.io.swapCancelProtection(.blocked);
         defer _ = self.io.swapCancelProtection(protection);
-        ctx.failure = null;
+        ctx.begin();
         function(ctx, value) catch |err| log.warn("{s} handler failed: {t}", .{ name, err });
     }
 
