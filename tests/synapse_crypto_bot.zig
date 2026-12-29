@@ -83,6 +83,8 @@ pub fn main(init: std.process.Init) !void {
 }
 
 fn scenario(user: *User, runner: *Runner) !void {
+    // Establish a cursor before creating any rooms. Earlier probes can leave redacted ciphertext.
+    try user.sync();
     try runner.start();
     const room = try user.createRoom(&.{});
     try user.waitForBot(room);
@@ -313,6 +315,7 @@ const User = struct {
 
     fn sync(self: *User) !void {
         const gpa = self.account.gpa;
+        const first = self.account.syncer.store.next_batch == null;
         var outcome = try self.account.syncer.next(.{ .timeout_ms = 1000, .timeout = timeout });
         defer outcome.deinit(gpa);
         if (outcome != .updated) return error.SyncFailed;
@@ -323,6 +326,7 @@ const User = struct {
         });
         defer applied.deinit(gpa);
         if (applied != .committed) return error.CommitFailed;
+        if (first) return;
         for (outcome.updated.changes.rooms) |room| for (room.timeline) |entry| {
             const raw = try self.a.dupe(u8, entry.event.bytes);
             const event = try parse(self.a, raw);
