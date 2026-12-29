@@ -6,7 +6,7 @@ How to use each part of the SDK. For installation and a first program, see the [
 
 ## Bots
 
-The Experimental `matrix_bot` module runs a bot with an access token. Its API can change in any version. This bot echoes incoming messages that pass the default filters.
+The Experimental `matrix_bot` module runs a bot with an access token. Its API can change in any version. If you are new to it, start with [Build a bot](bots.md), which goes from an empty project to a first command and compares Discord with Matrix. This section is the reference. This bot echoes incoming messages that pass the default filters.
 
 ```zig
 const std = @import("std");
@@ -520,12 +520,18 @@ zig build examples
 zig build example-event
 zig build example-discover -- matrix.org
 zig build example-sync -- https://matrix.example.org @alice:example.org sync.db < access-token-file
+zig build example-bot-ping -- https://matrix.example.org @alice:example.org < access-token-file
 zig build example-bot-echo -- https://matrix.example.org bot.db @alice:example.org < access-token-file
+zig build example-bot-team -- https://matrix.example.org team.db @alice:example.org < access-token-file
+zig build example-bot-team-encrypted -Dcrypto=true # Prints its usage
 ```
 
 - [examples/event.zig](../examples/event.zig) runs completely offline on synthetic JSON to show `parseJson` ownership, typed `Event` handling and malformed item isolation without printing message bodies.
 - [examples/discover.zig](../examples/discover.zig) accepts a Matrix server name (for example `matrix.org`), runs HTTPS homeserver discovery with a finite deadline, and prints the normalized homeserver URL and sanitized versions. Pass only the server name. Avoid entering a full Matrix user ID because `zig build` can repeat the command and its arguments on failure.
 - [examples/sync.zig](../examples/sync.zig) follows an account, saves it to a SQLite database and prints event counts. It reads the access token from stdin. Run it again with the same database to resume.
+- [examples/bot_ping.zig](../examples/bot_ping.zig) is the smallest bot with typed commands: `!ping` and `!echo`. It keeps nothing on disk. The user in the last argument can invite it.
+- [examples/bot_team.zig](../examples/bot_team.zig) creates rooms, saves notes and sends reminders, with permissions and a database. [Build a bot](bots.md#a-complete-bot) explains it.
+- [examples/bot_team_encrypted.zig](../examples/bot_team_encrypted.zig) runs the same commands in [encrypted rooms](bots.md#encrypted-rooms) for one verified user, and sets up the identity of the bot. It needs `-Dcrypto=true`.
 - [examples/bot_echo.zig](../examples/bot_echo.zig) answers each text message with a notice that repeats it. After the database, pass the users who can invite the bot, or one server name for all of its users. Without them it joins no room by itself. It reads the access token from stdin and resumes from the database. Give the bot its own account and access token, and keep the token file readable only by you (`chmod 600`). It does not answer in encrypted rooms, which need [`runWithEncryption`](#bots-in-encrypted-rooms).
 
 ## Sync
