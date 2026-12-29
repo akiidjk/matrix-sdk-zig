@@ -1247,6 +1247,7 @@ const Bot = struct {
             .voters = counted.voters,
             .is_closed = ctx.sent_event_id != null,
         });
+        try self.io.checkCancel();
     }
 
     const End = struct {
