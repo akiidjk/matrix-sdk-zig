@@ -2,6 +2,7 @@
 const std = @import("std");
 const matrix = @import("matrix");
 const command_line = @import("commands.zig");
+const Encryption = @import("Encryption.zig");
 const OpenPoll = @import("OpenPoll.zig");
 const Schedules = @import("Schedules.zig");
 const Values = @import("Values.zig");
@@ -48,6 +49,25 @@ pub const Options = struct {
     /// answer old commands after a break. An event without a time counts as old. The time comes from the
     /// server of the sender, so it can be wrong. Null recovers everything. `run` ignores it.
     max_recovered_age_ms: ?u64 = 5 * 60 * 1000,
+};
+
+/// For `runWithEncryption`. Slices are borrowed until it returns.
+pub const EncryptionOptions = struct {
+    /// A directory for the keys of this device, apart from the database. Created if missing. A lost or older copy
+    /// cannot be replaced, and then the bot needs a new device, so keep it as long as the access token.
+    path: []const u8,
+    /// Encrypts the directory. Not empty. Never log it or keep it beside the directory.
+    passphrase: []const u8,
+    /// Whether handlers may write what encrypted rooms contain into the database, which is **not encrypted**. There
+    /// is no default, because only you know who can read its disk.
+    decrypted_data: enum {
+        /// In or for an encrypted room, `Data.put`, `Context.schedule` and `Context.startPoll` return
+        /// `UnencryptedStorage`. So does `schedule` if the server does not confirm that the room is not encrypted, as for
+        /// one that the bot has not joined. Values that an earlier run stored stay in the database.
+        refuse,
+        /// They save the values, polls and votes as readable JSON, as for any other room.
+        store_unencrypted,
+    },
 };
 
 pub const InvitePolicy = union(enum) {
@@ -106,11 +126,17 @@ pub const Handlers = struct {
     /// There is no event: `Context.event_id` is null, `Context.event` has no content, and `reply` and `react` return
     /// `MissingEventId`, so use `send`. Without this handler all schedules wait.
     scheduled: ?*const fn (*Context, Scheduled) anyerror!void = null,
-    /// Every timeline event, after its specific handler. Includes `m.room.encrypted` events.
+    /// Every timeline event, after its specific handler. Without `runWithEncryption` this includes
+    /// `m.room.encrypted` events. With it, the event is the decrypted one, and one that the bot cannot read or
+    /// trust reaches no handler.
     event: ?*const fn (*Context, matrix.Event) anyerror!void = null,
 };
 
 pub const max_known_reactions = 4096;
+/// How many encrypted events can wait for their keys. Another one replaces the oldest.
+pub const max_waiting_events = 1024;
+/// The same for one room, because anyone in it can send events that no key ever fits.
+pub const max_waiting_events_per_room = 128;
 pub const max_reaction_key_len = 256;
 /// How many polls can be open at once.
 pub const max_open_polls = 256;
@@ -211,15 +237,20 @@ pub const RunError = error{
     Canceled,
     ConcurrencyUnavailable,
     /// The database cannot be opened or written, or belongs to another account or device. The log has
-    /// the reason. Only from `runWithStore`.
+    /// the reason. Not from `run`.
     StorageFailed,
+    /// The crypto store cannot be opened, read or written, or belongs to another account or device, or the access
+    /// token has no device. The log has the reason. Only from `runWithEncryption`.
+    EncryptionFailed,
     OutOfMemory,
 };
 
 /// The action may have taken effect after `RequestFailed`, `Canceled` and `OutOfMemory`.
 pub const ActionError = error{
     NotJoined,
-    /// Nothing was sent or uploaded, because the bot cannot encrypt yet.
+    /// Nothing was sent or uploaded, because the bot cannot encrypt. With `runWithEncryption`: the room uses an
+    /// unknown algorithm, the server denies its encryption, or the media does not come from an `upload` to a room
+    /// with the same encryption.
     EncryptedRoom,
     /// An argument is invalid. Nothing was sent.
     InvalidRequest,
@@ -262,6 +293,8 @@ pub const MoveError = ActionError || error{
 pub const OpenError = ActionError || error{
     /// The bot has too many open polls or choice menus. Nothing was sent.
     TooManyOpen,
+    /// See `EncryptionOptions.decrypted_data`. Nothing was sent.
+    UnencryptedStorage,
     /// The database could not save the poll, which was sent. The bot stops after this event, and the next start
     /// handles it again.
     StorageFailed,
@@ -285,6 +318,10 @@ pub const Context = struct {
     /// Null for an invite or a schedule.
     event_id: ?[]const u8,
     event: matrix.Event,
+    /// Whether the event arrived encrypted, by a device of `sender`. That a device belongs to the account is the word
+    /// of the homeserver, because the bot verifies nobody yet. A plaintext event in an encrypted room proves no
+    /// sender: it runs no command and counts as no vote or choice, but still reaches the other handlers.
+    was_encrypted: bool = false,
     user_data: ?*anyopaque,
     // Internal from here on.
     bot: *Bot,
@@ -311,7 +348,27 @@ pub const Context = struct {
     ///     try notes.put(ctx.room_id, Note{ .text = "tea" });
     ///     const note: ?Note = try notes.get(Note, ctx.room_id);
     pub fn data(self: *const Context, namespace: []const u8) Data {
-        return .{ .values = &self.bot.values, .arena = self.allocator, .namespace = namespace };
+        return .{ .values = &self.bot.values, .arena = self.allocator, .namespace = namespace, .is_read_only = self.isSecret(self.room_id) };
+    }
+
+    /// Whether what this handler knows or `room_id` contains must stay out of the database.
+    fn isSecret(self: *const Context, room_id: []const u8) bool {
+        return self.bot.refuses_decrypted and (self.bot.isEncrypted(self.room_id) or self.bot.isEncrypted(room_id));
+    }
+
+    /// Asks the server, because a new room or one that has just enabled encryption is not in the store yet. False if
+    /// that stays uncertain, as for a room that the bot has not joined.
+    fn isKnownPlain(self: *const Context, room_id: []const u8) error{OutOfMemory}!bool {
+        var probe = self.*; // Keeps `lastFailure` of the handler.
+        _ = probe.mustEncrypt(room_id, matrix.HttpClient.default_timeout.toDeadline(self.io)) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.Canceled => {
+                self.io.recancel();
+                return false;
+            },
+            else => return false,
+        };
+        return !self.bot.isEncrypted(room_id);
     }
 
     /// Calls `Handlers.scheduled` with `value` at a time, once or repeatedly, also for a room that the bot
@@ -327,6 +384,7 @@ pub const Context = struct {
     pub fn schedule(self: *const Context, room_id: []const u8, id: []const u8, value: anytype, timing: Timing) ScheduleError!void {
         try checkSchedule(room_id, id);
         if (!timing.isValid()) return error.InvalidRequest;
+        if (self.isSecret(room_id) or (self.bot.refuses_decrypted and !try self.isKnownPlain(room_id))) return error.UnencryptedStorage;
         const values = &self.bot.values;
         return self.bot.schedules.add(values, self.allocator, timing.at_ms, .{
             .room_id = room_id,
@@ -390,7 +448,7 @@ pub const Context = struct {
     }
 
     /// Reacts to the event, or to the original message after a reaction or an edit. `key` is usually an
-    /// emoji. The server refuses a second reaction with the same key.
+    /// emoji. The server refuses a second reaction with the same key, except in an encrypted room, where it cannot see it.
     pub fn react(self: *Context, key: []const u8) ActionError!void {
         self.begin();
         const content = matrix.relations.reactionContentAlloc(self.allocator, try self.answered(), key);
@@ -437,9 +495,14 @@ pub const Context = struct {
             error.OutOfMemory => return error.OutOfMemory,
             error.InvalidPoll => return error.InvalidRequest,
         };
+        if (self.isSecret(room_id)) return error.UnencryptedStorage;
         if (self.bot.polls.items.len == max_open_polls) return error.TooManyOpen;
         try self.bot.polls.ensureUnusedCapacity(self.bot.allocator, 1);
-        try self.deliver(room_id, matrix.polls.eventType(.start, start.format), content);
+        const event: Encryption.Payload.Raw = .{ .event_type = matrix.polls.eventType(.start, start.format), .content = content };
+        // The room can be encrypted without a sync that says so, and then `savePoll` must not follow.
+        if (self.bot.refuses_decrypted) {
+            self.deliverAny(room_id, .{ .plain_only = event }) catch |err| return if (err == error.EncryptedRoom) error.UnencryptedStorage else err;
+        } else try self.deliverAny(room_id, .{ .event = event });
         const event_id = self.sent_event_id.?;
         // After a crash the repeated request returns the same event, whose votes and deadline are known.
         if (self.bot.values.database != null) for (self.bot.polls.items) |*known| if (std.mem.eql(u8, known.id(), event_id)) return;
@@ -456,6 +519,9 @@ pub const Context = struct {
 
     /// Adds a reaction for each key to an event in a joined room, and passes the first choice of a user to
     /// `Handlers.choice`. Reactions with other keys, from other users or after that are ordinary ones.
+    ///
+    /// In an encrypted room only encrypted reactions count, because the others prove no sender. Element and other clients
+    /// send reactions unencrypted, so their users cannot choose there. Use a command or a poll.
     ///
     /// Sends one request per key. After an error no menu is open, but the reactions sent before stay. Only
     /// this run knows the menu, with a database too.
@@ -494,7 +560,8 @@ pub const Context = struct {
         };
     }
 
-    /// Uploads a file for `sendMedia` to `room_id`. Blocks the bot for up to `options.timeout`, 5 minutes by
+    /// Uploads a file for `sendMedia` to `room_id`, encrypted if the room is. The server then sees neither the
+    /// `content_type` nor the `filename` of `options`. Blocks the bot for up to `options.timeout`, 5 minutes by
     /// default. Repeats only a rate limited upload, because the server may have stored any other. A handler
     /// that runs again uploads again.
     pub fn upload(self: *Context, room_id: []const u8, bytes: []const u8, options: matrix.media.UploadOptions) ActionError!matrix.media_events.Source {
@@ -504,10 +571,24 @@ pub const Context = struct {
         var retries: u8 = 0;
         while (true) : (retries += 1) {
             // The room may have enabled encryption while we waited for a rate limit.
-            try self.checkUnencrypted(room_id, attempt.timeout);
+            const encrypts = try self.mustEncrypt(room_id, attempt.timeout);
             self.failure = null;
             var reader: std.Io.Reader = .fixed(bytes);
-            const reason = switch (try matrix.media.upload(self.client.http, self.allocator, self.client.session, &reader, bytes.len, attempt)) {
+            const reason = if (encrypts) switch (matrix.media.uploadEncrypted(self.client.http, self.allocator, self.client.session, &reader, bytes.len, .{
+                .max_upload_size = attempt.max_upload_size,
+                .max_body_bytes = attempt.max_body_bytes,
+                .timeout = attempt.timeout,
+                .progress = attempt.progress,
+            }) catch |err| switch (err) {
+                error.EntropyUnavailable => return error.RequestFailed,
+                else => |e| return e,
+            }) {
+                .uploaded => |file| {
+                    self.failure = null;
+                    return .{ .encrypted = file };
+                },
+                .failed => |reason| reason,
+            } else switch (try matrix.media.upload(self.client.http, self.allocator, self.client.session, &reader, bytes.len, attempt)) {
                 .uploaded => |content_uri| {
                     self.failure = null;
                     return .{ .plain = matrix.MxcUri.parse(content_uri) catch unreachable }; // `upload` checked it.
@@ -531,9 +612,10 @@ pub const Context = struct {
         }
     }
 
-    /// Sends an image, file, audio or video from `upload` to a joined room, outside of threads.
+    /// Sends an image, file, audio or video from `upload` to the same joined room, outside of threads.
     pub fn sendMedia(self: *Context, room_id: []const u8, content: matrix.media_events.MediaContent) ActionError!void {
         self.begin();
+        if (self.bot.encryption != null and content.source == .encrypted) return self.deliverAny(room_id, .{ .encrypted_media = content });
         // The event would show the keys to the server.
         if (content.source == .encrypted) return error.InvalidRequest;
         if (content.info) |info| if (info.thumbnail_source) |thumbnail| if (thumbnail == .encrypted) return error.InvalidRequest;
@@ -541,7 +623,7 @@ pub const Context = struct {
             error.OutOfMemory => return error.OutOfMemory,
             error.InvalidMediaEvent => return error.InvalidRequest,
         };
-        return self.deliver(room_id, "m.room.message", json);
+        return self.deliverAny(room_id, .{ .plain_only = .{ .event_type = "m.room.message", .content = json } });
     }
 
     /// Creates a room, private by default, and returns its ID. The actions of `Context` work in it at once.
@@ -875,22 +957,73 @@ pub const Context = struct {
         return std.fmt.bytesToHex(hash.finalResult(), .lower);
     }
 
-    /// The only way out for timeline events except redactions, so that encryption has one place to go.
-    /// `sendEvent` refuses rooms that are encrypted, that do not say so, or that the bot has not joined.
     fn deliver(self: *Context, room_id: []const u8, event_type: []const u8, content: []const u8) ActionError!void {
+        return self.deliverAny(room_id, .{ .event = .{ .event_type = event_type, .content = content } });
+    }
+
+    /// The only way out for timeline events except redactions, so that none can miss the encryption.
+    fn deliverAny(self: *Context, room_id: []const u8, payload: Encryption.Payload) ActionError!void {
         const transaction_id = try self.nextTransactionId();
         const timeout = matrix.HttpClient.default_timeout.toDeadline(self.io);
         var retries: u8 = 0;
         // The arena frees the outcomes.
-        while (true) : (retries += 1) switch (try self.client.sendEvent(self.allocator, .{
-            .room_id = room_id,
-            .transaction_id = &transaction_id,
-            .event_type = event_type,
-            .content_json = content,
-        }, .{ .timeout = timeout, .created_room = self.bot.isCreated(room_id) })) {
+        while (true) : (retries += 1) switch (try self.sendOnce(room_id, &transaction_id, payload, timeout)) {
             .sent => |sent| return self.finish(sent.event_id),
             .failed => |reason| try self.waitToRepeat(reason, retries, timeout),
         };
+    }
+
+    /// `sendEvent` refuses rooms that are encrypted, that do not say so, or that the bot has not joined. Only for the
+    /// first of these does the event go out encrypted, and then nothing leads back to plaintext.
+    fn sendOnce(self: *Context, room_id: []const u8, transaction_id: []const u8, payload: Encryption.Payload, timeout: std.Io.Timeout) ActionError!matrix.send.Outcome {
+        const encryption = self.bot.encryption;
+        plain: {
+            if (encryption != null and self.bot.isEncrypted(room_id)) break :plain;
+            const event = switch (payload) {
+                .event, .plain_only => |event| event,
+                .encrypted_media => break :plain,
+            };
+            const outcome = try self.client.sendEvent(self.allocator, .{
+                .room_id = room_id,
+                .transaction_id = transaction_id,
+                .event_type = event.event_type,
+                .content_json = event.content,
+            }, .{ .timeout = timeout, .created_room = self.bot.isCreated(room_id) });
+            if (encryption == null or outcome != .failed or outcome.failed != .encrypted_room) return outcome;
+            try self.bot.rememberEncrypted(room_id);
+        }
+        if (!self.isKnownJoined(room_id)) return .{ .failed = .not_joined };
+        // It also sends the pending key requests, even if it fails afterwards.
+        self.bot.crypto_changed = true;
+        return encryption.?.send(self.client, self.io, self.allocator, room_id, transaction_id, payload, timeout) catch |err| switch (err) {
+            error.EncryptionFailed => {
+                self.bot.encryption_failed = true;
+                return error.RequestFailed;
+            },
+            error.CannotEncrypt => return error.RequestFailed,
+            else => |e| return e,
+        };
+    }
+
+    fn isKnownJoined(self: *const Context, room_id: []const u8) bool {
+        const room = self.client.store.room(room_id) orelse return self.bot.isCreated(room_id);
+        return room.membership == .join;
+    }
+
+    /// Whether to encrypt an upload to the room. Fails if that is uncertain, or if the bot cannot encrypt.
+    fn mustEncrypt(self: *Context, room_id: []const u8, timeout: std.Io.Timeout) ActionError!bool {
+        if (self.bot.encryption == null) {
+            try self.checkUnencrypted(room_id, timeout);
+            return false;
+        }
+        if (!self.isKnownJoined(room_id)) return error.NotJoined;
+        if (self.bot.isEncrypted(room_id)) return true;
+        self.checkUnencrypted(room_id, timeout) catch |err| {
+            if (err != error.EncryptedRoom) return err;
+            try self.bot.rememberEncrypted(room_id);
+            return true;
+        };
+        return false;
     }
 
     /// Makes the check of `sendEvent` before an upload.
@@ -979,7 +1112,7 @@ pub const Context = struct {
 ///
 /// `allocator` must be thread-safe.
 pub fn run(allocator: std.mem.Allocator, io: std.Io, options: Options, comptime commands: anytype) RunError!void {
-    return runAny(allocator, io, options, commands, void, "");
+    return runAny(allocator, io, options, commands, void, "", void, null);
 }
 
 /// Like `run`, but keeps its state in the SQLite database at `path` and resumes from it. Pass
@@ -993,14 +1126,38 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, options: Options, comptime 
 /// recognizes. The others have none, so a repeated `Context.createRoom` makes another room unless the
 /// request has an alias.
 ///
+/// Cannot read or answer encrypted rooms. See `runWithEncryption`.
+///
 /// Only one bot may use the database at a time. Calls to it block the thread.
 pub fn runWithStore(allocator: std.mem.Allocator, io: std.Io, options: Options, comptime commands: anytype, comptime Store: type, path: []const u8) RunError!void {
-    return runAny(allocator, io, options, commands, Store, path);
+    return runAny(allocator, io, options, commands, Store, path, void, null);
 }
 
-/// Keeps everything in memory if `Store` is `void`.
-fn runAny(allocator: std.mem.Allocator, io: std.Io, options: Options, comptime commands: anytype, comptime Store: type, path: []const u8) RunError!void {
+/// Like `runWithStore`, also in encrypted rooms, with the same commands, handlers and actions. Pass the
+/// `matrix_crypto` module as `Crypto`, which needs the build option `crypto`.
+///
+///     try bot.runWithEncryption(allocator, io, options, commands, matrix_sqlite.Store, "bot.db", matrix_crypto, .{
+///         .path = "bot-keys",
+///         .passphrase = passphrase,
+///         .decrypted_data = .refuse,
+///     });
+///
+/// Decrypts what arrives and encrypts what the bot sends, if the room is encrypted. The database keeps such events
+/// encrypted. State and redactions are never encrypted, and reactions show their emoji and target to the server.
+///
+/// An event whose key comes late, also after a restart, is handled once the key is there, so after newer events.
+/// `Options.max_recovered_age_ms` limits the wait. The bot skips an event if the sender does not own the device that
+/// encrypted it, or if it repeats an earlier message under another ID.
+///
+/// Only one bot may use the crypto store at a time. Nothing else may use the device of the access token.
+pub fn runWithEncryption(allocator: std.mem.Allocator, io: std.Io, options: Options, comptime commands: anytype, comptime Store: type, path: []const u8, comptime Crypto: type, encryption: EncryptionOptions) RunError!void {
+    return runAny(allocator, io, options, commands, Store, path, Crypto, encryption);
+}
+
+/// Keeps everything in memory if `Store` is `void`. `Crypto` needs a `Store`, or is `void`.
+fn runAny(allocator: std.mem.Allocator, io: std.Io, options: Options, comptime commands: anytype, comptime Store: type, path: []const u8, comptime Crypto: type, encryption: ?EncryptionOptions) RunError!void {
     const durable = Store != void;
+    const encrypts = Crypto != void;
     if (comptime command_line.problem(Context, commands)) |text| @compileError("matrix_bot: " ++ text);
     try options.invites.validate();
     if (options.prefix.len == 0 or !std.unicode.utf8ValidateSlice(options.prefix)) return error.InvalidPrefix;
@@ -1027,6 +1184,14 @@ fn runAny(allocator: std.mem.Allocator, io: std.Io, options: Options, comptime c
 
     var db: Store = if (durable) Store.open(io, allocator, path, .{ .user_id = who.user_id, .device_id = who.device_id orelse "" }) catch |err| return storageError(err);
     defer if (durable) db.close();
+    const machine = if (encrypts) try openMachine(Crypto, who, encryption.?) else {};
+    defer if (encrypts) machine.deinit() catch |err| log.warn("the crypto store did not close: {t}", .{err});
+    var crypto = if (encrypts) Crypto.Client.init(allocator, machine) else {};
+    defer if (encrypts) crypto.deinit();
+    if (encrypts) {
+        bot.encryption = .init(Crypto, &crypto);
+        bot.refuses_decrypted = encryption.?.decrypted_data == .refuse;
+    }
     if (durable) {
         bot.values.database = .init(Store, &db);
         try bot.restore(&db);
@@ -1036,6 +1201,9 @@ fn runAny(allocator: std.mem.Allocator, io: std.Io, options: Options, comptime c
             // An earlier run can have joined without saving that. The first sync tells whether an invite
             // is still open, so invites wait for it.
             try bot.drain(&db, true, false);
+            // A crash can leave keys ahead of the checkpoint. Let the first sync replay
+            // any redactions and membership changes before retrying waiting events.
+            bot.crypto_changed = true;
         }
     }
 
@@ -1049,7 +1217,7 @@ fn runAny(allocator: std.mem.Allocator, io: std.Io, options: Options, comptime c
         const asked_at = Bot.clock.now(io);
         var outcome = try client.next(.{
             // Waiting invites should not wait for the next event too.
-            .timeout_ms = if (resumed) 0 else bot.pollTimeoutMs(asked_at),
+            .timeout_ms = if (resumed or bot.wants_flush) 0 else bot.pollTimeoutMs(asked_at),
             .filter = "{\"room\":{\"state\":{\"lazy_load_members\":true}}}",
             // The first sync of a large account is slow.
             .timeout = if (first) .{ .duration = .{ .raw = .fromSeconds(10 * 60), .clock = .awake } } else null,
@@ -1072,14 +1240,71 @@ fn runAny(allocator: std.mem.Allocator, io: std.Io, options: Options, comptime c
                 }
                 if (durable) {
                     // Before any handler and before the next sync, which makes the server forget the batch.
-                    db.save(allocator, update.changes) catch |err| return storageError(err);
+                    if (encrypts) {
+                        try saveEncrypted(Crypto, &crypto, &bot, &update, Store, &db);
+                    } else db.save(allocator, update.changes) catch |err| return storageError(err);
                     if (first) db.startBot() catch |err| return storageError(err);
                     try bot.drain(&db, resumed, true);
+                    // Afterwards, because a redaction or a new join can end the wait.
+                    if (encrypts) try bot.retryChanged(&db);
                 } else for (update.changes.rooms) |room| try bot.handleRoom(room, first);
                 try bot.closeDue(asked_at);
                 try bot.runSchedules();
+                if (encrypts) try bot.retryChanged(&db);
             },
         }
+    }
+}
+
+/// The backend refuses a store of another account or device.
+fn openMachine(comptime Crypto: type, who: matrix.auth.Whoami, options: EncryptionOptions) RunError!*Crypto.Machine {
+    const device_id = who.device_id orelse {
+        log.warn("the access token has no device, which encryption needs", .{});
+        return error.EncryptionFailed;
+    };
+    return Crypto.Machine.openSqlite(options.path, options.passphrase, who.user_id, device_id) catch |err| Encryption.failed(err);
+}
+
+/// Saves the keys of a sync before its checkpoint, and then sends what the backend asks for.
+fn saveEncrypted(comptime Crypto: type, crypto: *Crypto.Client, bot: *Bot, update: *const matrix.SyncClient.Update, comptime Store: type, db: *Store) RunError!void {
+    bot.wants_flush = false;
+    const save = struct {
+        fn save(store: *Store, allocator: std.mem.Allocator, changes: matrix.SyncStore.Changes) Store.SaveError!void {
+            // The crypto store has taken them, and no handler reads them.
+            var kept = changes;
+            kept.to_device = &.{};
+            return store.save(allocator, kept);
+        }
+    }.save;
+    var outcome = Crypto.replay.applyUpdate(crypto, bot.io, bot.allocator, update, db, save, .{ .http = bot.client.http, .session = bot.client.session }) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.Canceled => return error.Canceled,
+        else => return Encryption.failed(err),
+    };
+    defer outcome.deinit(bot.allocator);
+    if (update.response.batch().to_device.events.len != 0) bot.crypto_changed = true;
+    switch (outcome) {
+        // The next run gets the same sync again, and the keys are already saved.
+        .commit_failed => |failure| return storageError(failure.err),
+        .committed => |committed| switch (committed.flush) {
+            .skipped => unreachable, // It has a target.
+            // The backend repeats these requests after the next sync.
+            .outcome => |flush| switch (flush) {
+                .flushed => |count| if (count != 0) {
+                    bot.crypto_changed = true;
+                },
+                .failed => |failure| {
+                    if (failure.sent_count != 0) bot.crypto_changed = true;
+                    log.warn("a request for encryption failed, retrying after the next sync: {?t}, {t}", .{ failure.kind, failure.reason });
+                },
+            },
+            .err => |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                error.Canceled => return error.Canceled,
+                error.ConcurrencyUnavailable => return error.ConcurrencyUnavailable,
+                else => return Encryption.failed(err),
+            },
+        },
     }
 }
 
@@ -1197,8 +1422,25 @@ const Bot = struct {
     /// For `Context.data`.
     values: Values,
     schedules: Schedules,
+    /// Null for a bot that cannot read or answer encrypted rooms.
+    encryption: ?Encryption = null,
+    /// See `EncryptionOptions.decrypted_data`.
+    refuses_decrypted: bool = false,
+    /// Like `Values.failure`, for the crypto store.
+    encryption_failed: bool = false,
+    /// Keys or devices may have come since `retryWaiting` began.
+    crypto_changed: bool = false,
+    /// An event waits for a request that goes out after the next sync. Set once per event, so that syncs without an
+    /// end cannot follow each other at once.
+    wants_flush: bool = false,
+    /// Encrypted events without a key, oldest first. Only with a database.
+    waiting: std.ArrayList(Waiting) = .empty,
+    /// Rooms that the server called encrypted in this run, as an answer to a request. Only with `encryption`.
+    encrypted_rooms: std.array_hash_map.String(void) = .empty,
     warned_encrypted: bool = false,
     warned_voters: bool = false,
+    warned_votes: bool = false,
+    warned_waiting: bool = false,
     /// `handleEvent` was canceled when only the `event` handler was left.
     canceled_partial: bool = false,
 
@@ -1226,6 +1468,27 @@ const Bot = struct {
         event_id: []const u8,
         value: Reaction,
     };
+
+    /// The database holds the event itself, still encrypted, in the timeline.
+    const Waiting = struct {
+        arena: std.heap.ArenaAllocator,
+        key: []const u8,
+        value: Record,
+        /// When it was sent, or for a live event when it arrived, because the clock of its server can be wrong.
+        since_ms: i64,
+        /// `wants_flush` was set for it in this run.
+        has_flushed: bool = false,
+
+        const Record = struct {
+            room_id: []const u8,
+            event_id: []const u8,
+            position: i64,
+            /// Only the `event` handler is left.
+            partial: bool = false,
+        };
+    };
+
+    const Handled = enum { finished, needs_key, needs_device };
 
     const Menu = struct {
         arena: std.heap.ArenaAllocator,
@@ -1266,6 +1529,10 @@ const Bot = struct {
         self.polls.deinit(self.allocator);
         for (self.menus.items) |*menu| menu.arena.deinit();
         self.menus.deinit(self.allocator);
+        for (self.waiting.items) |*entry| entry.arena.deinit();
+        self.waiting.deinit(self.allocator);
+        for (self.encrypted_rooms.keys()) |key| self.allocator.free(key);
+        self.encrypted_rooms.deinit(self.allocator);
         self.schedules.deinit();
         self.values.deinit();
     }
@@ -1281,6 +1548,7 @@ const Bot = struct {
             }
             try self.schedules.restore(timer.key, timer.due_ms, timer.json);
         }
+        if (self.encryption != null) try self.restoreWaiting(db);
 
         var polls = db.botTimers(self.allocator, .poll) catch |err| return storageError(err);
         defer polls.deinit();
@@ -1311,6 +1579,144 @@ const Bot = struct {
         }
     }
 
+    fn restoreWaiting(self: *Bot, db: anytype) RunError!void {
+        var saved = db.botTimers(self.allocator, .encrypted) catch |err| return storageError(err);
+        defer saved.deinit();
+        for (saved.items) |timer| {
+            if (self.waiting.items.len == max_waiting_events) break;
+            try self.waiting.ensureUnusedCapacity(self.allocator, 1);
+            var arena: std.heap.ArenaAllocator = .init(self.allocator);
+            errdefer arena.deinit();
+            const a = arena.allocator();
+            const record = std.json.parseFromSliceLeaky(Waiting.Record, a, timer.json, .{ .allocate = .alloc_always, .ignore_unknown_fields = true }) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                else => {
+                    log.warn("ignored a damaged waiting event in the database", .{});
+                    arena.deinit();
+                    continue;
+                },
+            };
+            const key = try std.fmt.allocPrint(a, "{d}", .{record.position});
+            if (!std.mem.eql(u8, key, timer.key)) {
+                log.warn("ignored a damaged waiting event in the database", .{});
+                arena.deinit();
+                continue;
+            }
+            self.waiting.appendAssumeCapacity(.{ .key = key, .value = record, .since_ms = timer.due_ms, .arena = arena });
+        }
+        std.mem.sortUnstable(Waiting, self.waiting.items, {}, struct {
+            fn isOlder(_: void, a: Waiting, b: Waiting) bool {
+                return a.value.position < b.value.position;
+            }
+        }.isOlder);
+    }
+
+    /// Keeps an event for `retryWaiting`. Saved before the event counts as finished.
+    fn keepWaiting(self: *Bot, room_id: []const u8, raw: matrix.sync.RawEvent, position: i64, since_ms: i64, partial: bool, needs_device: bool) RunError!void {
+        var oldest_in_room: usize = 0;
+        var in_room: usize = 0;
+        for (self.waiting.items, 0..) |entry, index| if (std.mem.eql(u8, entry.value.room_id, room_id)) {
+            if (in_room == 0) oldest_in_room = index;
+            in_room += 1;
+        };
+        const is_room_full = in_room >= max_waiting_events_per_room;
+        if (is_room_full or self.waiting.items.len >= max_waiting_events) {
+            if (!self.warned_waiting) log.warn("too many encrypted events wait for their keys, so the bot gives up on the oldest ones", .{});
+            self.warned_waiting = true;
+            try self.stopWaiting(if (is_room_full) oldest_in_room else 0);
+        }
+        try self.waiting.ensureUnusedCapacity(self.allocator, 1);
+        var arena: std.heap.ArenaAllocator = .init(self.allocator);
+        errdefer arena.deinit();
+        const a = arena.allocator();
+        var entry: Waiting = .{
+            .key = try std.fmt.allocPrint(a, "{d}", .{position}),
+            .value = .{
+                .room_id = try a.dupe(u8, room_id),
+                .event_id = try raw.eventIdAlloc(a) orelse return arena.deinit(), // The database has only events with an ID.
+                .position = position,
+                .partial = partial,
+            },
+            .since_ms = since_ms,
+            .arena = undefined,
+        };
+        try self.values.saveTimer(.encrypted, entry.key, since_ms, try std.json.Stringify.valueAlloc(a, entry.value, .{}));
+        entry.arena = arena;
+        if (needs_device) self.wantFlush(&entry);
+        self.waiting.appendAssumeCapacity(entry);
+    }
+
+    fn wantFlush(self: *Bot, entry: *Waiting) void {
+        if (entry.has_flushed) return;
+        entry.has_flushed = true;
+        self.wants_flush = true;
+    }
+
+    fn isWaiting(self: *const Bot, position: i64) bool {
+        return for (self.waiting.items) |entry| {
+            if (entry.value.position == position) break true;
+        } else false;
+    }
+
+    fn stopWaiting(self: *Bot, index: usize) Values.Failure!void {
+        try self.values.deleteTimer(.encrypted, self.waiting.items[index].key);
+        var entry = self.waiting.orderedRemove(index);
+        entry.arena.deinit();
+    }
+
+    /// Ends, because only an event that stops waiting can send something and so change the keys again.
+    fn retryChanged(self: *Bot, db: anytype) RunError!void {
+        while (self.crypto_changed) {
+            self.crypto_changed = false;
+            try self.retryWaiting(db);
+        }
+    }
+
+    /// Whether `found` is still the encrypted event that waits, in a joined room. A damaged row must not run another one.
+    fn canRetry(self: *Bot, waiting: Waiting.Record, found: anytype) error{OutOfMemory}!bool {
+        const room = self.client.store.room(waiting.room_id) orelse return false;
+        if (room.membership != .join or found.len == 0) return false;
+        if (found[0].position != waiting.position or !std.mem.eql(u8, found[0].event_id, waiting.event_id)) return false;
+        var arena: std.heap.ArenaAllocator = .init(self.allocator);
+        defer arena.deinit();
+        const event = try decodeEvent(arena.allocator(), found[0].event) orelse return false;
+        return std.mem.eql(u8, event.event_type, "m.room.encrypted");
+    }
+
+    /// Handles the events whose keys have come, oldest first, and gives up on those over the age limit.
+    fn retryWaiting(self: *Bot, db: anytype) RunError!void {
+        var index: usize = 0;
+        while (index < self.waiting.items.len) {
+            try self.io.checkCancel();
+            const entry = self.waiting.items[index];
+            var page = db.timeline(self.allocator, entry.value.room_id, entry.value.position +| 1, 1) catch |err| return storageError(err);
+            defer page.deinit();
+            const is_old = self.isTooOld(entry.since_ms) orelse true;
+            if (!try self.canRetry(entry.value, page.items) or (is_old and !self.isForPoll(entry.value.room_id, entry.since_ms))) {
+                log.info("gave up on an encrypted event without a key", .{});
+                try self.stopWaiting(index);
+                continue;
+            }
+            const handled = self.handleEvent(entry.value.room_id, page.items[0].event, if (is_old) .old else .timeline, entry.value.partial) catch |err| {
+                if (self.canceled_partial) {
+                    var partial = entry.value;
+                    partial.partial = true;
+                    const json = try std.json.Stringify.valueAlloc(self.allocator, partial, .{});
+                    defer self.allocator.free(json);
+                    try self.values.saveTimer(.encrypted, entry.key, entry.since_ms, json);
+                }
+                return err;
+            };
+            try self.checkValues();
+            if (handled == .finished) {
+                try self.stopWaiting(index);
+                continue;
+            }
+            if (handled == .needs_device) self.wantFlush(&self.waiting.items[index]);
+            index += 1;
+        }
+    }
+
     /// Everything except the votes.
     fn savePoll(self: *Bot, poll: *const OpenPoll) Values.Failure!void {
         if (self.values.database == null) return;
@@ -1327,7 +1733,8 @@ const Bot = struct {
     }
 
     /// A handler can ignore the error of `Context.data`, and its event must not count as finished then.
-    fn checkValues(self: *const Bot) error{ StorageFailed, OutOfMemory }!void {
+    fn checkValues(self: *const Bot) error{ StorageFailed, EncryptionFailed, OutOfMemory }!void {
+        if (self.encryption_failed) return error.EncryptionFailed;
         if (self.values.failure) |err| return err;
     }
 
@@ -1473,12 +1880,13 @@ const Bot = struct {
         }
     };
 
-    /// Notes what a timeline event means for the open polls, whether or not a handler gets it.
-    fn observe(self: *Bot, room_id: []const u8, event: matrix.Event) Values.Failure!void {
-        if (self.polls.items.len == 0 and self.menus.items.len == 0) return;
+    /// Notes what a timeline event means for the open polls and waiting events, whether or not a handler gets it.
+    fn observe(self: *Bot, room_id: []const u8, event: matrix.Event, was_encrypted: bool) Values.Failure!void {
+        if (self.polls.items.len == 0 and self.menus.items.len == 0 and self.waiting.items.len == 0) return;
         const event_id = (event.event_id orelse return).bytes;
         const sender = (event.sender orelse return).bytes;
         if (std.mem.eql(u8, event.event_type, "m.room.redaction")) {
+            if (self.waiting.items.len != 0) try self.stopRedacted(room_id, event);
             const target = try self.redactedEvent(room_id, event) orelse return;
             var position = self.menus.items.len;
             while (position != 0) {
@@ -1514,7 +1922,7 @@ const Bot = struct {
                 if (poll.started_ms == sent_ms) continue;
                 poll.started_ms = sent_ms;
                 try self.savePoll(poll);
-            } else if (poll.isVote(event) and !self.isEncrypted(room_id)) switch (try poll.add(event, sent_ms)) {
+            } else if (poll.isVote(event) and self.countsVote(room_id, was_encrypted)) switch (try poll.add(event, sent_ms)) {
                 .added => try self.values.saveVotes(poll.id(), sender, poll.votes.get(sender).?.items),
                 .ignored => {},
                 .full => if (!self.warned_voters) {
@@ -1525,15 +1933,26 @@ const Bot = struct {
         }
     }
 
+    fn countsVote(self: *Bot, room_id: []const u8, was_encrypted: bool) bool {
+        if (!self.isEncrypted(room_id)) return true;
+        if (!was_encrypted) return false;
+        // The room was not encrypted when the poll started. Memory alone would give another result after a restart.
+        if (!self.refuses_decrypted) return true;
+        if (!self.warned_votes) log.warn("ignored encrypted votes, which the database would show", .{});
+        self.warned_votes = true;
+        return false;
+    }
+
     fn closeMenu(self: *Bot, position: usize) void {
         var menu = self.menus.orderedRemove(position);
         menu.arena.deinit();
     }
 
     /// Closes the menu that offers the reaction to its sender, and returns the place of the key in it.
-    fn takeChoice(self: *Bot, room_id: []const u8, reaction: Reaction, sent_ms: ?i64) ?usize {
+    fn takeChoice(self: *Bot, room_id: []const u8, reaction: Reaction, sent_ms: ?i64, was_encrypted: bool) ?usize {
         // Not the reactions that make the menu, which `Options.own_events` lets through.
-        if (self.isOwn(reaction.sender) or self.options.handlers.choice == null or self.isEncrypted(room_id)) return null;
+        if (self.isOwn(reaction.sender) or self.options.handlers.choice == null) return null;
+        if (!was_encrypted and self.isEncrypted(room_id)) return null;
         for (self.menus.items, 0..) |*menu, position| {
             if (!menu.isOn(room_id, reaction.target)) continue;
             if (menu.user) |user| if (!std.mem.eql(u8, user, reaction.sender)) continue;
@@ -1548,8 +1967,18 @@ const Bot = struct {
 
     /// Plaintext in such a room proves no sender, because anyone between the sender and the bot can write it.
     fn isEncrypted(self: *const Bot, room_id: []const u8) bool {
-        const room = self.client.store.room(room_id) orelse return false;
-        return room.stateEvent("m.room.encryption", "") != null;
+        if (self.client.store.room(room_id)) |room| if (room.stateEvent("m.room.encryption", "") != null) return true;
+        // The server can have hidden the state, or no sync has brought it yet.
+        if (self.encrypted_rooms.contains(room_id)) return true;
+        return if (self.encryption) |encryption| encryption.hasKeys(room_id) else false;
+    }
+
+    /// Encryption is permanent, so a later answer that denies it is wrong.
+    fn rememberEncrypted(self: *Bot, room_id: []const u8) error{OutOfMemory}!void {
+        if (self.encrypted_rooms.contains(room_id)) return;
+        const key = try self.allocator.dupe(u8, room_id);
+        errdefer self.allocator.free(key);
+        try self.encrypted_rooms.put(self.allocator, key, {});
     }
 
     fn isCreated(self: *const Bot, room_id: []const u8) bool {
@@ -1571,12 +2000,13 @@ const Bot = struct {
             for (room.state) |write| {
                 if (!std.mem.eql(u8, write.key.event_type, "m.room.member") or !self.isOwn(write.key.state_key)) continue;
                 try self.decideInvite({}, room.room_id, write.event);
-                return self.handleEvent(room.room_id, write.event, .invite, false);
+                _ = try self.handleEvent(room.room_id, write.event, .invite, false);
+                return;
             }
             return;
         }
         if (first) return;
-        for (room.timeline[try self.historyLen(room.timeline)..]) |item| try self.handleEvent(room.room_id, item.event, .timeline, false);
+        for (room.timeline[try self.historyLen(room.timeline)..]) |item| _ = try self.handleEvent(room.room_id, item.event, .timeline, false);
     }
 
     /// Handles everything that `db` holds and that no run has finished, oldest first. `resumed` applies
@@ -1610,20 +2040,25 @@ const Bot = struct {
                 },
                 .event => |it| if (!try self.joinedSince(db, &join, it.room, it.position + 1)) {
                     const recovered = resumed or gap_room == it.room.key;
-                    if (recovered and self.isTooOld(try sentAt(arena.allocator(), it.event)) orelse true) {
-                        too_old += 1;
-                        // Not for a vote, as long as the poll is open.
-                        if (self.polls.items.len != 0) if (try decodeEvent(arena.allocator(), it.event)) |event| try self.observe(it.room.id, event);
-                    } else self.handleEvent(it.room.id, it.event, .timeline, it.partial) catch |err| {
-                        if (self.canceled_partial) db.markBotPartial(item) catch |failure| return storageError(failure);
-                        return err;
-                    };
+                    const sent_ms = if (recovered) try sentAt(arena.allocator(), it.event) else self.wallMs();
+                    const is_old = recovered and self.isTooOld(sent_ms) orelse true;
+                    if (is_old) too_old += 1;
+                    // A vote counts at any age, as long as the poll is open, and an old event can end the wait of another.
+                    if (!self.isWaiting(it.position) and (!is_old or self.polls.items.len != 0 or self.waiting.items.len != 0)) {
+                        const handled = self.handleEvent(it.room.id, it.event, if (is_old) .old else .timeline, it.partial) catch |err| {
+                            if (self.canceled_partial) db.markBotPartial(item) catch |failure| return storageError(failure);
+                            return err;
+                        };
+                        if (handled != .finished) if (sent_ms) |since_ms| if (!is_old or self.isForPoll(it.room.id, since_ms)) {
+                            try self.keepWaiting(it.room.id, it.event, it.position, since_ms, it.partial, handled == .needs_device);
+                        };
+                    }
                 },
                 .invite => |it| {
                     if (!invites) return;
                     // Saved before the handler, which can run again without a second decision.
                     try self.decideInvite(db, it.room.id, it.event);
-                    try self.handleEvent(it.room.id, it.event, .invite, false);
+                    _ = try self.handleEvent(it.room.id, it.event, .invite, false);
                 },
             }
             try self.checkValues();
@@ -1734,20 +2169,52 @@ const Bot = struct {
         return !std.mem.eql(u8, string(previous) orelse "leave", "join");
     }
 
-    /// The only way in for events, so that decryption has one place to go. Skips malformed ones.
-    /// `partial` calls only the `event` handler.
-    fn handleEvent(self: *Bot, room_id: []const u8, raw: matrix.sync.RawEvent, source: enum { timeline, invite }, partial: bool) RunError!void {
+    /// The only way in for events, so that none can miss the decryption. Skips malformed ones and those that prove no
+    /// sender. `old` calls no handler, and `partial` only the `event` handler. `needs_key` and `needs_device` mean that nothing
+    /// happened yet.
+    fn handleEvent(self: *Bot, room_id: []const u8, raw: matrix.sync.RawEvent, source: enum { timeline, old, invite }, partial: bool) RunError!Handled {
         try self.io.checkCancel();
         var arena: std.heap.ArenaAllocator = .init(self.allocator);
         defer arena.deinit();
         const decoded = raw.decode(arena.allocator()) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
-            error.InvalidEvent => return,
+            error.InvalidEvent => return .finished,
         };
-        const event = decoded.value;
-        const sender = (event.sender orelse return).bytes;
-        if (source == .timeline) try self.observe(room_id, event);
-        if (!self.options.own_events and self.isOwn(sender)) return;
+        var event = decoded.value;
+        const sender = (event.sender orelse return .finished).bytes;
+        var was_encrypted = false;
+        if (source != .invite) {
+            if (std.mem.eql(u8, event.event_type, "m.room.encrypted")) if (self.encryption) |encryption| {
+                const event_id = (event.event_id orelse return .finished).bytes;
+                const refusal: ?[]const u8 = switch (try encryption.open(self.io, arena.allocator(), room_id, event)) {
+                    .event => |opened| refusal: {
+                        // Before the handler, which can run again for the same event.
+                        if (!try self.values.claimMessage(opened.message_key, event_id)) break :refusal "repeated message";
+                        event = opened.event;
+                        was_encrypted = true;
+                        break :refusal null;
+                    },
+                    .needs_key => return .needs_key,
+                    .needs_device => return .needs_device,
+                    .refused => |reason| reason,
+                };
+                if (refusal) |reason| {
+                    log.warn("skipped an encrypted event: {s}", .{reason});
+                    return .finished;
+                }
+            };
+            // What came before the bot joined is history.
+            if (self.waiting.items.len != 0 and !was_encrypted and try self.isOwnJoin(raw)) {
+                var index = self.waiting.items.len;
+                while (index != 0) {
+                    index -= 1;
+                    if (std.mem.eql(u8, self.waiting.items[index].value.room_id, room_id)) try self.stopWaiting(index);
+                }
+            }
+            try self.observe(room_id, event, was_encrypted);
+            if (source == .old) return .finished;
+        }
+        if (!self.options.own_events and self.isOwn(sender)) return .finished;
         var ctx: Context = .{
             .bot = self,
             .allocator = arena.allocator(),
@@ -1757,40 +2224,41 @@ const Bot = struct {
             .sender = sender,
             .event_id = if (event.event_id) |id| id.bytes else null,
             .event = event,
+            .was_encrypted = was_encrypted,
             .user_data = self.options.user_data,
             .prefix = self.options.prefix,
             .relation = matrix.relations.decode(event.raw),
         };
         const handlers: Handlers = if (partial) .{ .event = self.options.handlers.event } else self.options.handlers;
         if (source == .invite) {
-            const member = Member.parse(event) catch return;
+            const member = Member.parse(event) catch return .finished;
             if (member.membership == .invite) self.call(&ctx, "invite", handlers.invite, member);
-            return;
+            return .finished;
         }
 
         if (event.state_key != null) {
             if (Member.parse(event)) |member| self.call(&ctx, "member", handlers.member, member) else |_| {}
         } else if (event.content == .message) {
             var message: Message = .{ .msgtype = event.content.message.msgtype, .body = event.content.message.body };
-            if (!self.options.notices and isNotice(message.msgtype)) return;
+            if (!self.options.notices and isNotice(message.msgtype)) return .finished;
             if (ctx.relation == .edit) {
-                if (!self.options.edits) return;
+                if (!self.options.edits) return .finished;
                 const content = ctx.relation.edit.new_content;
                 message = .{
-                    .msgtype = string(field(content, "msgtype")) orelse return,
-                    .body = string(field(content, "body")) orelse return,
+                    .msgtype = string(field(content, "msgtype")) orelse return .finished,
+                    .body = string(field(content, "body")) orelse return .finished,
                     .edits = ctx.relation.edit.target,
                 };
-                if (!self.options.notices and isNotice(message.msgtype)) return;
+                if (!self.options.notices and isNotice(message.msgtype)) return .finished;
             }
             // In place of the `message` handler, so that one specific handler counts the actions.
             if (partial or !try self.runCommand(self, &ctx, message)) self.call(&ctx, "message", handlers.message, message);
         } else if (ctx.relation == .edit) {
-            if (!self.options.edits) return;
+            if (!self.options.edits) return .finished;
         } else if (ctx.relation == .reaction) {
             const reaction: Reaction = .{ .target = ctx.relation.reaction.target, .key = ctx.relation.reaction.key, .sender = sender };
             if (handlers.reaction_removed != null) try self.remember(room_id, ctx.event_id.?, reaction);
-            if (self.takeChoice(room_id, reaction, timestamp(event))) |index| {
+            if (self.takeChoice(room_id, reaction, timestamp(event), was_encrypted)) |index| {
                 // After a restart the event goes to `reaction`, which must not reuse these transaction IDs.
                 ctx.actions = 3 << 32;
                 self.call(&ctx, "choice", handlers.choice, Choice{ .target = reaction.target, .key = reaction.key, .index = index });
@@ -1803,7 +2271,7 @@ const Bot = struct {
             }
         } else if (std.mem.eql(u8, event.event_type, "m.room.encrypted") and !self.warned_encrypted) {
             self.warned_encrypted = true;
-            log.warn("received an encrypted event, which this bot cannot read or answer", .{});
+            log.warn("received an encrypted event, which only a bot of runWithEncryption can read and answer", .{});
         }
         // First, because a cancellation marks the specific handler as finished.
         try self.checkValues();
@@ -1814,6 +2282,7 @@ const Bot = struct {
         // Its transaction IDs must not depend on what the specific handler did, which a resumed run skips.
         ctx.actions = 1 << 32;
         self.call(&ctx, "event", handlers.event, event);
+        return .finished;
     }
 
     /// Joins the room of an invite if the policy allows it. Decides once per invite: one that the server
@@ -1926,6 +2395,21 @@ const Bot = struct {
             if (std.mem.eql(u8, known.event_id, target) and std.mem.eql(u8, known.room_id, room_id)) return self.reactions.orderedRemove(index);
         }
         return null;
+    }
+
+    /// Ends the wait of the event that a redaction names. If the room version is unknown, both places count: it is safer
+    /// to lose a command than to run a redacted one.
+    fn stopRedacted(self: *Bot, room_id: []const u8, redaction: matrix.Event) Values.Failure!void {
+        const inside = try self.redactsInContent(room_id);
+        const targets = [_]?[]const u8{
+            if (inside orelse true) string(field(field(redaction.raw, "content"), "redacts")) else null,
+            if (inside orelse false) null else string(field(redaction.raw, "redacts")),
+        };
+        for (targets) |target| for (self.waiting.items, 0..) |entry, index| {
+            if (!std.mem.eql(u8, entry.value.event_id, target orelse break) or !std.mem.eql(u8, entry.value.room_id, room_id)) continue;
+            try self.stopWaiting(index);
+            break;
+        };
     }
 
     /// The event ID that an `m.room.redaction` names. Null if the room version is unknown.
@@ -2097,8 +2581,8 @@ fn Router(comptime commands: anytype) type {
             } else false;
             if (!known) return false;
             // Anyone between the sender and the bot can write plaintext, so there it proves no sender.
-            const room = self.client.store.room(ctx.room_id) orelse return false;
-            if (room.stateEvent("m.room.encryption", "") != null) {
+            if (self.client.store.room(ctx.room_id) == null) return false;
+            if (!ctx.was_encrypted and self.isEncrypted(ctx.room_id)) {
                 log.warn("ignored a plaintext command in an encrypted room", .{});
                 return false;
             }

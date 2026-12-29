@@ -213,7 +213,7 @@ pub fn build(b: *std.Build) void {
         live_step.dependOn(&b.addFail("test-live needs SQLite, -Dcrypto=true, -Dlive-server=<name> and -Dlive-users=<name>,<name>").step);
     }
     if (crypto_enabled) {
-        addCrypto(b, target, optimize, use_llvm, matrix, sqlite_module, check, test_step, bench, run_core_bench, live_step, live_server);
+        addCrypto(b, target, optimize, use_llvm, matrix, matrix_bot, sqlite_module, check, test_step, bench, run_core_bench, live_step, live_server);
     }
 
     const examples = b.step("examples", "Compile SDK examples");
@@ -286,6 +286,7 @@ fn addCrypto(
     optimize: std.builtin.OptimizeMode,
     use_llvm: ?bool,
     matrix: *std.Build.Module,
+    matrix_bot: *std.Build.Module,
     sqlite_module: ?*std.Build.Module,
     check: *std.Build.Step,
     test_step: *std.Build.Step,
@@ -421,6 +422,24 @@ fn addCrypto(
         run_replay_sqlite.enableTestRunnerMode();
         test_crypto.dependOn(&run_replay_sqlite.step);
         test_step.dependOn(&run_replay_sqlite.step);
+
+        const bot_tests = b.addTest(.{ .use_llvm = use_llvm, .root_module = b.createModule(.{
+            .root_source_file = b.path("tests/bot_encryption.zig"),
+            .target = target,
+            .optimize = optimize,
+            .imports = &.{
+                .{ .name = "matrix", .module = matrix },
+                .{ .name = "matrix_bot", .module = matrix_bot },
+                .{ .name = "matrix_sqlite", .module = sqlite },
+                .{ .name = "matrix_crypto", .module = matrix_crypto },
+            },
+        }) });
+        check.dependOn(&bot_tests.step);
+        const run_bot_tests = b.addRunFile(test_files.addCopyFile(bot_tests.getEmittedBin(), b.fmt("test-bot-encryption{s}", .{exe_ext})));
+        run_bot_tests.enableTestRunnerMode();
+        test_crypto.dependOn(&run_bot_tests.step);
+        test_step.dependOn(&run_bot_tests.step);
+        b.step("test-bot-encryption", "Run bot tests in encrypted rooms").dependOn(&run_bot_tests.step);
 
         const integration = b.addSystemCommand(&.{"sh"});
         integration.addFileArg(b.path("infra/synapse/check_crypto.sh"));

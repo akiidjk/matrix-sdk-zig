@@ -162,7 +162,8 @@ const migrations = [_][]const u8{
     // one at `partial` was marked by `markBotPartial`. `bot_value` holds the invites of `settleInvite`
     // and, in namespaces that start with `app:`, the values of `putBotValue`. Otherwise it and `bot_schedule`
     // are reserved for the data of bots: `bot_schedule` holds each `BotTimer` by the name of its kind, with
-    // `due_at` in milliseconds of the wall clock, and `bot_value` the votes of `putBotVotes`.
+    // `due_at` in milliseconds of the wall clock, and `bot_value` the votes of `putBotVotes` and the messages of
+    // `claimBotMessage`.
     \\CREATE TABLE bot_progress (
     \\  id INTEGER PRIMARY KEY CHECK (id = 1),
     \\  cursor INTEGER NOT NULL,
@@ -980,7 +981,8 @@ pub const BotTimer = struct {
     /// Not encrypted, like everything in the database.
     json: []const u8,
 
-    pub const Kind = enum { schedule, poll };
+    /// `encrypted` is an event that waits for its key since `due_ms`.
+    pub const Kind = enum { schedule, poll, encrypted };
 };
 
 /// The saved timers of one kind, by time.
@@ -1046,6 +1048,21 @@ pub fn putBotVotes(self: *Store, allocator: std.mem.Allocator, poll: []const u8,
 
 fn votesNamespaceAlloc(allocator: std.mem.Allocator, poll: []const u8) error{OutOfMemory}![]const u8 {
     return std.mem.concat(allocator, u8, &.{ "vote:", poll });
+}
+
+/// Records under which event ID an encrypted message arrived first. False if that was another one, so that the server
+/// replays the message. `message_key` names the message in its session. Kept forever. On error nothing changes.
+pub fn claimBotMessage(self: *Store, message_key: []const u8, event_id: []const u8) Connection.Error!bool {
+    // Not valid JSON on its own, but no other function reads it.
+    var insert = try self.connection.prepare(
+        \\INSERT INTO bot_value (namespace, key, json) VALUES (?, ?, ?) ON CONFLICT DO UPDATE SET json = json RETURNING json
+    );
+    defer insert.deinit();
+    try insert.bind(&.{ .{ .blob = "message" }, .{ .blob = message_key }, .{ .blob = event_id } });
+    if (!try insert.step()) return error.Unexpected;
+    const is_first = std.mem.eql(u8, try insert.blob(0), event_id);
+    while (try insert.step()) {} // Commits.
+    return is_first;
 }
 
 /// Sets `partial` of an event that `nextBotItem` returned last, for an application that stops halfway

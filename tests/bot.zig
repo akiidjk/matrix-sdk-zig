@@ -818,6 +818,24 @@ test "encryption known from sync counts even if the server denies it" {
     try std.testing.expectEqual(4, home.server.requests.load(.acquire));
 }
 
+test "without crypto an encrypted event reaches only the event handler and gets no answer" {
+    var home: Homeserver = .{ .batches = &.{ joined("s1", ""), joined("s2", "{\"type\":\"m.room.encrypted\",\"event_id\":\"$1\",\"sender\":\"@alice:example.org\",\"content\":{\"algorithm\":\"m.megolm.v1.aes-sha2\",\"session_id\":\"s\",\"ciphertext\":\"AwgA\"}}") }, .encrypted = true };
+    defer home.deinit();
+    var seen: Transcript = .{};
+    defer seen.deinit();
+    try runAll(&home, options(.{ .message = Transcript.message, .event = struct {
+        fn run(ctx: *bot.Context, event: matrix.Event) !void {
+            try std.testing.expectEqualStrings("m.room.encrypted", event.event_type);
+            try std.testing.expect(!ctx.was_encrypted);
+            try std.testing.expectError(error.EncryptedRoom, ctx.reply("x"));
+            ctx.userData(Transcript).entered.set(ctx.io);
+        }
+    }.run }, &seen));
+    try std.testing.expect(seen.entered.isSet());
+    try std.testing.expectEqualStrings("", seen.lines.items);
+    try std.testing.expectEqualStrings("", home.sent.items);
+}
+
 fn announceInvite(ctx: *bot.Context, _: matrix.community_events.Member) !void {
     try std.testing.expectError(error.NotJoined, ctx.react("x"));
     try std.testing.expectError(error.MissingEventId, ctx.send("!room:example.org", .{ .body = "invited" }));

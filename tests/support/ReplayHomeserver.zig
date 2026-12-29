@@ -10,6 +10,8 @@ pub const bob = "@bob:example.org";
 pub const bob_device = "BOB";
 pub const room_id = "!room:example.org";
 pub const encoded_room = "%21room%3Aexample.org";
+pub const new_room_id = "!new:example.org";
+const encoded_new_room = "%21new%3Aexample.org";
 pub const passphrase = "synthetic-outbox-passphrase";
 
 pub fn makeSession(
@@ -65,6 +67,19 @@ pub const ReplayHomeserver = struct {
     sync_response_json: ?[]const u8 = null,
     drop_next_put_response: bool = false,
     expected_alice_token: []const u8 = "tok-alice",
+    /// In place of `sync_response_json`: batch `n` after token `s<n>`, and then the token is rejected.
+    sync_batches: ?[]const []const u8 = null,
+    /// Target and body of each timeline event that arrives in plaintext, one per line.
+    plaintext: std.ArrayList(u8) = .empty,
+    /// How many `sync` requests asked for an answer at once.
+    quick_syncs: usize = 0,
+    /// How many of the next `keys/query` requests fail.
+    fail_queries: usize = 0,
+    /// Once bob's devices were queried, fail the queries for other users.
+    query_only_bob: bool = false,
+    has_queried_bob: bool = false,
+    /// The body of the last upload.
+    upload: std.ArrayList(u8) = .empty,
 
     pub fn start(self: *ReplayHomeserver, io: std.Io, allocator: std.mem.Allocator) !void {
         const addr = try std.Io.net.IpAddress.parseIp4("127.0.0.1", 0);
@@ -126,6 +141,8 @@ pub const ReplayHomeserver = struct {
         }
         self.txn_event_ids.deinit(self.allocator);
 
+        self.plaintext.deinit(self.allocator);
+        self.upload.deinit(self.allocator);
         for (self.room_events.items) |ev| self.allocator.free(ev);
         self.room_events.deinit(self.allocator);
     }
@@ -221,12 +238,14 @@ pub const ReplayHomeserver = struct {
         delay_ms: u64 = 0,
     };
 
-    fn dispatch(self: *ReplayHomeserver, method: []const u8, target: []const u8, auth_token: []const u8, body: []const u8) !Reply {
+    fn dispatch(self: *ReplayHomeserver, method: []const u8, full_target: []const u8, auth_token: []const u8, body: []const u8) !Reply {
         try self.mutex.lock(self.io);
         defer self.mutex.unlock(self.io);
         var arena = std.heap.ArenaAllocator.init(self.allocator);
         defer arena.deinit();
         const a = arena.allocator();
+        // A room that a test creates behaves like the first one.
+        const target = try std.mem.replaceOwned(u8, a, full_target, encoded_new_room, encoded_room);
 
         const sender: []const u8 = if (std.mem.eql(u8, auth_token, self.expected_alice_token))
             alice
@@ -239,7 +258,25 @@ pub const ReplayHomeserver = struct {
             };
         };
 
+        if (std.mem.endsWith(u8, target, "/account/whoami")) return .{ .body = try std.json.Stringify.valueAlloc(self.allocator, .{
+            .user_id = sender,
+            .device_id = if (std.mem.eql(u8, sender, alice)) alice_device else bob_device,
+        }, .{}) };
+        if (std.mem.eql(u8, target, "/_matrix/client/v3/createRoom"))
+            return .{ .body = try self.allocator.dupe(u8, "{\"room_id\":\"" ++ new_room_id ++ "\"}") };
+        if (std.mem.startsWith(u8, target, "/_matrix/media/v3/upload")) {
+            self.upload.clearRetainingCapacity();
+            try self.upload.appendSlice(self.allocator, body);
+            return .{ .body = try self.allocator.dupe(u8, "{\"content_uri\":\"mxc://example.org/media\"}") };
+        }
+
         if (std.mem.eql(u8, method, "GET") and std.mem.startsWith(u8, target, "/_matrix/client/v3/sync")) {
+            if (std.mem.find(u8, target, "timeout=0&") != null or std.mem.endsWith(u8, target, "timeout=0")) self.quick_syncs += 1;
+            if (self.sync_batches) |batches| {
+                const since = if (std.mem.find(u8, target, "&since=s")) |at| target[at + "&since=s".len] - '0' else 0;
+                if (since < batches.len) return .{ .body = try self.allocator.dupe(u8, batches[since]) };
+                return .{ .status = "401 Unauthorized", .body = try self.allocator.dupe(u8, "{\"errcode\":\"M_UNKNOWN_TOKEN\",\"error\":\"synthetic\"}") };
+            }
             const sync_body = self.sync_response_json orelse "{\"next_batch\":\"s-empty\"}";
             return .{ .body = try self.allocator.dupe(u8, sync_body) };
         }
@@ -301,6 +338,12 @@ pub const ReplayHomeserver = struct {
         }
 
         if (std.mem.eql(u8, method, "POST") and std.mem.eql(u8, target, "/_matrix/client/v3/keys/query")) {
+            const has_bob = std.mem.find(u8, body, "\"" ++ bob ++ "\"") != null;
+            if (self.fail_queries > 0 or (self.query_only_bob and self.has_queried_bob and !has_bob)) {
+                self.fail_queries -|= 1;
+                return .{ .status = "400 Bad Request", .body = try self.allocator.dupe(u8, "{}") };
+            }
+            if (has_bob) self.has_queried_bob = true;
             const parsed = try std.json.parseFromSliceLeaky(std.json.Value, a, body, .{});
             var dk_out: std.json.ObjectMap = .empty;
             var it = parsed.object.get("device_keys").?.object.iterator();
@@ -389,7 +432,7 @@ pub const ReplayHomeserver = struct {
             return .{ .body = try self.allocator.dupe(u8, "{}") };
         }
 
-        if (std.mem.eql(u8, method, "GET") and std.mem.eql(u8, target, "/_matrix/client/v3/rooms/" ++ encoded_room ++ "/state/m.room.encryption/")) {
+        if (std.mem.eql(u8, method, "GET") and std.mem.eql(u8, std.mem.trimEnd(u8, target, "/"), "/_matrix/client/v3/rooms/" ++ encoded_room ++ "/state/m.room.encryption")) {
             return .{
                 .status = self.encryption_status,
                 .body = try self.allocator.dupe(u8, self.encryption_json),
@@ -452,6 +495,11 @@ pub const ReplayHomeserver = struct {
                 .body = try std.json.Stringify.valueAlloc(self.allocator, .{ .event_id = event_id }, .{}),
                 .delay_ms = delay,
             };
+        }
+
+        if (std.mem.eql(u8, method, "PUT") and std.mem.find(u8, target, "/send/") != null) {
+            try self.plaintext.print(self.allocator, "{s} {s}\n", .{ target, body });
+            return .{ .body = try self.allocator.dupe(u8, "{\"event_id\":\"$plain\"}") };
         }
 
         return error.UnexpectedTarget;

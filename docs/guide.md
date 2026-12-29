@@ -57,6 +57,31 @@ If the database fails, `runWithStore` returns `error.StorageFailed` and the log 
 
 The database is **not encrypted**. It contains the messages of all unencrypted rooms of the bot and its [data](#bot-data), and is never pruned. It never contains the access token. Keep it in a directory that only the user of the bot can access, on an encrypted disk if needed.
 
+### Bots in encrypted rooms
+
+`run` and `runWithStore` can neither read nor answer encrypted rooms. `runWithEncryption` can, with the same handlers, commands and actions. Enable the build options `sqlite` and `crypto`, link the library as in [Encryption](#encryption), import `matrix_crypto` and replace `runWithStore`:
+
+```zig
+try bot.runWithEncryption(allocator, io, .{
+    .base_url = url,
+    .access_token = token,
+    .handlers = .{ .message = echo },
+}, .{}, matrix_sqlite.Store, "bot.db", matrix_crypto, .{
+    .path = "bot-keys",
+    .passphrase = passphrase,
+    .decrypted_data = .refuse,
+});
+```
+
+- Give the bot its own login and use its device nowhere else. Keep the directory and its passphrase as long as the access token. If you lose them, log in again with a new device and a new database.
+- Encrypted messages stay encrypted in the database. `decrypted_data` decides whether your handlers may write there in encrypted rooms. With `.refuse`, `put`, `schedule` and `startPoll` return `error.UnencryptedStorage`. So does `schedule` for a room that the bot has not joined, because it cannot check that room. With `.store_unencrypted`, values, polls and votes are **readable in the database**. Going back to `.refuse` does not remove them.
+- If the key of an event is missing, the bot handles the event when the key comes, even after a restart and after newer events. It does not ask other devices for the key. It gives up after `max_recovered_age_ms`, or if the event is redacted or the bot leaves the room. At most 1024 events wait, 128 of them per room.
+- Plaintext commands, votes and choices do not count in encrypted rooms. Other handlers still receive plaintext events: check `ctx.was_encrypted` before you act on one.
+- Element sends reactions unencrypted, also in encrypted rooms, so its users cannot answer `offerChoices` there. Use a command or a poll.
+- **The bot does not verify devices yet**, so the homeserver of a user could send commands in their name. See the [security policy](../SECURITY.md).
+- To detect repeated messages, the bot keeps a small row for each encrypted message it has read. They are never deleted, so the database grows with the traffic.
+- If the crypto store fails, the bot returns `error.EncryptionFailed`, and the log has the reason.
+
 ### Bot actions
 
 A handler or command answers and changes rooms with the functions of its `Context`:
@@ -95,7 +120,7 @@ After an edit or a reaction, `reply` and `react` refer to the original message. 
 
 - The bot repeats these actions after a rate limit or another transient failure, for up to 30 seconds in total (5 minutes by default for uploads). It gives up at once if the server asks for a longer delay. It repeats an upload only after a rate limit, because the server may have stored it after any other failure. `matrix.rooms` functions make a single attempt.
 - A transaction ID depends on the event and on the number of actions before it. If a handler runs again after a crash and takes the same actions, the server recognizes them. If it takes others, the server can mistake a new message for an old one. An upload has no transaction ID, so it is stored again.
-- Encrypted rooms receive nothing: actions return `error.EncryptedRoom`, and `upload` checks the room before each attempt. If the server does not say whether the room is encrypted, they fail too. Only `redact` works there, because Matrix never encrypts redactions.
+- Without [`runWithEncryption`](#bots-in-encrypted-rooms), encrypted rooms receive nothing: actions return `error.EncryptedRoom`, and `upload` checks the room before each attempt. With it, `upload` encrypts the file if the room is encrypted, so send it to that room only. If the server does not say whether the room is encrypted, they fail too. Only `redact` works there, because Matrix never encrypts redactions.
 - An `invite` handler can only `upload`. An invite has no event ID, so `reply` and `react` return `error.NotJoined` and the others `error.MissingEventId`.
 
 ### Bot room actions
@@ -132,7 +157,7 @@ fn create(ctx: *bot.Context, args: struct { name: []const u8 }) !void {
 
 The homeserver checks whether the bot may do this. If it refuses, the action returns `error.RequestFailed`. Protect such commands with [permissions](#bot-permissions), because everyone who can run them acts with the rights of the bot.
 
-- A room works with all actions as soon as `createRoom` or `findRoom` returns its ID. If the server encrypts new rooms, messages and uploads return `error.EncryptedRoom`.
+- A room works with all actions as soon as `createRoom` or `findRoom` returns its ID. If the server encrypts new rooms, messages and uploads need [`runWithEncryption`](#bots-in-encrypted-rooms).
 - Only a rate limited request is repeated, except as described for `createRoom` below, for up to 30 seconds in total. After any other failure the server may have acted, and a second request could undo what someone did since.
 - `error.CreationUnknown` means that the room may exist, for example after a timeout. Do not create it again. Set `room_alias_name` and call `findRoom`. Without an alias, look for the room after the next syncs. With `invite`, `initial_state` or `power_level_content_override` in the request, any error of the server is unknown too, even a rate limit, and nothing is repeated, because Synapse applies them after it stored the room. Prefer the `invite` action.
 - A handler that runs again after a crash creates again. With an alias the server refuses that and `findRoom` returns the first room if the alias still names it. Without one there are two rooms.
@@ -278,7 +303,7 @@ A menu takes one choice and then closes. Without `user`, the first person in the
 
 A deadline is also met in a quiet room, because the bot shortens its sync request. A slow handler, a failed sync or a lost connection delays it. The bot always syncs once more after the deadline, so that votes and choices sent in time are not lost.
 
-Both actions return `error.EncryptedRoom` in encrypted rooms. If a room becomes encrypted later, plaintext votes and choices no longer count, and the result is not sent to the room.
+In encrypted rooms both actions need [`runWithEncryption`](#bots-in-encrypted-rooms), and `startPoll` also `.store_unencrypted`. If a room becomes encrypted later, plaintext votes and choices no longer count, and without `runWithEncryption` the result is not sent to the room.
 
 ### Bot data
 
@@ -427,7 +452,7 @@ zig build example-bot-echo -- https://matrix.example.org bot.db @alice:example.o
 - [examples/event.zig](../examples/event.zig) runs completely offline on synthetic JSON to show `parseJson` ownership, typed `Event` handling and malformed item isolation without printing message bodies.
 - [examples/discover.zig](../examples/discover.zig) accepts a Matrix server name (for example `matrix.org`), runs HTTPS homeserver discovery with a finite deadline, and prints the normalized homeserver URL and sanitized versions. Pass only the server name. Avoid entering a full Matrix user ID because `zig build` can repeat the command and its arguments on failure.
 - [examples/sync.zig](../examples/sync.zig) follows an account, saves it to a SQLite database and prints event counts. It reads the access token from stdin. Run it again with the same database to resume.
-- [examples/bot_echo.zig](../examples/bot_echo.zig) answers each text message with a notice that repeats it. After the database, pass the users who can invite the bot, or one server name for all of its users. Without them it joins no room by itself. It reads the access token from stdin and resumes from the database. Give the bot its own account and access token, and keep the token file readable only by you (`chmod 600`). It does not answer in encrypted rooms.
+- [examples/bot_echo.zig](../examples/bot_echo.zig) answers each text message with a notice that repeats it. After the database, pass the users who can invite the bot, or one server name for all of its users. Without them it joins no room by itself. It reads the access token from stdin and resumes from the database. Give the bot its own account and access token, and keep the token file readable only by you (`chmod 600`). It does not answer in encrypted rooms, which need [`runWithEncryption`](#bots-in-encrypted-rooms).
 
 ## Sync
 
