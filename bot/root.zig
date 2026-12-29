@@ -970,6 +970,8 @@ fn runAny(allocator: std.mem.Allocator, io: std.Io, options: Options, comptime c
     var resumed = true;
     var failures: u8 = 0;
     while (true) {
+        // A protected handler may have finished with cancellation pending.
+        try io.checkCancel();
         const first = client.store.next_batch == null;
         const asked_at = Bot.clock.now(io);
         var outcome = try client.next(.{
