@@ -10,7 +10,7 @@ Run `zig build test-sqlite` for the optional `matrix_sqlite` module. Builds of t
 
 Run `zig build test-bot-commands` for the parser of bot commands.
 
-Run `zig build test-bot-recovery` for [bots with a database](../tests/bot_recovery.zig). It simulates failures between saving, handling and finishing an event with SQLite triggers and restarts on a loopback homeserver. It also covers repeated, refused and rejected invites and interrupted joins across restarts and policy changes.
+Run `zig build test-bot-recovery` for [bots with a database](../tests/bot_recovery.zig). It simulates failures between saving, handling and finishing an event with SQLite triggers and restarts on a loopback homeserver. It also covers repeated, refused and rejected invites and interrupted joins across restarts and policy changes, and the values of `Context.data` across restarts, crashes, damage and failed writes.
 
 ## Search, push rules and calls
 

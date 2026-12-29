@@ -286,6 +286,38 @@ test "a settled invite lasts until another sender or a saved membership change" 
     try std.testing.expect(try db.isInviteSettled("!other", bob));
 }
 
+test "bot values are kept apart from each other and from settled invites" {
+    const bob = try matrix.UserId.parse("@bob:example.org");
+    var database = try Database.init();
+    defer database.deinit();
+    // The second names the namespace of `settleInvite`, the third looks like how the file names the first.
+    const namespaces = [_][]const u8{ "", "invite", "app:", "app:invite", "a\x00", "\xff" };
+    {
+        var db = try database.open();
+        defer db.close();
+        try db.settleInvite("!i", bob);
+        for (namespaces) |namespace| {
+            try std.testing.expectEqual(null, try db.getBotValue(allocator, namespace, "!i"));
+            try db.putBotValue(allocator, namespace, "!i", "old");
+            try db.putBotValue(allocator, namespace, "!i", namespace);
+        }
+        try std.testing.expect(try db.isInviteSettled("!i", bob));
+        try db.deleteBotValue(allocator, "", "!i");
+        try db.deleteBotValue(allocator, "missing", "!i");
+    }
+    // Ends the decision about the invite, but no value.
+    try database.fill(&.{ "{\"next_batch\":\"s1\"}", "{\"next_batch\":\"s2\",\"rooms\":{\"leave\":{\"!i\":{}}}}" });
+    var db = try database.open();
+    defer db.close();
+    try std.testing.expect(!try db.isInviteSettled("!i", bob));
+    try std.testing.expectEqual(null, try db.getBotValue(allocator, "", "!i"));
+    for (namespaces[1..]) |namespace| {
+        const value = (try db.getBotValue(allocator, namespace, "!i")).?;
+        defer allocator.free(value);
+        try std.testing.expectEqualStrings(namespace, value);
+    }
+}
+
 test "bot items come once, in server order, and only the current one can be finished" {
     var arena_state = std.heap.ArenaAllocator.init(allocator);
     defer arena_state.deinit();

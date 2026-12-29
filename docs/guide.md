@@ -55,7 +55,7 @@ try bot.runWithStore(allocator, io, .{
 
 If the database fails, `runWithStore` returns `error.StorageFailed` and the log has the reason. The next start continues from the last saved state. A database belongs to one user and device, so a new login needs a new file or the same device ID. Only one bot may use it at a time.
 
-The database is **not encrypted**. It contains the messages of all unencrypted rooms of the bot and is never pruned. It never contains the access token. Keep it in a directory that only the user of the bot can access, on an encrypted disk if needed.
+The database is **not encrypted**. It contains the messages of all unencrypted rooms of the bot and its [data](#bot-data), and is never pruned. It never contains the access token. Keep it in a directory that only the user of the bot can access, on an encrypted disk if needed.
 
 ### Bot actions
 
@@ -277,6 +277,51 @@ A menu takes one choice and then closes. Without `user`, the first person in the
 A deadline is also met in a quiet room, because the bot shortens its sync request. A slow handler, a failed sync or a lost connection delays it. The bot always syncs once more after the deadline, so that votes and choices sent in time are not lost.
 
 Both actions return `error.EncryptedRoom` in encrypted rooms. If a room becomes encrypted later, plaintext votes and choices no longer count, and the result is not sent to the room.
+
+### Bot data
+
+Handlers and commands can keep values with `ctx.data(namespace)`. This bot counts the messages of each user in each room, and `!count` shows the result:
+
+```zig
+const Count = struct { messages: u32 = 0, last_event: []const u8 = "" };
+
+const commands = .{ .count = .{ .run = showCount, .help = "Show how many messages you sent" } };
+
+fn countMessage(ctx: *bot.Context, _: bot.Message) !void {
+    const counts = ctx.data(ctx.room_id);
+    const old = try counts.get(Count, ctx.sender) orelse Count{};
+    // After a crash the bot can handle the same event again.
+    if (std.mem.eql(u8, old.last_event, ctx.event_id.?)) return;
+    try counts.put(ctx.sender, Count{ .messages = old.messages + 1, .last_event = ctx.event_id.? });
+}
+
+fn showCount(ctx: *bot.Context, _: struct {}) !void {
+    const count = try ctx.data(ctx.room_id).get(Count, ctx.sender) orelse Count{};
+    try ctx.reply(try std.fmt.allocPrint(ctx.allocator, "{d} messages", .{count.messages}));
+}
+```
+
+> [!WARNING]
+> With `runWithStore` the values are saved in the database, which is **not encrypted**. Never keep tokens, passwords or keys there. A deleted value can stay readable in the file until SQLite uses its space again.
+
+| Function | Effect |
+| --- | --- |
+| `get(T, key)` | Returns the value, or null if there is none. `error.UnreadableValue` means that there is one that is not a `T`. Replace it with `put` or remove it with `delete`. |
+| `put(key, value)` | Adds or replaces the value. After an error the old value stays. |
+| `delete(key)` | Removes the value, if there is one. |
+
+**Scope.** A value belongs to one namespace and key, and all handlers, rooms and users share it. For a value per room or user, use the room or user ID as the key or namespace, as above. Any bytes are safe, so a name from a message cannot reach another namespace or the data of the SDK, such as its decisions about invites. It can still name any key of the same namespace, so check who may change what.
+
+**Lifetime.** `run` keeps the values in memory until it returns. `runWithStore` keeps them until you delete them, for the user and device of the database. Nothing is deleted by itself, not even when the bot leaves a room, so limit how much users can add. What `get` returns is a copy that is valid until the handler returns. `put` copies the value.
+
+**Crashes.** With a database, each `put` and `delete` is on disk when it returns, on its own and before the event counts as handled. An error or a crash later in the handler does not undo it, and several writes are not one transaction. After a crash the handler can run again and then sees what it wrote. Keep what belongs together in one value, and store the event ID in it to count each event once.
+
+- Values are stored as JSON. `get` ignores fields that `T` lacks, and fields with a default can be missing, so you can add such fields to a struct later. If a field cannot be decoded as the requested type, `get` returns `error.UnreadableValue`.
+- A namespace and a key can each have up to 1024 bytes, and the JSON of a value up to 1 MiB. Longer ones, and numbers without a JSON form such as infinity, return `error.InvalidRequest`.
+- If the database fails, the functions return `error.StorageFailed`. If a data operation runs out of memory with `runWithStore`, it returns `error.OutOfMemory`. In either case the bot stops after the event, even if the handler ignores the error, and handles the event again at the next start, unless it is over `max_recovered_age_ms` by then. A `poll_ended` call is not repeated, because polls end with the run.
+- Use `ctx.data` only while the handler runs. An `allow` function can read values, but must not change them.
+
+Open polls and menus are not part of this data and still end with the run.
 
 ### Bot invites
 

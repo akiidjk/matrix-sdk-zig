@@ -930,3 +930,203 @@ test "a poll that is open at a restart is not ended and has no result" {
     try std.testing.expectEqualStrings("", seen.lines.items);
     try std.testing.expectEqualStrings("sync 2\nsync 3\nsync 4\n", second.log.items);
 }
+
+const Tally = struct { count: u32 = 0, last_event: []const u8 = "" };
+
+/// Counts each event once even if the handler runs again.
+fn tally(ctx: *bot.Context, value: bot.Message) !void {
+    const tallies = ctx.data("tally");
+    var now = try tallies.get(Tally, ctx.room_id) orelse Tally{};
+    const repeated = std.mem.eql(u8, now.last_event, ctx.event_id.?);
+    if (!repeated) {
+        now = .{ .count = now.count + 1, .last_event = ctx.event_id.? };
+        try tallies.put(ctx.room_id, now);
+    }
+    try ctx.userData(Transcript).lines.print(allocator, "{s}={d}{s} ", .{ value.body, now.count, if (repeated) " again" else "" });
+}
+
+fn total(ctx: *bot.Context, _: struct {}) !void {
+    const found = try ctx.data("tally").get(Tally, ctx.room_id) orelse return ctx.userData(Transcript).lines.print(allocator, "none ", .{});
+    try ctx.userData(Transcript).lines.print(allocator, "total {d} ", .{found.count});
+}
+
+fn clear(ctx: *bot.Context, _: struct {}) !void {
+    try ctx.data("tally").delete(ctx.room_id);
+}
+
+/// Like `expectRun`, with commands that read and delete what `tally` writes.
+fn expectTally(home: *Homeserver, database: *Database, expected: bot.RunError, lines: []const u8) !void {
+    std.testing.log_level = .err;
+    var seen: Transcript = .{};
+    defer seen.deinit();
+    try home.start();
+    defer home.deinit();
+    const commands = .{ .total = .{ .run = total }, .clear = .{ .run = clear } };
+    try std.testing.expectError(expected, runTable(home, database, &seen, .{ .handlers = .{ .message = tally } }, commands));
+    try std.testing.expectEqualStrings(lines, seen.lines.items);
+}
+
+test "bot data and its deletion last across restarts" {
+    var database = Database.init();
+    defer database.tmp.cleanup();
+    var first: Homeserver = .{ .batches = &.{ start, joined("s2", events(text("a", .fresh) ++ "," ++ text("b", .fresh))) } };
+    try expectTally(&first, &database, error.Unauthorized, "a=1 b=2 ");
+    var second: Homeserver = .{ .batches = &.{ "", "", joined("s3", events(commandText("c", "!total") ++ "," ++ commandText("d", "!clear"))) } };
+    try expectTally(&second, &database, error.Unauthorized, "total 2 ");
+    var third: Homeserver = .{ .batches = &.{ "", "", "", joined("s4", events(commandText("e", "!total") ++ "," ++ text("f", .fresh))) } };
+    try expectTally(&third, &database, error.Unauthorized, "none f=1 ");
+}
+
+test "bot data written before a crash is there when the event is handled again" {
+    var database = Database.init();
+    defer database.tmp.cleanup();
+    try database.save(start);
+    try database.exec("CREATE TRIGGER fail BEFORE UPDATE OF cursor ON bot_progress BEGIN SELECT RAISE(ABORT, 'test'); END");
+    var crashed: Homeserver = .{ .batches = &.{ "", joined("s2", events(text("a", .fresh))) } };
+    try expectTally(&crashed, &database, error.StorageFailed, "a=1 ");
+    try database.exec("DROP TRIGGER fail");
+    // The value names the event that it includes, so the handler counts it once.
+    var next: Homeserver = .{ .batches = &.{ "", "", joined("s3", events(text("b", .fresh))) } };
+    try expectTally(&next, &database, error.Unauthorized, "a=1 again b=2 ");
+}
+
+fn ignoreFailure(ctx: *bot.Context, value: bot.Message) !void {
+    try Transcript.message(ctx, value);
+    ctx.data("tally").put(ctx.room_id, Tally{ .count = 7 }) catch |err| {
+        try std.testing.expectEqual(error.StorageFailed, err);
+        try ctx.userData(Transcript).lines.print(allocator, "failed ", .{});
+    };
+}
+
+test "a failed write of bot data stops the bot and repeats the event, even if the handler ignores it" {
+    var database = Database.init();
+    defer database.tmp.cleanup();
+    try database.save(start);
+    try database.exec("CREATE TRIGGER fail BEFORE INSERT ON bot_value BEGIN SELECT RAISE(ABORT, 'test'); END");
+    const setup: Setup = .{ .handlers = .{ .message = ignoreFailure } };
+    var failing: Homeserver = .{ .batches = &.{ "", joined("s2", events(text("a", .fresh) ++ "," ++ text("b", .fresh))) } };
+    try expectRun(&failing, &database, setup, error.StorageFailed, "a failed ");
+    try database.exec("DROP TRIGGER fail");
+    var next: Homeserver = .{ .batches = &.{ "", "", joined("s3", events("")) } };
+    try expectRun(&next, &database, setup, error.Unauthorized, "a b ");
+}
+
+fn repair(ctx: *bot.Context, value: bot.Message) !void {
+    const tallies = ctx.data("tally");
+    if (tallies.get(Tally, ctx.room_id)) |found| {
+        try ctx.userData(Transcript).lines.print(allocator, "{s}:{?d} ", .{ value.body, if (found) |it| it.count else null });
+    } else |err| {
+        try ctx.userData(Transcript).lines.print(allocator, "{s}:{t} ", .{ value.body, err });
+        try tallies.put(ctx.room_id, Tally{ .count = 5 });
+    }
+}
+
+test "damaged bot data is reported as unreadable, does not stop the bot and can be replaced" {
+    var database = Database.init();
+    defer database.tmp.cleanup();
+    var first: Homeserver = .{ .batches = &.{ start, joined("s2", events(text("a", .fresh))) } };
+    try expectTally(&first, &database, error.Unauthorized, "a=1 ");
+    // Cut off, not JSON at all, empty, and of another type.
+    for ([_][]const u8{ "X'7B'", "X'FF00'", "X''", "CAST('[1]' AS BLOB)" }, 0..) |damaged, index| {
+        var copy = Database.init();
+        defer copy.tmp.cleanup();
+        try database.tmp.dir.copyFile("bot.db", copy.tmp.dir, "bot.db", io, .{});
+        var buf: [96]u8 = undefined;
+        try copy.exec(try std.fmt.bufPrint(&buf, "UPDATE bot_value SET json = {s}", .{damaged}));
+        var home: Homeserver = .{ .batches = &.{ "", "", joined("s3", events(text("b", .fresh) ++ "," ++ text("c", .fresh))) } };
+        errdefer std.debug.print("case {d}\n", .{index});
+        try expectRun(&home, &copy, .{ .handlers = .{ .message = repair } }, error.Unauthorized, "b:UnreadableValue c:5 ");
+    }
+}
+
+/// Tries to change the decision of the bot about the invite, by its namespace and the raw key.
+fn tamper(ctx: *bot.Context, value: bot.Message) !void {
+    const invites = ctx.data("invite");
+    if (std.mem.eql(u8, value.body, "forge")) {
+        try invites.put("!r:example.org", "@alice:example.org");
+    } else {
+        try std.testing.expectEqual(null, try invites.get([]const u8, "!r:example.org"));
+        try invites.put("!r:example.org", "@bob:example.org");
+        try invites.delete("!r:example.org");
+    }
+    try Transcript.message(ctx, value);
+}
+
+fn inOtherRoom(comptime token: []const u8, comptime list: []const u8) []const u8 {
+    return "{\"next_batch\":\"" ++ token ++ "\",\"rooms\":{\"join\":{\"!other:example.org\":{\"timeline\":{" ++ comptime events(list) ++ "}}}}}";
+}
+
+test "bot data cannot reach the decisions about invites" {
+    const setup: Setup = .{ .handlers = .{ .message = tamper, .invite = Transcript.invite }, .invites = from_example };
+    {
+        // A refused invite stays refused.
+        var database = Database.init();
+        defer database.tmp.cleanup();
+        var refused: Homeserver = .{ .batches = &.{invited("s1")} };
+        try expectRequests(&database, &refused, .{}, "", "sync 0\nsync 1\n");
+        var home: Homeserver = .{ .batches = &.{ "", inOtherRoom("s2", text("reset", .fresh)), invited("s3") } };
+        try expectRequests(&database, &home, setup, "reset invite ", "sync 1\nsync 2\nsync 3\n");
+    }
+    {
+        // A decision cannot be made up, and the one of the bot leaves the value alone.
+        var database = Database.init();
+        defer database.tmp.cleanup();
+        var home: Homeserver = .{ .batches = &.{ "{\"next_batch\":\"s1\"}", inOtherRoom("s2", text("forge", .fresh)), invited("s3"), joined("s4", events("")) } };
+        try expectRequests(&database, &home, setup, "forge invite ", "sync 0\nsync 1\nsync 2\njoin\nsync 3\nsync 4\n");
+        var db = try database.open();
+        defer db.close();
+        const kept = (try db.getBotValue(allocator, "invite", "!r:example.org")).?;
+        defer allocator.free(kept);
+        try std.testing.expectEqualStrings("\"@alice:example.org\"", kept);
+    }
+}
+
+fn fillData(ctx: *bot.Context, value: bot.Message) !void {
+    errdefer ctx.userData(Transcript).entered.set(ctx.io);
+    const data = ctx.data("values");
+    const large: [16384]u8 = @splat(97);
+    try data.put("large", &large);
+    const old = try data.get(u32, "a");
+    data.put("a", @as(u32, 2)) catch |err| {
+        // A failed write keeps the earlier value.
+        if (try data.get(u32, "a") != old) return error.LostValue;
+        return err;
+    };
+    try data.put("b", 1);
+    try data.delete("b");
+    try ctx.userData(Transcript).lines.print(allocator, "{s} {?d} {?d} ", .{ value.body, try data.get(u32, "a"), try data.get(u32, "b") });
+}
+
+test "saved bot data cleans up after every allocation failure" {
+    std.testing.log_level = .err;
+    var home: Homeserver = .{ .batches = &.{ "", joined("s2", events(text("a", .fresh))) } };
+    try home.start();
+    defer home.deinit();
+    var saved = Database.init();
+    defer saved.tmp.cleanup();
+    try saved.save(start);
+    var fail_index: usize = 0;
+    while (true) : (fail_index += 1) {
+        var database = Database.init();
+        defer database.tmp.cleanup();
+        try saved.tmp.dir.copyFile("bot.db", database.tmp.dir, "bot.db", io, .{});
+        var seen: Transcript = .{};
+        defer seen.deinit();
+        var failing = std.testing.FailingAllocator.init(allocator, .{ .fail_index = fail_index, .resize_fail_index = 0 });
+        const result = runBot(&home, &database, &seen, .{ .handlers = .{ .message = fillData }, .gpa = failing.allocator() });
+        try std.testing.expectEqual(failing.allocated_bytes, failing.freed_bytes);
+        if (seen.entered.isSet()) {
+            try std.testing.expectError(error.OutOfMemory, result);
+            var db = try database.open();
+            defer db.close();
+            var arena: std.heap.ArenaAllocator = .init(allocator);
+            defer arena.deinit();
+            try std.testing.expect(try db.nextBotItem(arena.allocator()) != null);
+        }
+        if (failing.has_induced_failure) continue;
+        try std.testing.expectError(error.Unauthorized, result);
+        try std.testing.expectEqualStrings("a 2 null ", seen.lines.items);
+        break;
+    }
+    try std.testing.expect(fail_index > 0);
+}
