@@ -6,6 +6,7 @@ Additions:
 
 - Reserve the Experimental `matrix_bot` module for bot applications. It has no runtime API yet.
 - Add `replyContentAlloc`, `reactionContentAlloc`, `threadContentAlloc` and `editContentAlloc` to `matrix.relations`. They build event content for `SyncClient.sendEvent` and `matrix_crypto.Client.sendEncryptedEvent`, with optional HTML and mentions.
+- Add `matrix.FormattedText`, which renders text, bold, code, links, lists and mentions into plain text, escaped HTML and `m.mentions` together, for `matrix.relations.Message` and `matrix.send.TextMessage`.
 - Add `matrix.rtc` for MatrixRTC calls: memberships, slots, transports and LiveKit tokens. Discovery returns the `rtc_foci` of a homeserver, and `matrix.community_events.Create.isCallRoom` recognizes a call room.
 - Add `matrix.openid.requestToken` to prove the identity of the user to another service.
 - Add `matrix.delayed_events` to schedule, restart, cancel and inspect delayed events. For encrypted rooms, add `matrix_crypto.Client.prepareEncryptedDelayedEvent`.

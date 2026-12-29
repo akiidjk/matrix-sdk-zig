@@ -103,13 +103,32 @@ switch (outcome) {
 }
 ```
 
-Set `formatted_body` to send HTML as well. Escape user text yourself, and keep `body` readable as plain text. Set `mentions` to notify users, or to `.{}` if the message mentions nobody:
+Use `matrix.FormattedText` for formatting and mentions. It escapes all text, including names and command arguments from other users, and renders the plain text, the HTML and the mentions together:
 
 ```zig
-.body = "Hello Bob",
-.formatted_body = "<strong>Hello</strong> <a href=\"https://matrix.to/#/@bob:example.org\">Bob</a>",
-.mentions = .{ .user_ids = &.{"@bob:example.org"} },
+var text = try matrix.FormattedText.init(allocator, &.{
+    .{ .bold = "Release ready" },
+    .{ .text = ", " },
+    .{ .mention_user = .{ .user_id = "@bob:example.org", .name = "Bob" } },
+    .{ .text = ". Next steps:" },
+    .{ .list = &.{
+        &.{ .{ .text = "Read the " }, .{ .link = .{ .url = "https://example.org/notes", .label = "notes" } } },
+        &.{ .{ .text = "Run " }, .{ .code = "zig build test" } },
+    } },
+});
+defer text.deinit(); // Keep it alive until the send returns.
+var outcome = try client.sendText(allocator, text.textMessage(.text, .{
+    .room_id = room_id,
+    .transaction_id = &transaction_id,
+}), .{});
+defer outcome.deinit(allocator);
 ```
+
+Only `mention_user` and `mention_room` add entries to `m.mentions`. An `@room`, user ID or `matrix.to` link in any other part stays literal. Links require an absolute ASCII URL with the `https`, `http`, `ftp`, `mailto` or `magnet` scheme. Percent-encode non-ASCII characters.
+
+For a reply, pass `text.message(.notice)` to `matrix.relations.replyContentAlloc`. Use `.notice` for automatic replies to reduce the risk of bot loops. Use `.text` for announcements.
+
+To write the HTML yourself, set `formatted_body` and escape user text. Keep `body` readable as plain text, and set `mentions`, or `.{}` if the message mentions nobody.
 
 Rooms that `client.store` lists as encrypted or not joined are refused before any request. For other rooms each call first asks the server whether the room is encrypted, and sends nothing if the answer is yes or unclear (`encryption_check`). A room that becomes encrypted between that answer and the send still receives plaintext. `timeout` covers both requests, 30 seconds by default.
 
@@ -237,7 +256,7 @@ const edit = try relations.editContentAlloc(allocator, .{ .event_id = event_id, 
 defer allocator.free(edit);
 ```
 
-The builders pass HTML through unchanged. Escape untrusted text before including it in `formatted_body`.
+The builders pass HTML through unchanged. Use `text.message(.notice)` of a [`FormattedText`](#send-text) as the message, or escape untrusted text before including it in `formatted_body`.
 
 Edit only your own messages, and always pass the ID of the original event. `previous_mentions` holds the mentions of the version you replace, so that only new ones notify.
 

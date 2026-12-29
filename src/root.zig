@@ -34,6 +34,7 @@ pub const SyncStore = @import("SyncStore.zig");
 pub const SyncClient = @import("SyncClient.zig");
 pub const messages = @import("messages.zig");
 pub const relations = @import("relations.zig");
+pub const FormattedText = @import("FormattedText.zig");
 pub const rooms = @import("rooms.zig");
 pub const account_data = @import("account_data.zig");
 pub const community_events = @import("community_events.zig");
