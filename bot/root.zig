@@ -271,16 +271,22 @@ pub const Context = struct {
 /// arrive while the bot is not running are lost, and so are those that the server leaves out of a
 /// limited timeline. `runWithStore` recovers both.
 ///
-/// `commands` maps each name to a function `run` and an optional `help` text, which nothing shows yet:
+/// `commands` maps each name to a function `run`, with an optional `help` text and requirements:
 ///
-///     .{ .roll = .{ .run = roll, .help = "Roll a die" } }
+///     .{ .roll = .{ .run = roll, .help = "Roll a die", .min_level = 50 } }
 ///     fn roll(ctx: *Context, args: struct { sides: u8 = 6 }) !void
 ///
 /// The fields of `args` are the arguments in order: `[]const u8`, an integer, `bool`, an enum,
 /// `matrix.UserId`, `matrix.RoomId` or, at the end, `Rest`. An optional type or a default value makes one
 /// optional. They are valid until the function returns. Double quotes around an argument keep its spaces.
-/// Wrong arguments get the usage in reply. Does not check who sends a command, so check `Context.sender`
-/// where that matters. Unknown commands go to `Handlers.message`, and so do plaintext commands in a room
+/// Wrong arguments get the usage in reply.
+///
+/// The sender must meet every requirement: `min_level`, a power level in the room, or in the room ID
+/// `level_room`; `member_of`, a room ID; `users`, a list of user IDs; and `allow`, a
+/// `fn (*const Context) !bool` without side effects. The bot asks the server and denies what it cannot
+/// confirm. `help` lists the commands that the sender can use, unless `commands` has its own.
+///
+/// Unknown commands go to `Handlers.message`, and so do plaintext commands in a room
 /// known to be encrypted. Pass `.{}` for a bot without commands.
 ///
 /// `allocator` must be thread-safe.
@@ -476,7 +482,7 @@ const Bot = struct {
     client: *matrix.SyncClient,
     options: Options,
     /// Runs the command in a message, or answers with its usage. Returns false if there is none.
-    runCommand: *const fn (*Bot, *Context, Message) bool,
+    runCommand: *const fn (*Bot, *Context, Message) RunError!bool,
     /// Oldest first. A redaction names only the event ID of the reaction.
     reactions: std.ArrayList(KnownReaction) = .empty,
     /// Invites that `decideInvite` joined or could not join for good, for a run without a database. By
@@ -710,7 +716,7 @@ const Bot = struct {
                 if (!self.options.notices and isNotice(message.msgtype)) return;
             }
             // In place of the `message` handler, so that one specific handler counts the actions.
-            if (partial or !self.runCommand(self, &ctx, message)) self.call(&ctx, "message", handlers.message, message);
+            if (partial or !try self.runCommand(self, &ctx, message)) self.call(&ctx, "message", handlers.message, message);
         } else if (ctx.relation == .edit) {
             if (!self.options.edits) return;
         } else if (ctx.relation == .reaction) {
@@ -810,6 +816,15 @@ const Bot = struct {
         function(ctx, value) catch |err| log.warn("{s} handler failed: {t}", .{ name, err });
     }
 
+    /// Replies in place of a handler.
+    fn answer(self: *Bot, ctx: *Context, comptime name: []const u8, text: []const u8) void {
+        self.call(ctx, name, @as(?*const fn (*Context, []const u8) anyerror!void, struct {
+            fn reply(context: *Context, body: []const u8) !void {
+                try context.reply(body);
+            }
+        }.reply), text);
+    }
+
     fn remember(self: *Bot, room_id: []const u8, event_id: []const u8, reaction: Reaction) error{OutOfMemory}!void {
         if (reaction.key.len > max_reaction_key_len) return;
         try self.reactions.ensureUnusedCapacity(self.allocator, 1);
@@ -862,32 +877,188 @@ const Bot = struct {
     }
 };
 
+/// Whether the sender of one event may run a command. Asks the server at most once about each fact. The
+/// store cannot tell: sync loads members lazily, so it can lack a member or miss that one left, and after
+/// a restart all of it can be old. Whatever the server does not confirm counts as denied.
+const Access = struct {
+    bot: *Bot,
+    ctx: *const Context,
+    timeout: std.Io.Timeout,
+    /// By room ID.
+    joined: std.array_hash_map.String(bool) = .empty,
+    levels: std.array_hash_map.String(?i64) = .empty,
+
+    fn allows(self: *Access, comptime command: anytype) RunError!bool {
+        const Command = @TypeOf(command);
+        if (@hasField(Command, "users")) {
+            for (comptime command_line.texts(command.users).?) |user| {
+                if (std.mem.eql(u8, user, self.ctx.sender)) break;
+            } else return false;
+        }
+        if (@hasField(Command, "member_of")) if (!try self.isJoined(command.member_of)) return false;
+        if (@hasField(Command, "min_level")) {
+            const room_id = if (@hasField(Command, "level_room")) command.level_room else self.ctx.room_id;
+            if ((try self.level(room_id) orelse return false) < command.min_level) return false;
+        }
+        if (@hasField(Command, "allow")) {
+            const allowed = allowed: {
+                // Like a handler, so that it cannot swallow the cancellation.
+                const protection = self.bot.io.swapCancelProtection(.blocked);
+                defer _ = self.bot.io.swapCancelProtection(protection);
+                break :allowed command.allow(self.ctx) catch |err| {
+                    log.warn("denied a command because its check failed: {t}", .{@as(anyerror, err)});
+                    break :allowed false;
+                };
+            };
+            try self.bot.io.checkCancel();
+            return allowed;
+        }
+        return true;
+    }
+
+    fn isJoined(self: *Access, room_id: []const u8) RunError!bool {
+        if (self.joined.get(room_id)) |known| return known;
+        const joined = joined: {
+            // For a room that the bot left, the server answers with the state of that time.
+            const room = self.bot.client.store.room(room_id) orelse break :joined false;
+            if (room.membership != .join) break :joined false;
+            if (!try self.isMember(room_id, self.ctx.sender)) break :joined false;
+            break :joined try self.isMember(room_id, self.bot.client.session.user_id);
+        };
+        try self.joined.put(self.ctx.allocator, room_id, joined);
+        return joined;
+    }
+
+    fn isMember(self: *Access, room_id: []const u8, user_id: []const u8) RunError!bool {
+        const event = try self.state(room_id, "m.room.member", user_id) orelse return false;
+        const member = Member.parse(event) catch return false;
+        return member.membership == .join;
+    }
+
+    /// Null if unknown or not a member, because a room keeps the level of a user who left.
+    fn level(self: *Access, room_id: []const u8) RunError!?i64 {
+        if (self.levels.get(room_id)) |known| return known;
+        const found = if (try self.isJoined(room_id)) try self.memberLevel(room_id) else null;
+        try self.levels.put(self.ctx.allocator, room_id, found);
+        return found;
+    }
+
+    fn memberLevel(self: *Access, room_id: []const u8) RunError!?i64 {
+        const create = try self.createEvent(room_id) orelse {
+            log.warn("cannot check a power level: the room version or creator is unknown", .{});
+            return null;
+        };
+        if (create.room_version.hasAdditionalCreators() and create.isCreator(self.ctx.sender)) return std.math.maxInt(i64);
+        const event = try self.state(room_id, "m.room.power_levels", "") orelse return null;
+        const levels = matrix.community_events.PowerLevels.parse(event, create.room_version) catch {
+            log.warn("cannot check a power level: the power levels are malformed", .{});
+            return null;
+        };
+        return levels.userLevel(self.ctx.sender);
+    }
+
+    /// From the store, because this event never changes.
+    fn createEvent(self: *Access, room_id: []const u8) RunError!?matrix.community_events.Create {
+        const room = self.bot.client.store.room(room_id) orelse return null;
+        const event = try self.decode(room.stateEvent("m.room.create", "") orelse return null) orelse return null;
+        const create = matrix.community_events.Create.parse(event) catch return null;
+        if (create.room_version == .unknown) return null;
+        // Before version 11, redaction removes the version, which would then read as version 1.
+        if (field(create.content, "room_version") == null and field(field(event.raw, "unsigned"), "redacted_because") != null) return null;
+        return create;
+    }
+
+    /// The current state event with only its type, state key and content. Null if the server has or shows none.
+    fn state(self: *Access, room_id: []const u8, event_type: []const u8, state_key: []const u8) RunError!?matrix.Event {
+        const arena = self.ctx.allocator;
+        switch (try matrix.rooms.getState(self.bot.client.http, arena, self.bot.client.session, .{
+            .room_id = room_id,
+            .event_type = event_type,
+            .state_key = state_key,
+        }, .{ .timeout = self.timeout })) {
+            .content => |content| {
+                const bytes = try std.fmt.allocPrint(arena, "{{\"type\":{f},\"state_key\":{f},\"content\":{s}}}", .{
+                    std.json.fmt(event_type, .{}),
+                    std.json.fmt(state_key, .{}),
+                    content,
+                });
+                return self.decode(.{ .bytes = bytes });
+            },
+            .failed => |reason| {
+                const details: RequestFailure = .init(self.bot.io, reason);
+                // The usual answer about a user who was never in the room.
+                if (details.status != 404) log.warn("cannot check a permission: {t}, status {?d}, transport {?t}", .{ reason, details.status, details.transport });
+                return null;
+            },
+        }
+    }
+
+    fn decode(self: *Access, raw: matrix.sync.RawEvent) error{OutOfMemory}!?matrix.Event {
+        const decoded = raw.decode(self.ctx.allocator) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.InvalidEvent => return null,
+        };
+        return decoded.value;
+    }
+};
+
 fn Router(comptime commands: anytype) type {
+    const names = std.meta.fieldNames(@TypeOf(commands));
+    const has_help = names.len != 0 and !@hasField(@TypeOf(commands), "help");
     return struct {
-        fn runCommand(self: *Bot, ctx: *Context, message: Message) bool {
+        fn runCommand(self: *Bot, ctx: *Context, message: Message) RunError!bool {
             if (!std.mem.eql(u8, message.msgtype, "m.text") and !isNotice(message.msgtype)) return false;
             const content = if (ctx.relation == .edit) ctx.relation.edit.new_content else field(ctx.event.raw, "content");
             const invocation = command_line.find(self.options.prefix, self.client.session.user_id, message.body, string(field(content, "formatted_body"))) orelse return false;
-            inline for (comptime std.meta.fieldNames(@TypeOf(commands))) |name| if (std.mem.eql(u8, invocation.name, name)) {
-                // Anyone between the sender and the bot can write plaintext, so there it proves no sender.
-                const room = self.client.store.room(ctx.room_id) orelse return false;
-                if (room.stateEvent("m.room.encryption", "") != null) {
-                    log.warn("ignored a plaintext command in an encrypted room", .{});
-                    return false;
+            const is_help = has_help and std.mem.eql(u8, invocation.name, "help");
+            const known = is_help or inline for (names) |name| {
+                if (std.mem.eql(u8, invocation.name, name)) break true;
+            } else false;
+            if (!known) return false;
+            // Anyone between the sender and the bot can write plaintext, so there it proves no sender.
+            const room = self.client.store.room(ctx.room_id) orelse return false;
+            if (room.stateEvent("m.room.encryption", "") != null) {
+                log.warn("ignored a plaintext command in an encrypted room", .{});
+                return false;
+            }
+
+            var access: Access = .{ .bot = self, .ctx = ctx, .timeout = matrix.HttpClient.default_timeout.toDeadline(self.io) };
+            if (is_help) {
+                switch (command_line.parse(struct {}, invocation.arguments)) {
+                    .arguments => self.answer(ctx, "help", try helpText(&access, ctx)),
+                    .failed => |failure| self.answer(ctx, "usage", try command_line.usageAlloc(struct {}, ctx.allocator, ctx.prefix, "help", failure)),
                 }
-                const function = @field(commands, name).run;
-                const Args = command_line.Arguments(function);
+                return true;
+            }
+            inline for (names) |name| if (std.mem.eql(u8, invocation.name, name)) {
+                const command = @field(commands, name);
+                if (!try access.allows(command)) {
+                    // A repeated run can decide otherwise, and its handler must not reuse this transaction ID.
+                    ctx.actions = 2 << 32;
+                    self.answer(ctx, "denial", "You are not allowed to run this command, or I could not check it.");
+                    return true;
+                }
+                const Args = command_line.Arguments(command.run);
                 switch (command_line.parse(Args, invocation.arguments)) {
-                    .arguments => |args| self.call(ctx, name ++ " command", @as(?*const fn (*Context, Args) anyerror!void, function), args),
-                    .failed => |failure| self.call(ctx, "usage", @as(?*const fn (*Context, command_line.Failure) anyerror!void, struct {
-                        fn reply(context: *Context, reason: command_line.Failure) !void {
-                            try context.reply(try command_line.usageAlloc(Args, context.allocator, context.prefix, name, reason));
-                        }
-                    }.reply), failure),
+                    .arguments => |args| self.call(ctx, name ++ " command", @as(?*const fn (*Context, Args) anyerror!void, command.run), args),
+                    .failed => |failure| self.answer(ctx, "usage", try command_line.usageAlloc(Args, ctx.allocator, ctx.prefix, name, failure)),
                 }
                 return true;
             };
-            return false;
+            unreachable; // `known` found it.
+        }
+
+        fn helpText(access: *Access, ctx: *const Context) RunError![]const u8 {
+            var out: std.Io.Writer.Allocating = .init(ctx.allocator);
+            inline for (names) |name| {
+                const command = @field(commands, name);
+                if (try access.allows(command)) {
+                    const help = if (@hasField(@TypeOf(command), "help")) ": " ++ command.help else "";
+                    out.writer.print("\n{s}{s}", .{ ctx.prefix, comptime command_line.syntax(command_line.Arguments(command.run), name) ++ help }) catch return error.OutOfMemory;
+                }
+            }
+            if (out.written().len == 0) return "There are no commands that you can use.";
+            return std.mem.concat(ctx.allocator, u8, &.{ "Commands you can use:", out.written() });
         }
     };
 }
