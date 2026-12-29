@@ -702,10 +702,14 @@ test "a room with room keys never gets a plaintext event when the server calls i
     defer b.deinit();
     const io = std.testing.io;
     try a.machine.updateTrackedUsers("[\"" ++ bob ++ "\"]");
+    try std.testing.expect(try a.machine.isUserOutdated(bob));
     try b.expectBootstrapped();
     try a.sync();
     const keys = try a.machine.shareRoomKey(allocator, room_id, "[\"" ++ alice ++ "\"]");
     allocator.free(keys);
+    try std.testing.expect(!try a.machine.isUserOutdated(bob));
+    try std.testing.expect(!try a.machine.isUserOutdated("@untracked:example.org"));
+    try std.testing.expectError(error.InvalidArgument, a.machine.isUserOutdated("not a user"));
     try std.testing.expect(try a.machine.hasRoomKeys(room_id));
     try std.testing.expect(!try a.machine.hasRoomKeys("!other:example.org"));
     try std.testing.expectError(error.InvalidArgument, a.machine.hasRoomKeys("not a room"));

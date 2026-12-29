@@ -7,9 +7,35 @@ const log = std.log.scoped(.matrix_bot);
 
 /// A `matrix_crypto.Client`, borrowed.
 client: *anyopaque,
-open_fn: *const fn (*anyopaque, std.Io, std.mem.Allocator, []const u8, matrix.Event) OpenError!Opened,
+/// A `matrix_crypto.Machine` with the room keys that `recoverIdentity` restored, borrowed. It decrypts nothing: the
+/// backend would join a restored key with the same one from its sender, and then trust messages that an earlier device
+/// has already answered.
+history: ?*anyopaque,
+senders: SenderPolicy,
+open_fn: *const fn (*anyopaque, SenderPolicy, std.Io, std.mem.Allocator, []const u8, matrix.Event) OpenError!Opened,
 send_fn: *const fn (*anyopaque, *const matrix.SyncClient, std.Io, std.mem.Allocator, []const u8, []const u8, Payload, std.Io.Timeout) SendError!matrix.send.Outcome,
 has_keys_fn: *const fn (*anyopaque, []const u8) anyerror!bool,
+has_old_keys_fn: *const fn (*anyopaque, []const u8) anyerror!bool,
+
+/// The bot refuses an event for good, even if its sender becomes trusted later. A room key keeps the trust it came with, so
+/// after `verifyUser` the bot accepts a user from their next room key on, which their client makes after some time, 100
+/// messages or a change of members or devices. The strict policies also need the device to be there and signed now, so they
+/// refuse a late message from a device that was logged out.
+///
+/// Every policy refuses a sender who does not own the device. While the crypto store retains a user's verification,
+/// all policies refuse a reported identity change. A new store can miss an intervening reset. Use `.verified_users`
+/// and call `verifyUser` again for important users after recovery. No policy applies
+/// to plaintext events, see `Context.was_encrypted`, or to who can read what the bot sends: every device of the members of
+/// a room can.
+pub const SenderPolicy = enum {
+    /// Every device of the sender, by the word of the homeserver.
+    any_device,
+    /// Only devices that their owner has signed. A homeserver cannot add one to an identity, but it can replace the whole
+    /// identity of a user that the bot has not verified.
+    signed_devices,
+    /// Only signed devices of users that `verifyUser` verified, and of the bot itself. The homeserver cannot act for them.
+    verified_users,
+};
 
 pub const OpenError = error{
     OutOfMemory,
@@ -41,19 +67,19 @@ pub const Opened = union(enum) {
     /// The key of the message can still come, with a later sync. The backend does not tell a missing key from a damaged
     /// message, and it does not ask other devices for the key.
     needs_key,
-    /// The next flush asks for the device that sent it.
+    /// The next flush asks for the devices of its sender, and the answer can change the decision.
     needs_device,
     /// A fixed text without any content of the event.
     refused: []const u8,
 };
 
-pub fn init(comptime Crypto: type, client: *Crypto.Client) Encryption {
+pub fn init(comptime Crypto: type, client: *Crypto.Client, history: ?*Crypto.Machine, senders: SenderPolicy) Encryption {
     const typed = struct {
         fn cast(erased: *anyopaque) *Crypto.Client {
             return @ptrCast(@alignCast(erased));
         }
 
-        fn open(erased: *anyopaque, io: std.Io, arena: std.mem.Allocator, room_id: []const u8, envelope: matrix.Event) OpenError!Opened {
+        fn open(erased: *anyopaque, policy: SenderPolicy, io: std.Io, arena: std.mem.Allocator, room_id: []const u8, envelope: matrix.Event) OpenError!Opened {
             const self = cast(erased);
             const message_key = try messageKeyAlloc(arena, envelope) orelse return .{ .refused = "malformed" };
             // Encoded again, so that the backend cannot read a repeated field differently than we do.
@@ -65,14 +91,15 @@ pub fn init(comptime Crypto: type, client: *Crypto.Client) Encryption {
                 error.StoreError, error.RuntimeError => return failed(err),
                 else => return .{ .refused = "malformed" },
             };
+            const sender = envelope.sender.?.bytes;
             switch (decrypted.sender_trust) {
-                .verified, .unverified_identity, .unsigned_device => {},
+                .verified, .unverified_identity, .unsigned_device => |trust| switch (try checkSender(self, arena, policy, sender, trust, decrypted.encryption_info)) {
+                    .accepted => {},
+                    .needs_device => return .needs_device,
+                    .refused => |reason| return .{ .refused = reason },
+                },
                 .unknown_device => {
-                    const users = try std.json.Stringify.valueAlloc(arena, &[_][]const u8{envelope.sender.?.bytes}, .{});
-                    self.machine.updateTrackedUsers(users) catch |err| return switch (err) {
-                        error.StoreError, error.RuntimeError => failed(err),
-                        else => .{ .refused = "malformed sender" },
-                    };
+                    if (!try track(self, arena, sender)) return .{ .refused = "malformed sender" };
                     return .needs_device;
                 },
                 else => |trust| return .{ .refused = @tagName(trust) },
@@ -88,6 +115,46 @@ pub fn init(comptime Crypto: type, client: *Crypto.Client) Encryption {
             if (event.state_key != null or std.mem.eql(u8, event.event_type, "m.room.redaction") or
                 std.mem.eql(u8, event.event_type, "m.room.encrypted")) return .{ .refused = "unexpected type" };
             return .{ .event = .{ .event = event, .message_key = message_key } };
+        }
+
+        /// Makes the next flush ask for the devices of a user, unless it has before. False for an invalid ID.
+        fn track(self: *Crypto.Client, arena: std.mem.Allocator, user_id: []const u8) OpenError!bool {
+            const users = try std.json.Stringify.valueAlloc(arena, &[_][]const u8{user_id}, .{});
+            self.machine.updateTrackedUsers(users) catch |err| return switch (err) {
+                error.StoreError, error.RuntimeError => failed(err),
+                else => false,
+            };
+            return true;
+        }
+
+        /// The backend stops judging a room key once it was trusted, and never notices a later change of the identity or the
+        /// devices of its sender. So the current state must allow the event too. It never raises the trust of the key.
+        fn checkSender(self: *Crypto.Client, arena: std.mem.Allocator, policy: SenderPolicy, sender: []const u8, trust: anytype, info: std.json.Value) OpenError!union(enum) { accepted, needs_device, refused: []const u8 } {
+            const identity = (self.machine.userIdentity(arena, sender) catch |err| return unreadable(err)).value;
+            const was_verified = if (identity) |known| known.is_verified or known.was_previously_verified else false;
+            if (policy == .any_device and !was_verified) return .accepted;
+
+            if (!try track(self, arena, sender)) return .{ .refused = "malformed sender" };
+            if (self.machine.isUserOutdated(sender) catch |err| return unreadable(err)) return .needs_device;
+            if (identity) |known| if (known.has_verification_violation) return .{ .refused = "identity_changed" };
+            if (policy == .any_device) return .accepted;
+
+            if (trust == .unsigned_device or (policy == .verified_users and trust != .verified)) return .{ .refused = @tagName(trust) };
+            const key = string(field(field(field(field(info, "algorithm_info"), "MegolmV1AesSha2"), "sender_claimed_keys"), "ed25519")) orelse return .{ .refused = "unknown" };
+            const devices = (self.machine.userDevices(arena, sender) catch |err| return unreadable(err)).value;
+            const device = for (devices) |device| {
+                if (std.mem.eql(u8, device.ed25519 orelse continue, key)) break device;
+            } else return .{ .refused = "removed device" };
+            const is_allowed = switch (policy) {
+                .any_device => unreachable,
+                .signed_devices => device.is_cross_signed_by_owner,
+                .verified_users => identity != null and identity.?.is_verified and device.is_cross_signing_trusted,
+            };
+            return if (is_allowed and !device.is_deleted) .accepted else .{ .refused = "changed device" };
+        }
+
+        fn unreadable(err: anyerror) OpenError {
+            return if (err == error.OutOfMemory) error.OutOfMemory else failed(err);
         }
 
         fn send(erased: *anyopaque, sync_client: *const matrix.SyncClient, io: std.Io, arena: std.mem.Allocator, room_id: []const u8, transaction_id: []const u8, payload: Payload, timeout: std.Io.Timeout) SendError!matrix.send.Outcome {
@@ -142,13 +209,18 @@ pub fn init(comptime Crypto: type, client: *Crypto.Client) Encryption {
         fn hasKeys(erased: *anyopaque, room_id: []const u8) anyerror!bool {
             return cast(erased).machine.hasRoomKeys(room_id);
         }
+
+        fn hasOldKeys(erased: *anyopaque, room_id: []const u8) anyerror!bool {
+            const machine: *Crypto.Machine = @ptrCast(@alignCast(erased));
+            return machine.hasRoomKeys(room_id);
+        }
     };
-    return .{ .client = client, .open_fn = typed.open, .send_fn = typed.send, .has_keys_fn = typed.hasKeys };
+    return .{ .client = client, .history = history, .has_old_keys_fn = typed.hasOldKeys, .senders = senders, .open_fn = typed.open, .send_fn = typed.send, .has_keys_fn = typed.hasKeys };
 }
 
 /// Decrypts an `m.room.encrypted` event with an ID and a sender. The result lives in `arena`.
 pub fn open(self: Encryption, io: std.Io, arena: std.mem.Allocator, room_id: []const u8, envelope: matrix.Event) OpenError!Opened {
-    return self.open_fn(self.client, io, arena, room_id, envelope);
+    return self.open_fn(self.client, self.senders, io, arena, room_id, envelope);
 }
 
 /// Makes one attempt and never sends plaintext. `encrypted_room` means that the server denies the encryption of the
@@ -157,13 +229,18 @@ pub fn send(self: Encryption, client: *const matrix.SyncClient, io: std.Io, aren
     return self.send_fn(self.client, client, io, arena, room_id, transaction_id, payload, timeout);
 }
 
-/// Whether the crypto store holds a key of the room. Encryption is permanent, so the room is then encrypted, whatever
+/// Whether this device has, or restored, a key of the room. Encryption is permanent, so the room is then encrypted, whatever
 /// the server says. Also true if the store fails.
 pub fn hasKeys(self: Encryption, room_id: []const u8) bool {
-    return self.has_keys_fn(self.client, room_id) catch |err| {
+    return self.hasAnyKeys(room_id) catch |err| {
         log.warn("the crypto store failed: {t}", .{err});
         return true;
     };
+}
+
+fn hasAnyKeys(self: Encryption, room_id: []const u8) anyerror!bool {
+    if (try self.has_keys_fn(self.client, room_id)) return true;
+    return if (self.history) |history| self.has_old_keys_fn(history, room_id) else false;
 }
 
 pub fn failed(err: anyerror) error{EncryptionFailed} {

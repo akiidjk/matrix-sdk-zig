@@ -740,6 +740,32 @@ pub unsafe extern "C" fn matrix_crypto_machine_has_room_keys(
 }
 
 #[unsafe(no_mangle)]
+pub unsafe extern "C" fn matrix_crypto_machine_is_user_outdated(
+    machine: *mut Machine,
+    user: Input,
+    out: *mut u8,
+    out_error: *mut Error,
+) -> Code {
+    boundary(out_error, || {
+        if !valid(out) {
+            return Err(Code::InvalidArgument);
+        }
+        unsafe { out.write(0) };
+        with_machine(machine, |machine| {
+            let user = UserId::parse(user.nonempty()?).map_err(|_| Code::InvalidArgument)?;
+            let tracked = machine
+                .runtime
+                .block_on(machine.olm.store().load_tracked_users())?;
+            let outdated = tracked
+                .iter()
+                .any(|tracked| tracked.dirty && tracked.user_id == user);
+            unsafe { out.write(u8::from(outdated)) };
+            Ok(())
+        })
+    })
+}
+
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn matrix_crypto_machine_invalidate_group_session(
     machine: *mut Machine,
     room: Input,

@@ -73,14 +73,88 @@ try bot.runWithEncryption(allocator, io, .{
 });
 ```
 
-- Give the bot its own login and use its device nowhere else. Keep the directory and its passphrase as long as the access token. If you lose them, log in again with a new device and a new database.
+- Give the bot its own login and use its device nowhere else. Keep the directory and its passphrase as long as the access token. If you lose them, see [Bot identity and recovery](#bot-identity-and-recovery).
 - Encrypted messages stay encrypted in the database. `decrypted_data` decides whether your handlers may write there in encrypted rooms. With `.refuse`, `put`, `schedule` and `startPoll` return `error.UnencryptedStorage`. So does `schedule` for a room that the bot has not joined, because it cannot check that room. With `.store_unencrypted`, values, polls and votes are **readable in the database**. Going back to `.refuse` does not remove them.
 - If the key of an event is missing, the bot handles the event when the key comes, even after a restart and after newer events. It does not ask other devices for the key. It gives up after `max_recovered_age_ms`, or if the event is redacted or the bot leaves the room. At most 1024 events wait, 128 of them per room.
 - Plaintext commands, votes and choices do not count in encrypted rooms. Other handlers still receive plaintext events: check `ctx.was_encrypted` before you act on one.
 - Element sends reactions unencrypted, also in encrypted rooms, so its users cannot answer `offerChoices` there. Use a command or a poll.
-- **The bot does not verify devices yet**, so the homeserver of a user could send commands in their name. See the [security policy](../SECURITY.md).
+- **By default the bot accepts every device of a user**, so the homeserver of a user could send commands in their name. [Choose who the bot trusts](#who-the-bot-trusts) to change that.
 - To detect repeated messages, the bot keeps a small row for each encrypted message it has read. They are never deleted, so the database grows with the traffic.
 - If the crypto store fails, the bot returns `error.EncryptionFailed`, and the log has the reason.
+
+### Bot identity and recovery
+
+A new bot has keys for its device only. Give it a cross-signing identity, so that users can verify the bot and a new device can replace a lost one. Run this once, from a separate command, while the bot is stopped:
+
+```zig
+const encryption: bot.EncryptionOptions = .{ .path = "bot-keys", .passphrase = passphrase, .decrypted_data = .refuse };
+
+try bot.setUpIdentity(allocator, io, options, matrix_crypto, encryption, .{
+    .recovery_key = .{ .create = saveKey },
+    .password = password, // Null if the homeserver does not ask for it.
+});
+
+fn saveKey(user_data: ?*anyopaque, recovery_key: []const u8) !void {
+    // Store it in a password manager or a private file, never beside `bot-keys` and never in a log.
+}
+```
+
+Pass the same `options` and `encryption` as to `runWithEncryption`, which needs no further setting. The identity stays in the key directory across restarts, and the running bot backs up new room keys.
+
+- **Nothing is replaced.** If the account has an identity, backup or recovery key from another client, the call returns `error.IdentityExists`, `BackupExists` or `RecoveryKeyExists`. If you have the recovery key, use `recoverIdentity`. You can then call `setUpIdentity` with `.existing = recovery_key` to add a missing backup. If the key description lacks the IV or MAC needed to check the key, setup returns `error.NoRecoveryKey` before writing any secrets.
+- **Keep each saved key until recovery is confirmed.** Retrying setup can call the callback again. `RecoveryKeyExists` means the account already has a default key. It does not identify which key is in use.
+- **`BackupExists` after a failed setup.** If the answer to the new backup was lost, or the process ended before `saveKey` ran, the account has an empty backup that nobody can open, and no recovery key for it. If you are sure that no other client made it, delete it with `matrix_crypto.Client.deleteBackup` and repeat the setup. This deletes the room keys in the backup for every device of the account.
+- **Do not stop the call.** If the process ends between sending a new identity and the answer, its keys can be lost. `setUpIdentity` then returns `IdentityExists`. Reset the identity in another client, such as Element, and use the recovery key that it gives you.
+- **Authentication.** Only a password works. If the homeserver wants another step, the call returns `error.AuthenticationRequired`. If an answer is lost, the call sends the same identity again without the password, and gives the password again only if the homeserver asks. Set up the identity in another client of the account and use `recoverIdentity`.
+
+If the key directory or its passphrase is lost:
+
+1. Log in again to get a **new device** and access token. Never reuse the old device: other clients refuse its new keys.
+2. Choose a new key directory and a new database, because both belong to one device.
+3. Call `recoverIdentity` with the recovery key, then start the bot:
+
+```zig
+const recovered = try bot.recoverIdentity(allocator, io, options, matrix_crypto, encryption, recovery_key);
+```
+
+4. Log out the old device.
+
+The new device is signed by the same identity, so users who verified the bot need to do nothing. The bot recognizes their identities only if the server returns them with the bot's signatures.
+
+**Use `.verified_users` after recovery and call `verifyUser` again for important users.** A fresh key directory has no record of earlier verifications. If a user reset their identity before the first query or the server omits the signature, only `.verified_users` rejects the unverified identity.
+
+The rest of the old database is lost: values, schedules, open polls and what the bot had not handled yet. `recovered.backup` tells whether there was a backup. One over 16 MiB returns `error.BackupTooLarge` after the identity is recovered. The bot can run without those keys, but it then relies on the homeserver to say which rooms are encrypted until it gets new keys for them.
+
+**The bot does not read old messages with the recovered keys.** They are in a separate store, `restored` in the key directory, and only tell the bot which rooms are encrypted. Otherwise a homeserver could deliver an old command again, and the new database does not know that it already ran. So encrypted messages from before the new device get no answer. New ones work once the sender's client shares its room key with the new device. To read the history, use another client with the recovery key.
+
+**If only the database is lost, replace the device too**, with the steps above. The database remembers which encrypted messages the bot has read. With a new database and the old key directory, a homeserver can make the bot run old commands again, and nothing detects that. The same applies to an older copy of the database.
+
+Without the recovery key, nobody can recover the identity. Reset it in another client, and have users verify the bot again.
+
+### Who the bot trusts
+
+`EncryptionOptions.senders` decides which encrypted events the bot accepts. Others reach no handler, and count as no command, vote or choice:
+
+| Policy | Accepts | Homeserver risk |
+| --- | --- | --- |
+| `.any_device`, the default | every device of the sender | The server can add a device. |
+| `.signed_devices` | devices that their owner has signed, as Element does when a login is verified | The server can replace an unverified identity. |
+| `.verified_users` | signed devices of users that you verified | The server can withhold messages or delay notice of a device removal or identity reset. |
+
+For the last one, the bot needs an identity. Verify each user while the bot is stopped:
+
+```zig
+try bot.verifyUser(allocator, io, options, matrix_crypto, encryption, "@alice:example.org", master_key);
+```
+
+`master_key` is the public master key of the user in unpadded base64. Get it from the user, not from a homeserver. If the homeserver shows another one, the call returns `error.WrongMasterKey` and signs nothing. There is no function to withdraw a verification. The bot cannot compare emojis or scan codes.
+
+- While the key directory retains the previous verification, every policy rejects a reported identity reset, even for old room keys. Verify the new identity before accepting the user again.
+- The two strict policies need the sending device to exist and to be signed when the bot handles the event. They refuse a late message from a device that the user has logged out.
+- While the devices of a sender can be out of date, for example because their homeserver is down, the event waits under the strict policies, and for verified users under every policy. It is lost after `max_recovered_age_ms`. If you use `matrix_crypto` directly, `Machine.isUserOutdated(user_id)` also reports pending updates during federation backoff. It returns false for untracked users, so a false result alone cannot establish trust.
+- The bot does not answer a refused event later. After `verifyUser` it accepts a user from their next room key on. In Element, `/discardsession` makes a new one at once.
+- The policy does not cover plaintext events. Check `ctx.was_encrypted` in handlers that act on messages.
+- It does not limit who can read the bot. Its messages go to every device in the room.
 
 ### Bot actions
 

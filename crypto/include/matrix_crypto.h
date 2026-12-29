@@ -179,6 +179,11 @@ MatrixCryptoErrorCode matrix_crypto_machine_update_tracked_users(
 MatrixCryptoErrorCode matrix_crypto_machine_has_room_keys(
     MatrixCryptoMachine *machine, MatrixCryptoSlice room_id, uint8_t *out, MatrixCryptoError *out_error);
 
+/* Writes 1 if user_id is tracked and its known devices and identity can be out of date. Unlike the outgoing
+ * requests, this includes a user whose server failed to answer and is not asked again for a while. */
+MatrixCryptoErrorCode matrix_crypto_machine_is_user_outdated(
+    MatrixCryptoMachine *machine, MatrixCryptoSlice user_id, uint8_t *out, MatrixCryptoError *out_error);
+
 /* Marks the current outbound Megolm session for room_id invalidated so the next share rotates. */
 MatrixCryptoErrorCode matrix_crypto_machine_invalidate_group_session(
     MatrixCryptoMachine *machine, MatrixCryptoSlice room_id, MatrixCryptoError *out_error);
