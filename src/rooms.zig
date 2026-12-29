@@ -1,11 +1,14 @@
 //! Matrix v1.19 room creation, upgrades, membership, moderation, member and state access, redaction,
 //! typing, receipts, read markers and filter upload.
 //!
-//! Every function sends one authenticated request, without retries or redirects. It validates its
-//! input before connecting and zeroes the temporary `Authorization` header buffer before freeing it.
+//! Every function sends one authenticated request, without retries or redirects. Only `setUserLevel`
+//! sends two, a read and then a write. Each function validates its input before connecting and zeroes
+//! the temporary `Authorization` header buffer before freeing it.
 //! The caller owns the returned outcome and must call `deinit`.
 const std = @import("std");
+const community_events = @import("community_events.zig");
 const endpoint = @import("endpoint.zig");
+const Event = @import("Event.zig");
 const HttpClient = @import("HttpClient.zig");
 const identifiers = @import("identifiers.zig");
 const json = @import("json.zig");
@@ -13,6 +16,7 @@ const Sent = @import("send.zig").Sent;
 const ServerName = @import("ServerName.zig");
 const Session = @import("auth.zig").Session;
 const sync = @import("sync.zig");
+const SyncStore = @import("SyncStore.zig");
 const errors = @import("errors.zig");
 const uri = @import("uri.zig");
 const UserId = @import("UserId.zig");
@@ -466,6 +470,95 @@ pub fn putState(client: *HttpClient, allocator: std.mem.Allocator, session: *con
     const path = try statePath(allocator, request.room_id, request.event_type, request.state_key);
     defer allocator.free(path);
     return requestEventId(client, allocator, session, path, request.content, options);
+}
+
+pub const UserLevelRequest = struct {
+    room_id: []const u8,
+    /// Must pass `UserId.parseHistorical`.
+    user_id: []const u8,
+    /// From -(2^53 - 1) to 2^53 - 1.
+    level: i64,
+};
+
+/// Only `sent` and `failed` can have changed the room.
+pub const UserLevelOutcome = union(enum) {
+    sent: Sent,
+    /// The user created the room or is an additional creator. From room version 12 on, the level of
+    /// creators is infinite and cannot be set.
+    creator,
+    /// The store has no usable `m.room.create` for the room, the user has not joined it, or the SDK
+    /// does not know the room version.
+    unknown_creators,
+    /// The current power levels could not be read. `invalid_response` also means that they are
+    /// malformed for the room version, and 404 `M_NOT_FOUND` that the room has none.
+    read_failed: Failure,
+    /// Invalid input, or the write failed. `Failure` says when it may have been applied.
+    failed: Failure,
+
+    pub fn deinit(self: *UserLevelOutcome, allocator: std.mem.Allocator) void {
+        switch (self.*) {
+            .sent => |sent| allocator.free(sent.event_id),
+            .creator, .unknown_creators => {},
+            .read_failed, .failed => |*reason| reason.deinit(),
+        }
+        self.* = undefined;
+    }
+};
+
+/// Sets the power level of one user. Reads the current `m.room.power_levels` with `getState`, changes
+/// the user's entry and sends everything else back with `putState`. `options` apply to each request.
+///
+/// `store` only provides the room version and creators. It stays unchanged until the next sync. Do not
+/// change it during the call. Matrix has no conditional write, so a change that someone else makes
+/// between the two requests is lost.
+pub fn setUserLevel(client: *HttpClient, allocator: std.mem.Allocator, session: *const Session, store: *const SyncStore, request: UserLevelRequest, options: Options) Error!UserLevelOutcome {
+    if (!isRoomId(request.room_id) or @abs(request.level) > std.math.maxInt(u53)) return .{ .failed = .invalid_request };
+    _ = UserId.parseHistorical(request.user_id) catch return .{ .failed = .invalid_request };
+    var arena_state = std.heap.ArenaAllocator.init(allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const create_event = try createEvent(arena, store, request.room_id) orelse return .unknown_creators;
+    const version = create_event.room_version;
+    if (version == .unknown) return .unknown_creators;
+    if (version.hasAdditionalCreators() and create_event.isCreator(request.user_id)) return .creator;
+
+    const event_type = "m.room.power_levels";
+    var current = try getState(client, allocator, session, .{ .room_id = request.room_id, .event_type = event_type }, options);
+    const bytes = switch (current) {
+        .content => |bytes| bytes,
+        .failed => |reason| return .{ .read_failed = reason },
+    };
+    defer current.deinit(allocator);
+    const doc = try parse(std.json.Value, arena, bytes) orelse return .{ .read_failed = .invalid_response };
+    var content = doc.value;
+    var raw: std.json.ObjectMap = .empty;
+    try raw.put(arena, "type", .{ .string = event_type });
+    try raw.put(arena, "state_key", .{ .string = "" });
+    try raw.put(arena, "content", content);
+    const event = Event.fromValue(.{ .object = raw }) catch return .{ .read_failed = .invalid_response };
+    _ = community_events.PowerLevels.parse(event, version) catch return .{ .read_failed = .invalid_response };
+
+    const users = try content.object.getOrPut(arena, "users");
+    if (!users.found_existing) users.value_ptr.* = .{ .object = .empty };
+    try users.value_ptr.object.put(arena, request.user_id, .{ .integer = request.level });
+    const changed = try stringify(arena, content);
+    return switch (try putState(client, allocator, session, .{ .room_id = request.room_id, .event_type = event_type, .content = changed }, options)) {
+        .sent => |sent| .{ .sent = sent },
+        .failed => |reason| .{ .failed = reason },
+    };
+}
+
+/// Null unless the user has joined the room and its `m.room.create` is valid. The result lives in `arena`.
+fn createEvent(arena: std.mem.Allocator, store: *const SyncStore, room_id: []const u8) error{OutOfMemory}!?community_events.Create {
+    const room = store.rooms.getPtr(room_id) orelse return null;
+    if (room.membership != .join) return null;
+    const raw = room.stateEvent("m.room.create", "") orelse return null;
+    const event = raw.decode(arena) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.InvalidEvent => return null,
+    };
+    return community_events.Create.parse(event.value) catch null;
 }
 
 pub const RedactRequest = struct {
