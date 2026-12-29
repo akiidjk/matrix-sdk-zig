@@ -1,7 +1,7 @@
 # 3. Build bots on the client SDK
 
-Accepted for design. The module runs event handlers in memory and replies to
-events. The API below is the target for command handling and room actions.
+Accepted for design. The module runs event handlers and replies to events, in
+memory or with a database for recovery. The API below is the target for command handling and room actions.
 
 ## Public API
 
@@ -44,8 +44,8 @@ Use an ordinary text message for announcements.
 
 Following [ADR 1](001-boundaries.md), `matrix_bot` imports `matrix` and runs in
 memory by default. Applications importing only `matrix` build no bot code.
-The optional SQLite adapter uses `matrix_sqlite` for checkpoints and durable
-bot data. The optional encryption adapter uses `matrix_crypto`. Neither is
+`runWithStore` takes `matrix_sqlite.Store` as a parameter for checkpoints and
+durable bot data, so `matrix_bot` never imports it. The optional encryption adapter uses `matrix_crypto`. Neither is
 required to define commands.
 
 Only `matrix_bot` is Experimental. Its name and API may change outside SemVer
@@ -79,7 +79,9 @@ when keys arrive and use replay.applyUpdate in place of a direct database save.
 
 Skip initial history on a fresh start. On resume recover gaps within the
 configured age limit and persist pending work before advancing past it.
-Mark completed events by ID. A crash during dispatch can repeat a handler
+Mark completed events by position: the store keeps one row per event ID, so a
+repeated event keeps its finished position. A crash during dispatch can repeat a handler
 (at-least-once delivery). Derive send transaction IDs from the triggering event
-and action position. A room creation with an unknown outcome must be reported
+and action position. The `event` handler counts its actions apart from the
+specific one, so that a run that resumes between the two uses the same IDs. A room creation with an unknown outcome must be reported
 to the caller because repeating it can create a second room.

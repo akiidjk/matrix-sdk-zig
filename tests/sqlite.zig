@@ -254,6 +254,61 @@ test "timeline pages keep server order, gaps and unique events" {
     try std.testing.expectEqual(0, unknown.items.len);
 }
 
+test "bot items come once, in server order, and only the current one can be finished" {
+    var arena_state = std.heap.ArenaAllocator.init(allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var database = try Database.init();
+    defer database.deinit();
+    try database.fill(&.{batches.initial});
+    var db = try database.open();
+    defer db.close();
+    try std.testing.expectEqual(null, try db.nextBotItem(arena));
+    try std.testing.expectError(error.StaleItem, db.finishBotItem(.{ .invite = .{ .room = .{ .key = 1, .id = "!r" }, .event = .{ .bytes = "{}" } } }));
+    try db.startBot();
+    // Everything before the start is history.
+    try std.testing.expectEqual(null, try db.nextBotItem(arena));
+
+    try database.fill(&.{comptime batches.joined("s2", "{\"timeline\":{\"limited\":true,\"prev_batch\":\"p1\",\"events\":[" ++ batches.message("$m2") ++ "," ++ batches.message("$m3") ++ "]}}")});
+    try db.startBot(); // Changes nothing.
+    const gap = (try db.nextBotItem(arena)).?;
+    try std.testing.expectEqualStrings("!r", gap.gap.room.id);
+    var newest = try db.timeline(allocator, "!r", null, 2);
+    defer newest.deinit();
+    // Neither the gap nor an event can be passed over.
+    const second: Store.BotItem = .{ .event = .{ .room = gap.gap.room, .position = newest.items[1].position, .event = newest.items[1].event, .partial = false } };
+    try std.testing.expectError(error.StaleItem, db.finishBotItem(second));
+    const filled = try db.fillGap(allocator, "!r", gap.gap.gap, .{ .start = "p1", .end = "p0", .chunk = &.{.{ .bytes = batches.message("$g") }} });
+    try std.testing.expect(!filled.closed);
+    // The rest of the gap is another item now.
+    try std.testing.expectError(error.StaleItem, db.finishBotItem(gap));
+    const rest = (try db.nextBotItem(arena)).?;
+    try std.testing.expectEqualStrings("p0", rest.gap.gap.to.?);
+    try db.finishBotItem(rest);
+    try std.testing.expectError(error.StaleItem, db.finishBotItem(rest));
+
+    const first = (try db.nextBotItem(arena)).?;
+    try std.testing.expectEqualStrings(batches.message("$g"), first.event.event.bytes);
+    try std.testing.expectError(error.StaleItem, db.markBotPartial(second));
+    try std.testing.expectError(error.StaleItem, db.finishBotItem(second));
+    try db.markBotPartial(first);
+    try std.testing.expect((try db.nextBotItem(arena)).?.event.partial);
+    try db.finishBotItem(first);
+    // An older item cannot move the bot back.
+    try std.testing.expectError(error.StaleItem, db.finishBotItem(first));
+    for ([_][]const u8{ "$m2", "$m3" }) |id| {
+        const item = (try db.nextBotItem(arena)).?;
+        try std.testing.expect(!item.event.partial);
+        try std.testing.expect(std.mem.find(u8, item.event.event.bytes, id) != null);
+        try db.finishBotItem(item);
+    }
+    try std.testing.expectEqual(null, try db.nextBotItem(arena));
+    // A gap that was given up is still there for others.
+    var gaps = try db.gaps(allocator, "!r");
+    defer gaps.deinit();
+    try std.testing.expectEqual(1, gaps.items.len);
+}
+
 test "an event repeated after leaving the in-memory window stays known after reopening" {
     var database = try Database.init();
     defer database.deinit();

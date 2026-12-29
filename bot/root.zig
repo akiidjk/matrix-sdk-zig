@@ -18,6 +18,10 @@ pub const Options = struct {
     notices: bool = false,
     /// Also handle edits. See `Message.edits`.
     edits: bool = false,
+    /// Skip events that are older than this when `runWithStore` recovers them, so that the bot does not
+    /// answer old commands after a break. An event without a time counts as old. The time comes from the
+    /// server of the sender, so it can be wrong. Null recovers everything. `run` ignores it.
+    max_recovered_age_ms: ?u64 = 5 * 60 * 1000,
 };
 
 /// Called one at a time, in the order of the server. The next event, the next sync and cancellation
@@ -94,6 +98,9 @@ pub const RunError = error{
     RequestFailed,
     Canceled,
     ConcurrencyUnavailable,
+    /// The database cannot be opened or written, or belongs to another account or device. The log has
+    /// the reason. Only from `runWithStore`.
+    StorageFailed,
     OutOfMemory,
 };
 
@@ -126,7 +133,7 @@ pub const Context = struct {
     user_data: ?*anyopaque,
     // Internal from here on.
     relation: matrix.relations.Relation,
-    actions: usize = 0,
+    actions: u64 = 0,
     failure: ?RequestFailure = null,
 
     /// `Options.user_data`, which must be a `*T`.
@@ -213,10 +220,29 @@ pub const Context = struct {
 /// Waits out network failures, rate limits and server errors, at startup too. Skips the messages from
 /// before the start and from before the bot joined a room. Keeps all state in memory, so events that
 /// arrive while the bot is not running are lost, and so are those that the server leaves out of a
-/// limited timeline.
+/// limited timeline. `runWithStore` recovers both.
 ///
 /// `allocator` must be thread-safe. `commands` must be `.{}` until commands are implemented.
 pub fn run(allocator: std.mem.Allocator, io: std.Io, options: Options, commands: anytype) RunError!void {
+    return runAny(allocator, io, options, commands, void, "");
+}
+
+/// Like `run`, but keeps its state in the SQLite database at `path` and resumes from it. Pass
+/// `matrix_sqlite.Store` as `Store`. The database is not encrypted and holds message bodies.
+///
+/// Recovers what arrived while the bot was not running or was left out of a limited timeline, up to
+/// `Options.max_recovered_age_ms`. Each batch is saved before its first handler starts. A finished event
+/// is never handled again, but a crash repeats the event it interrupted, so handlers must tolerate that.
+/// `Context.reply` then repeats its transaction ID, which the server recognizes.
+///
+/// Only one bot may use the database at a time. Calls to it block the thread.
+pub fn runWithStore(allocator: std.mem.Allocator, io: std.Io, options: Options, commands: anytype, comptime Store: type, path: []const u8) RunError!void {
+    return runAny(allocator, io, options, commands, Store, path);
+}
+
+/// Keeps everything in memory if `Store` is `void`.
+fn runAny(allocator: std.mem.Allocator, io: std.Io, options: Options, commands: anytype, comptime Store: type, path: []const u8) RunError!void {
+    const durable = Store != void;
     if (comptime std.meta.fieldNames(@TypeOf(commands)).len != 0) @compileError("matrix_bot does not implement commands yet, pass .{}");
 
     var http = matrix.HttpClient.init(allocator, io);
@@ -239,6 +265,18 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, options: Options, commands:
     var bot: Bot = .{ .allocator = allocator, .io = io, .client = &client, .options = options };
     defer bot.deinit();
 
+    var db: Store = if (durable) Store.open(io, allocator, path, .{ .user_id = who.user_id, .device_id = who.device_id orelse "" }) catch |err| return storageError(err);
+    defer if (durable) db.close();
+    if (durable) {
+        client.store = db.load(allocator) catch |err| return storageError(err);
+        if (client.store.next_batch != null) {
+            db.startBot() catch |err| return storageError(err);
+            try bot.drain(&db, true);
+        }
+    }
+
+    // The next batch can hold events from a time without a connection.
+    var resumed = true;
     var failures: u8 = 0;
     while (true) {
         const first = client.store.next_batch == null;
@@ -254,10 +292,17 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, options: Options, commands:
             .failed => |reason| {
                 try waitAfter(io, reason, failures);
                 failures +|= 1;
+                resumed = true;
             },
             .updated => |update| {
                 failures = 0;
-                for (update.changes.rooms) |room| try bot.handleRoom(room, first);
+                defer resumed = false;
+                if (durable) {
+                    // Before any handler and before the next sync, which makes the server forget the batch.
+                    db.save(allocator, update.changes) catch |err| return storageError(err);
+                    if (first) db.startBot() catch |err| return storageError(err);
+                    try bot.drain(&db, resumed);
+                } else for (update.changes.rooms) |room| try bot.handleRoom(room, first);
             },
         }
     }
@@ -287,7 +332,6 @@ fn waitAfter(io: std.Io, failure: anytype, failures: u8) RunError!void {
         .invalid_base_url => error.InvalidBaseUrl,
         .insecure_base_url => error.InsecureBaseUrl,
         .invalid_access_token => error.InvalidAccessToken,
-        .response_too_large => error.RequestFailed,
         .invalid_response => null,
         .transport => |reason| if (reason == .unsupported_host) error.RequestFailed else null,
         .matrix_error, .http_status => switch (details.status.?) {
@@ -295,6 +339,7 @@ fn waitAfter(io: std.Io, failure: anytype, failures: u8) RunError!void {
             408 => null,
             else => |status| if (matrix.Outbox.classifyHttpStatus(status) == .retryable) null else error.RequestFailed,
         },
+        else => error.RequestFailed, // Too large or, for history, invalid.
     };
     // The loop has no last attempt, so a server cannot shorten the wait.
     const delay = @max(details.retry_after_ms orelse 0, backoff.backoffDelayMs(failures, randomU64(io)));
@@ -318,6 +363,45 @@ fn randomU64(io: std.Io) u64 {
     return value;
 }
 
+fn storageError(err: anyerror) RunError {
+    switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.Canceled => return error.Canceled,
+        else => {
+            log.warn("the database failed: {t}", .{err});
+            return error.StorageFailed;
+        },
+    }
+}
+
+/// How often the server can fail to return a page of a gap before the bot gives up on the gap, so that
+/// one broken room does not stop the others. Takes about two minutes.
+const max_gap_failures = 8;
+
+fn isGapLost(failure: matrix.messages.Failure, failures: u8) bool {
+    const status = switch (failure) {
+        .invalid_request, .response_too_large => return true,
+        .invalid_response => return failures >= max_gap_failures,
+        .matrix_error => |err| err.value.status,
+        .http_status => |response| response.status,
+        else => return false,
+    };
+    return switch (status) {
+        401, 429 => false,
+        408, 500...599 => failures >= max_gap_failures,
+        else => true,
+    };
+}
+
+/// The newest join of the bot in the pending events of one room.
+const OwnJoin = struct {
+    room: ?i64 = null,
+    /// 0 until one is found.
+    position: i64 = 0,
+    /// The events from here on were searched.
+    searched: i64 = std.math.maxInt(i64),
+};
+
 const Bot = struct {
     allocator: std.mem.Allocator,
     io: std.Io,
@@ -326,6 +410,8 @@ const Bot = struct {
     /// Oldest first. A redaction names only the event ID of the reaction.
     reactions: std.ArrayList(KnownReaction) = .empty,
     warned_encrypted: bool = false,
+    /// `handleEvent` was canceled when only the `event` handler was left.
+    canceled_partial: bool = false,
 
     const KnownReaction = struct {
         arena: std.heap.ArenaAllocator,
@@ -343,12 +429,130 @@ const Bot = struct {
         if (room.membership == .invite) {
             for (room.state) |write| {
                 if (std.mem.eql(u8, write.key.event_type, "m.room.member") and self.isOwn(write.key.state_key))
-                    return self.handleEvent(room.room_id, write.event, .invite);
+                    return self.handleEvent(room.room_id, write.event, .invite, false);
             }
             return;
         }
         if (first) return;
-        for (room.timeline[try self.historyLen(room.timeline)..]) |item| try self.handleEvent(room.room_id, item.event, .timeline);
+        for (room.timeline[try self.historyLen(room.timeline)..]) |item| try self.handleEvent(room.room_id, item.event, .timeline, false);
+    }
+
+    /// Handles everything that `db` holds and that no run has finished, oldest first. `resumed` applies
+    /// the age limit to all of it. Otherwise the limit applies only to rooms with a gap, because the clock
+    /// of another server can be wrong and must not hide a live event.
+    fn drain(self: *Bot, db: anytype, resumed: bool) RunError!void {
+        var arena: std.heap.ArenaAllocator = .init(self.allocator);
+        defer arena.deinit();
+        // A batch holds the gap and the events of a room together.
+        var gap_room: ?i64 = null;
+        var join: OwnJoin = .{};
+        var failures: u8 = 0;
+        var too_old: usize = 0;
+        defer if (too_old != 0) log.info("skipped {d} events over the age limit", .{too_old});
+        while (true) : (_ = arena.reset(.retain_capacity)) {
+            try self.io.checkCancel();
+            const item = (db.nextBotItem(arena.allocator()) catch |err| return storageError(err)) orelse return;
+            switch (item) {
+                .gap => |it| {
+                    // Before the join there is only history, so nothing was missed.
+                    if (!try self.joinedSince(db, &join, it.room, it.gap.position)) {
+                        gap_room = it.room.key;
+                        if (try self.recover(db, arena.allocator(), it.room.id, it.gap, &failures)) {
+                            // The new events are older than the gap was, so its position tells whether they were searched.
+                            if (join.searched < it.gap.position) join = .{};
+                            continue;
+                        }
+                    }
+                    failures = 0;
+                },
+                .event => |it| if (!try self.joinedSince(db, &join, it.room, it.position + 1)) {
+                    const recovered = resumed or gap_room == it.room.key;
+                    if (recovered and try self.isTooOld(arena.allocator(), it.event) orelse true) {
+                        too_old += 1;
+                    } else self.handleEvent(it.room.id, it.event, .timeline, it.partial) catch |err| {
+                        if (self.canceled_partial) db.markBotPartial(item) catch |failure| return storageError(failure);
+                        return err;
+                    };
+                },
+                .invite => |it| try self.handleEvent(it.room.id, it.event, .invite, false),
+            }
+            db.finishBotItem(item) catch |err| return storageError(err);
+        }
+    }
+
+    /// Whether the bot joined the room at or after `position`. Call it with rising positions, or with
+    /// falling ones while a gap is filled.
+    fn joinedSince(self: *Bot, db: anytype, join: *OwnJoin, room: anytype, position: i64) RunError!bool {
+        if (join.room != room.key) join.* = .{ .room = room.key };
+        while (join.position == 0 and join.searched > position) {
+            var page = db.timeline(self.allocator, room.id, join.searched, 100) catch |err| return storageError(err);
+            defer page.deinit();
+            for (page.items) |item| {
+                if (item.position < position) break;
+                join.searched = item.position;
+                if (!try self.isOwnJoin(item.event)) continue;
+                join.position = item.position;
+                break;
+            } else if (page.items.len != 0) continue;
+            join.searched = @min(join.searched, position);
+        }
+        return join.position >= position;
+    }
+
+    /// Requests and saves one page of a gap. Returns false if the rest is lost or over the age limit.
+    fn recover(self: *Bot, db: anytype, arena: std.mem.Allocator, room_id: []const u8, gap: anytype, failures: *u8) RunError!bool {
+        var outcome = try matrix.messages.get(self.client.http, self.allocator, self.client.session, .{
+            .room_id = room_id,
+            .from = gap.to orelse {
+                log.warn("the server did not say how to recover missed events", .{});
+                return false;
+            },
+            .to = gap.from,
+            .dir = .backward,
+            .limit = 100,
+        }, .{});
+        defer outcome.deinit(self.allocator);
+        switch (outcome) {
+            .failed => |reason| {
+                if (isGapLost(reason, failures.*)) {
+                    log.warn("cannot recover missed events: {t}", .{reason});
+                    return false;
+                }
+                try waitAfter(self.io, reason, failures.*);
+                failures.* +|= 1;
+            },
+            .received => |*response| {
+                failures.* = 0;
+                const page = response.page();
+                // One event with a wrong time must not hide the ones before it.
+                const reached_limit = for (page.chunk) |event| {
+                    if (!(try self.isTooOld(arena, event) orelse false)) break false;
+                } else page.chunk.len != 0;
+                if (reached_limit) return false;
+                _ = db.fillGap(self.allocator, room_id, gap, page.*) catch |err| switch (err) {
+                    error.NoProgress, error.GapExhausted => {
+                        log.warn("cannot recover missed events: {t}", .{err});
+                        return false;
+                    },
+                    else => return storageError(err),
+                };
+            },
+        }
+        return true;
+    }
+
+    /// Null if the event does not say when it was sent.
+    fn isTooOld(self: *Bot, arena: std.mem.Allocator, raw: matrix.sync.RawEvent) error{OutOfMemory}!?bool {
+        const limit = self.options.max_recovered_age_ms orelse return false;
+        const decoded = raw.decode(arena) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.InvalidEvent => return null,
+        };
+        const sent = field(decoded.value.raw, "origin_server_ts") orelse return null;
+        if (sent != .number_string) return null; // How `decode` returns numbers.
+        const sent_ms = std.fmt.parseInt(i64, sent.number_string, 10) catch return null;
+        const age = std.Io.Clock.real.now(self.io).toMilliseconds() -| sent_ms;
+        return age > 0 and @as(u64, @intCast(age)) > limit;
     }
 
     /// Counts the events before the bot joined the room, which the server sends along with the join.
@@ -356,25 +560,29 @@ const Bot = struct {
         var index = timeline.len;
         while (index != 0) {
             index -= 1;
-            const raw = timeline[index].event;
-            // Spares decoding every event twice.
-            if (std.mem.find(u8, raw.bytes, "m.room.member") == null) continue;
-            var decoded = raw.decode(self.allocator) catch |err| switch (err) {
-                error.OutOfMemory => return error.OutOfMemory,
-                error.InvalidEvent => continue,
-            };
-            defer decoded.deinit();
-            const member = Member.parse(decoded.value) catch continue;
-            if (member.membership != .join or !self.isOwn(member.user_id.bytes)) continue;
-            // Without it, the previous membership counts as leave.
-            const previous = field(field(field(decoded.value.raw, "unsigned"), "prev_content"), "membership");
-            if (!std.mem.eql(u8, string(previous) orelse "leave", "join")) return index;
+            if (try self.isOwnJoin(timeline[index].event)) return index;
         }
         return 0;
     }
 
+    fn isOwnJoin(self: *Bot, raw: matrix.sync.RawEvent) RunError!bool {
+        // Spares decoding most events twice. JSON can spell the type differently only with \u escapes.
+        if (std.mem.find(u8, raw.bytes, "m.room.member") == null and std.mem.find(u8, raw.bytes, "\\u") == null) return false;
+        var decoded = raw.decode(self.allocator) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.InvalidEvent => return false,
+        };
+        defer decoded.deinit();
+        const member = Member.parse(decoded.value) catch return false;
+        if (member.membership != .join or !self.isOwn(member.user_id.bytes)) return false;
+        // Without it, the previous membership counts as leave.
+        const previous = field(field(field(decoded.value.raw, "unsigned"), "prev_content"), "membership");
+        return !std.mem.eql(u8, string(previous) orelse "leave", "join");
+    }
+
     /// The only way in for events, so that decryption has one place to go. Skips malformed ones.
-    fn handleEvent(self: *Bot, room_id: []const u8, raw: matrix.sync.RawEvent, source: enum { timeline, invite }) RunError!void {
+    /// `partial` calls only the `event` handler.
+    fn handleEvent(self: *Bot, room_id: []const u8, raw: matrix.sync.RawEvent, source: enum { timeline, invite }, partial: bool) RunError!void {
         try self.io.checkCancel();
         var arena: std.heap.ArenaAllocator = .init(self.allocator);
         defer arena.deinit();
@@ -396,7 +604,7 @@ const Bot = struct {
             .user_data = self.options.user_data,
             .relation = matrix.relations.decode(event.raw),
         };
-        const handlers = self.options.handlers;
+        const handlers: Handlers = if (partial) .{ .event = self.options.handlers.event } else self.options.handlers;
         if (source == .invite) {
             const member = Member.parse(event) catch return;
             if (member.membership == .invite) self.call(&ctx, "invite", handlers.invite, member);
@@ -435,7 +643,12 @@ const Bot = struct {
             self.warned_encrypted = true;
             log.warn("received an encrypted event, which this bot cannot read or answer", .{});
         }
-        try self.io.checkCancel();
+        self.io.checkCancel() catch |err| {
+            self.canceled_partial = true;
+            return err;
+        };
+        // Its transaction IDs must not depend on what the specific handler did, which a resumed run skips.
+        ctx.actions = 1 << 32;
         self.call(&ctx, "event", handlers.event, event);
     }
 

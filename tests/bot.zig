@@ -298,6 +298,16 @@ test "messages from before the bot joined a room are history" {
     , seen.lines.items);
 }
 
+test "a join with an escaped event type still marks history" {
+    const join = "{\"type\":\"m.room.\\u006dember\",\"event_id\":\"$join\",\"sender\":\"@bot:example.org\",\"state_key\":\"@bot:example.org\",\"content\":{\"membership\":\"join\"}}";
+    var home: Homeserver = .{ .batches = &.{ batch("s1", ""), joined("s2", text("$1", "before") ++ "," ++ join ++ "," ++ text("$2", "after")) } };
+    defer home.deinit();
+    var seen: Transcript = .{};
+    defer seen.deinit();
+    try runAll(&home, options(.{ .message = Transcript.message }, &seen));
+    try std.testing.expectEqualStrings("message @alice:example.org m.text after edits=null\n", seen.lines.items);
+}
+
 fn failOnBad(ctx: *bot.Context, value: bot.Message) !void {
     if (std.mem.eql(u8, value.body, "bad")) return error.Synthetic;
     try Transcript.message(ctx, value);

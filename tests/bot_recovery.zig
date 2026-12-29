@@ -1,0 +1,527 @@
+//! `matrix_bot` with a `matrix_sqlite` database across restarts, crashes and gaps.
+const std = @import("std");
+const bot = @import("matrix_bot");
+const matrix = @import("matrix");
+const Store = @import("matrix_sqlite").Store;
+const TestServer = @import("support/TestServer.zig");
+
+const allocator = std.testing.allocator;
+const io = std.testing.io;
+
+/// Serves batch `n` after token `s<n>`, then rejects the token, which ends the bot.
+const Homeserver = struct {
+    server: TestServer = undefined,
+    batches: []const []const u8,
+    pages: []const Page = &.{},
+    stall_at_end: bool = false,
+    /// Connections dropped before a history request succeeds.
+    dropped_pages: usize = 0,
+    /// Order of the requests for sync, history and sends.
+    log: std.ArrayList(u8) = .empty,
+
+    const Page = struct { from: []const u8, status: []const u8 = "200 OK", body: []const u8 };
+
+    fn start(self: *Homeserver) !void {
+        try self.server.start(io, handle);
+    }
+
+    fn deinit(self: *Homeserver) void {
+        self.server.deinit();
+        self.log.deinit(allocator);
+    }
+
+    fn handle(_: std.Io, target: []const u8, w: *std.Io.Writer, server: *TestServer) !bool {
+        const self: *Homeserver = @alignCast(@fieldParentPtr("server", server));
+        if (std.mem.endsWith(u8, target, "/account/whoami"))
+            return TestServer.replyJson(w, "200 OK", "{\"user_id\":\"@bot:example.org\",\"device_id\":\"BOT\"}");
+        if (std.mem.find(u8, target, "/sync?") != null) {
+            const since = if (std.mem.find(u8, target, "&since=s")) |at| target[at + "&since=s".len] - '0' else 0;
+            try self.log.print(allocator, "sync {d}\n", .{since});
+            // The bot must not ask for this one again. A 403 ends it instead of a retry.
+            if (since < self.batches.len and self.batches[since].len == 0) return TestServer.replyJson(w, "403 Forbidden", "{}");
+            if (since < self.batches.len) return TestServer.replyJson(w, "200 OK", self.batches[since]);
+            if (self.stall_at_end) {
+                server.stall();
+                return false;
+            }
+            return TestServer.replyJson(w, "401 Unauthorized", "{\"errcode\":\"M_UNKNOWN_TOKEN\",\"error\":\"synthetic\"}");
+        }
+        if (std.mem.find(u8, target, "/messages?dir=b&from=")) |at| {
+            const rest = target[at + "/messages?dir=b&from=".len ..];
+            const from = rest[0..std.mem.findScalar(u8, rest, '&').?];
+            try self.log.print(allocator, "messages {s}\n", .{from});
+            if (self.dropped_pages != 0) {
+                self.dropped_pages -= 1;
+                return false;
+            }
+            for (self.pages) |known| if (std.mem.eql(u8, known.from, from)) return TestServer.replyJson(w, known.status, known.body);
+            return error.UnexpectedTarget;
+        }
+        if (std.mem.endsWith(u8, target, "/state/m.room.encryption/"))
+            return TestServer.replyJson(w, "404 Not Found", "{\"errcode\":\"M_NOT_FOUND\",\"error\":\"synthetic\"}");
+        if (!std.mem.eql(u8, server.lastMethod(), "PUT")) return error.UnexpectedTarget;
+        try self.log.print(allocator, "send {s}\n", .{target[std.mem.findScalarLast(u8, target, '/').? + 1 ..]});
+        return TestServer.replyJson(w, "200 OK", "{\"event_id\":\"$sent\"}");
+    }
+};
+
+const Database = struct {
+    tmp: std.testing.TmpDir,
+    buf: [128]u8 = undefined,
+
+    fn init() Database {
+        return .{ .tmp = std.testing.tmpDir(.{}) };
+    }
+
+    fn path(self: *Database) []const u8 {
+        return std.fmt.bufPrint(&self.buf, ".zig-cache/tmp/{s}/bot.db", .{self.tmp.sub_path}) catch unreachable;
+    }
+
+    fn open(self: *Database) !Store {
+        return Store.open(io, allocator, self.path(), .{ .user_id = "@bot:example.org", .device_id = "BOT" });
+    }
+
+    fn exec(self: *Database, sql: []const u8) !void {
+        var db = try self.open();
+        defer db.close();
+        try db.connection.exec(sql);
+    }
+
+    /// Saves a batch without handling it, like a bot that crashed right after the save.
+    fn save(self: *Database, body: []const u8) !void {
+        var db = try self.open();
+        defer db.close();
+        var store = try db.load(allocator);
+        defer store.deinit();
+        const doc = try matrix.sync.parseBatch(allocator, body);
+        defer doc.deinit();
+        var changes = try store.apply(store.next_batch, &doc.value);
+        defer changes.deinit();
+        try db.save(allocator, changes);
+    }
+};
+
+const Transcript = struct {
+    lines: std.ArrayList(u8) = .empty,
+    entered: std.Io.Event = .unset,
+
+    fn deinit(self: *Transcript) void {
+        self.lines.deinit(allocator);
+    }
+
+    fn message(ctx: *bot.Context, value: bot.Message) !void {
+        try ctx.userData(Transcript).lines.print(allocator, "{s} ", .{value.body});
+    }
+
+    fn event(ctx: *bot.Context, value: matrix.Event) !void {
+        try ctx.userData(Transcript).lines.print(allocator, "{s} ", .{value.event_type});
+    }
+
+    fn invite(ctx: *bot.Context, _: matrix.community_events.Member) !void {
+        try ctx.userData(Transcript).lines.print(allocator, "invite ", .{});
+    }
+
+    fn echo(ctx: *bot.Context, value: bot.Message) !void {
+        try message(ctx, value);
+        try ctx.reply(value.body);
+    }
+
+    fn replyToEvent(ctx: *bot.Context, _: matrix.Event) !void {
+        try ctx.reply("generic");
+    }
+
+    fn slowEcho(ctx: *bot.Context, value: bot.Message) !void {
+        try slow(ctx, value);
+        try ctx.reply(value.body);
+    }
+
+    fn slow(ctx: *bot.Context, value: bot.Message) !void {
+        ctx.userData(Transcript).entered.set(ctx.io);
+        try ctx.io.sleep(.fromMilliseconds(300), .awake); // Until the test cancels the bot.
+        try message(ctx, value);
+    }
+};
+
+const Setup = struct {
+    handlers: bot.Handlers = .{ .message = Transcript.message },
+    max_age_ms: ?u64 = 60_000,
+    gpa: std.mem.Allocator = allocator,
+};
+
+fn runBot(home: *Homeserver, database: *Database, seen: *Transcript, setup: Setup) bot.RunError!void {
+    var buf: [64]u8 = undefined;
+    return bot.runWithStore(setup.gpa, io, .{
+        .base_url = home.server.url(&buf, "") catch unreachable,
+        .access_token = "synthetic",
+        .scheme_policy = .allow_loopback_http,
+        .handlers = setup.handlers,
+        .user_data = seen,
+        .max_recovered_age_ms = setup.max_age_ms,
+    }, .{}, Store, database.path());
+}
+
+/// Runs a new bot process until it ends with `expected`, then checks what the handlers saw.
+fn expectRun(home: *Homeserver, database: *Database, setup: Setup, expected: bot.RunError, bodies: []const u8) !void {
+    std.testing.log_level = .err;
+    var seen: Transcript = .{};
+    defer seen.deinit();
+    try home.start();
+    defer home.deinit();
+    try std.testing.expectError(expected, runBot(home, database, &seen, setup));
+    try std.testing.expectEqualStrings(bodies, seen.lines.items);
+}
+
+fn joined(comptime token: []const u8, comptime timeline: []const u8) []const u8 {
+    return "{\"next_batch\":\"" ++ token ++ "\",\"rooms\":{\"join\":{\"!r:example.org\":{\"timeline\":{" ++ timeline ++ "}}}}}";
+}
+
+fn events(comptime list: []const u8) []const u8 {
+    return "\"events\":[" ++ list ++ "]";
+}
+
+fn limited(comptime prev_batch: []const u8, comptime list: []const u8) []const u8 {
+    return "\"limited\":true,\"prev_batch\":\"" ++ prev_batch ++ "\"," ++ events(list);
+}
+
+fn page(comptime from: []const u8, comptime end: ?[]const u8, comptime list: []const u8) Homeserver.Page {
+    const next = if (end) |token| "\"end\":\"" ++ token ++ "\"," else "";
+    return .{ .from = from, .body = "{\"start\":\"" ++ from ++ "\"," ++ next ++ "\"chunk\":[" ++ list ++ "]}" };
+}
+
+/// A message whose body is its ID without the sigil. `fresh` is far in the future, so it never ages.
+fn text(comptime name: []const u8, comptime sent: enum { fresh, old, unknown }) []const u8 {
+    return "{\"type\":\"m.room.message\",\"event_id\":\"$" ++ name ++ "\",\"sender\":\"@alice:example.org\"," ++ switch (sent) {
+        .fresh => "\"origin_server_ts\":4102444800000,",
+        .old => "\"origin_server_ts\":1000,",
+        .unknown => "",
+    } ++ "\"content\":{\"msgtype\":\"m.text\",\"body\":\"" ++ name ++ "\"}}";
+}
+
+const own_join = "{\"type\":\"m.room.member\",\"event_id\":\"$join\",\"sender\":\"@bot:example.org\",\"state_key\":\"@bot:example.org\"," ++
+    "\"origin_server_ts\":4102444800000,\"content\":{\"membership\":\"join\"}}";
+
+const start = joined("s1", events(text("history", .fresh)));
+
+test "a restart resumes the saved checkpoint and repeats no completed event" {
+    var database = Database.init();
+    defer database.tmp.cleanup();
+    var first: Homeserver = .{ .batches = &.{ start, joined("s2", events(text("a", .fresh) ++ "," ++ text("b", .fresh))) } };
+    try expectRun(&first, &database, .{}, error.Unauthorized, "a b ");
+
+    // The server repeats events that were already handled or skipped.
+    var second: Homeserver = .{ .batches = &.{ "", "", joined("s3", events(text("history", .fresh) ++ "," ++ text("a", .fresh) ++ "," ++ text("c", .fresh))) } };
+    try second.start();
+    defer second.deinit();
+    var seen: Transcript = .{};
+    defer seen.deinit();
+    try std.testing.expectError(error.Unauthorized, runBot(&second, &database, &seen, .{}));
+    try std.testing.expectEqualStrings("c ", seen.lines.items);
+    try std.testing.expectEqualStrings("sync 2\nsync 3\n", second.log.items);
+}
+
+test "nothing is handled before its batch is saved" {
+    var database = Database.init();
+    defer database.tmp.cleanup();
+    try database.save(start);
+    try database.exec("CREATE TRIGGER fail BEFORE UPDATE OF next_batch ON account BEGIN SELECT RAISE(ABORT, 'test'); END");
+    const batches: []const []const u8 = &.{ "", joined("s2", events(text("a", .fresh))) };
+    var failing: Homeserver = .{ .batches = batches };
+    try expectRun(&failing, &database, .{}, error.StorageFailed, "");
+
+    try database.exec("DROP TRIGGER fail");
+    var repeated: Homeserver = .{ .batches = batches };
+    try expectRun(&repeated, &database, .{}, error.Unauthorized, "a ");
+}
+
+test "a crash after the save leaves its events pending, in order and before the next sync" {
+    var database = Database.init();
+    defer database.tmp.cleanup();
+    // The first batch is history even if the bot crashed before it could record that.
+    try database.save(start);
+    var idle: Homeserver = .{ .batches = &.{} };
+    try expectRun(&idle, &database, .{}, error.Unauthorized, "");
+    try database.save(joined("s2", events(text("a", .fresh) ++ "," ++ text("b", .fresh))));
+
+    var home: Homeserver = .{ .batches = &.{ "", "", joined("s3", events(text("c", .fresh))) } };
+    try expectRun(&home, &database, .{}, error.Unauthorized, "a b c ");
+}
+
+test "a crash inside a handler repeats the event with the same transaction ID" {
+    var database = Database.init();
+    defer database.tmp.cleanup();
+    try database.save(start);
+    try database.exec("CREATE TRIGGER fail BEFORE UPDATE OF cursor ON bot_progress BEGIN SELECT RAISE(ABORT, 'test'); END");
+    var seen: Transcript = .{};
+    defer seen.deinit();
+    std.testing.log_level = .err;
+    var home: Homeserver = .{ .batches = &.{ "", joined("s2", events(text("a", .fresh))) } };
+    try home.start();
+    defer home.deinit();
+    const setup: Setup = .{ .handlers = .{ .message = Transcript.echo } };
+    try std.testing.expectError(error.StorageFailed, runBot(&home, &database, &seen, setup));
+    try database.exec("DROP TRIGGER fail");
+    try std.testing.expectError(error.Unauthorized, runBot(&home, &database, &seen, setup));
+    try std.testing.expectEqualStrings("a a ", seen.lines.items);
+
+    var lines = std.mem.splitScalar(u8, home.log.items, '\n');
+    try std.testing.expectEqualStrings("sync 1", lines.next().?);
+    const sent = lines.next().?;
+    try std.testing.expectStringStartsWith(sent, "send ");
+    try std.testing.expectEqualStrings(sent, lines.next().?);
+    try std.testing.expectEqualStrings("sync 2", lines.next().?);
+}
+
+test "a gap is recovered over pages and restarts before the events after it" {
+    var database = Database.init();
+    defer database.tmp.cleanup();
+    try database.save(start);
+    const newest: Homeserver.Page = page("p3", "p2", text("c", .fresh) ++ "," ++ text("b", .fresh));
+    var interrupted: Homeserver = .{
+        .batches = &.{ "", joined("s2", limited("p3", text("d", .fresh))) },
+        .pages = &.{ newest, .{ .from = "p2", .status = "401 Unauthorized", .body = "{\"errcode\":\"M_UNKNOWN_TOKEN\",\"error\":\"synthetic\"}" } },
+    };
+    try expectRun(&interrupted, &database, .{}, error.Unauthorized, "");
+
+    var home: Homeserver = .{
+        .batches = &.{},
+        .dropped_pages = 1,
+        .pages = &.{
+            // An empty page does not end the gap, and the last one overlaps the saved history.
+            page("p2", "p1", ""),
+            page("p1", null, text("a", .fresh) ++ "," ++ text("history", .fresh)),
+        },
+    };
+    try home.start();
+    defer home.deinit();
+    var seen: Transcript = .{};
+    defer seen.deinit();
+    try std.testing.expectError(error.Unauthorized, runBot(&home, &database, &seen, .{}));
+    try std.testing.expectEqualStrings("a b c d ", seen.lines.items);
+    try std.testing.expectEqualStrings("messages p2\nmessages p2\nmessages p1\nsync 2\n", home.log.items);
+}
+
+test "old events are skipped and stop the recovery of a gap" {
+    const batches: []const []const u8 = &.{ "", joined("s2", limited("p3", text("d", .fresh) ++ "," ++ text("late", .old))), joined("s3", events(text("live", .old))) };
+    const pages: []const Homeserver.Page = &.{
+        // One forged time does not hide the events before it.
+        page("p3", "p2", text("c", .fresh) ++ "," ++ text("undated", .unknown) ++ "," ++ text("b", .old)),
+        page("p2", "p1", text("a", .old)),
+        page("p1", null, ""),
+    };
+    const cases = [_]struct { ?u64, []const u8, []const u8 }{
+        // An event that arrives while the bot runs has no age limit, because clocks differ.
+        .{ 60_000, "c d live ", "sync 1\nmessages p3\nmessages p2\nsync 2\nsync 3\n" },
+        .{ null, "a b undated c d late live ", "sync 1\nmessages p3\nmessages p2\nmessages p1\nsync 2\nsync 3\n" },
+    };
+    std.testing.log_level = .err;
+    for (cases) |case| {
+        var database = Database.init();
+        defer database.tmp.cleanup();
+        try database.save(start);
+        var home: Homeserver = .{ .batches = batches, .pages = pages };
+        try home.start();
+        defer home.deinit();
+        var seen: Transcript = .{};
+        defer seen.deinit();
+        try std.testing.expectError(error.Unauthorized, runBot(&home, &database, &seen, .{ .max_age_ms = case[0] }));
+        try std.testing.expectEqualStrings(case[1], seen.lines.items);
+        try std.testing.expectEqualStrings(case[2], home.log.items);
+        // The rest of the range stays available to the application.
+        var db = try database.open();
+        defer db.close();
+        var gaps = try db.gaps(allocator, "!r:example.org");
+        defer gaps.deinit();
+        try std.testing.expectEqual(@as(usize, if (case[0] == null) 0 else 1), gaps.items.len);
+        // The remaining range is not requested again.
+        var again: Homeserver = .{ .batches = &.{} };
+        try expectRun(&again, &database, .{ .max_age_ms = case[0] }, error.Unauthorized, "");
+    }
+}
+
+test "a gap is recovered only back to where the bot joined" {
+    const empty = "{\"next_batch\":\"s1\"}";
+    // The join is in the timeline, so the gap is history.
+    var database = Database.init();
+    defer database.tmp.cleanup();
+    var visible: Homeserver = .{ .batches = &.{ empty, joined("s2", limited("p1", text("before", .fresh) ++ "," ++ own_join ++ "," ++ text("a", .fresh))) } };
+    try expectRun(&visible, &database, .{}, error.Unauthorized, "a ");
+
+    // The join is inside the gap.
+    var other = Database.init();
+    defer other.tmp.cleanup();
+    var hidden: Homeserver = .{
+        .batches = &.{ empty, joined("s2", limited("p2", text("b", .fresh))) },
+        .pages = &.{page("p2", "p1", text("a", .fresh) ++ "," ++ own_join ++ "," ++ text("before", .fresh))},
+    };
+    try expectRun(&hidden, &other, .{}, error.Unauthorized, "a b ");
+}
+
+test "a gap that cannot be fetched does not stop the bot" {
+    const forbidden: Homeserver.Page = .{ .from = "p1", .status = "403 Forbidden", .body = "{\"errcode\":\"M_FORBIDDEN\",\"error\":\"synthetic\"}" };
+    const stuck: Homeserver.Page = page("p1", "p1", "");
+    inline for (.{ forbidden, stuck, null }) |answer| {
+        var database = Database.init();
+        defer database.tmp.cleanup();
+        try database.save(start);
+        const batch = joined("s2", if (@TypeOf(answer) == Homeserver.Page) limited("p1", text("a", .fresh)) else "\"limited\":true," ++ events(text("a", .fresh)));
+        var home: Homeserver = .{ .batches = &.{ "", batch }, .pages = if (@TypeOf(answer) == Homeserver.Page) &.{answer} else &.{} };
+        try expectRun(&home, &database, .{}, error.Unauthorized, "a ");
+    }
+}
+
+test "cancellation keeps the rest of a batch and does not repeat finished handlers" {
+    std.testing.log_level = .err;
+    var database = Database.init();
+    defer database.tmp.cleanup();
+    try database.save(start);
+    var home: Homeserver = .{ .stall_at_end = true, .batches = &.{ "", joined("s2", events(text("a", .fresh) ++ "," ++ text("b", .fresh))) } };
+    try home.start();
+    defer home.deinit();
+    var seen: Transcript = .{};
+    defer seen.deinit();
+    var future = try io.concurrent(runBot, .{ &home, &database, &seen, Setup{ .handlers = .{ .message = Transcript.slow, .event = Transcript.event } } });
+    const entered = seen.entered.waitTimeout(io, .{ .duration = .{ .raw = .fromSeconds(5), .clock = .awake } });
+    const result = future.cancel(io);
+    try entered;
+    try std.testing.expectError(error.Canceled, result);
+    try std.testing.expectEqualStrings("a ", seen.lines.items);
+
+    var next: Homeserver = .{ .batches = &.{} };
+    try expectRun(&next, &database, .{ .handlers = .{ .message = Transcript.message, .event = Transcript.event } }, error.Unauthorized, "m.room.message b m.room.message ");
+}
+
+/// The transaction IDs of all sends, one per line.
+fn sends(log: []const u8, buf: []u8) []const u8 {
+    var w: std.Io.Writer = .fixed(buf);
+    var lines = std.mem.splitScalar(u8, log, '\n');
+    while (lines.next()) |line| if (std.mem.startsWith(u8, line, "send ")) w.print("{s}\n", .{line}) catch unreachable;
+    return w.buffered();
+}
+
+test "both handlers of an event keep their own transaction IDs, however the run is interrupted" {
+    std.testing.log_level = .err;
+    const batches: []const []const u8 = &.{ "", joined("s2", events(text("a", .fresh))) };
+    const both: Setup = .{ .handlers = .{ .message = Transcript.echo, .event = Transcript.replyToEvent } };
+    var seen: Transcript = .{};
+    defer seen.deinit();
+    var bufs: [3][512]u8 = undefined;
+
+    // Not interrupted, except that finishing the event fails, so the second run repeats all of it.
+    var whole = Database.init();
+    defer whole.tmp.cleanup();
+    try whole.save(start);
+    try whole.exec("CREATE TRIGGER fail BEFORE UPDATE OF cursor ON bot_progress BEGIN SELECT RAISE(ABORT, 'test'); END");
+    var home: Homeserver = .{ .batches = batches };
+    try home.start();
+    defer home.deinit();
+    try std.testing.expectError(error.StorageFailed, runBot(&home, &whole, &seen, both));
+    const expected = sends(home.log.items, &bufs[0]);
+    var lines = std.mem.splitScalar(u8, expected, '\n');
+    const specific = lines.next().?;
+    try std.testing.expect(!std.mem.eql(u8, specific, lines.next().?));
+    home.log.clearRetainingCapacity();
+    try whole.exec("DROP TRIGGER fail");
+    try std.testing.expectError(error.Unauthorized, runBot(&home, &whole, &seen, both));
+    try std.testing.expectEqualStrings(expected, sends(home.log.items, &bufs[1]));
+
+    // Canceled between the handlers.
+    var split = Database.init();
+    defer split.tmp.cleanup();
+    try split.save(start);
+    home.log.clearRetainingCapacity();
+    seen.entered.reset();
+    var future = try io.concurrent(runBot, .{ &home, &split, &seen, Setup{ .handlers = .{ .message = Transcript.slowEcho, .event = Transcript.replyToEvent } } });
+    const entered = seen.entered.waitTimeout(io, .{ .duration = .{ .raw = .fromSeconds(5), .clock = .awake } });
+    const result = future.cancel(io);
+    try entered;
+    try std.testing.expectError(error.Canceled, result);
+    try std.testing.expectError(error.Unauthorized, runBot(&home, &split, &seen, both));
+    try std.testing.expectEqualStrings(expected, sends(home.log.items, &bufs[2]));
+}
+
+test "a gap applies the age limit to its own room only" {
+    // Arrives while the bot runs, so only the gap makes an event a recovered one.
+    const batch = comptime "{\"next_batch\":\"s2\",\"rooms\":{\"join\":{" ++
+        "\"!r:example.org\":{\"timeline\":{" ++ limited("p1", text("old", .old) ++ "," ++ text("b", .fresh)) ++ "}}," ++
+        "\"!other:example.org\":{\"timeline\":{" ++ events(text("other", .old)) ++ "}}," ++
+        // What precedes the join was not missed.
+        "\"!new:example.org\":{\"timeline\":{" ++ limited("p2", own_join ++ "," ++ text("new", .old)) ++ "}}}}}";
+    var database = Database.init();
+    defer database.tmp.cleanup();
+    var home: Homeserver = .{ .batches = &.{ start, batch }, .pages = &.{page("p1", null, text("a", .fresh))} };
+    try expectRun(&home, &database, .{}, error.Unauthorized, "a b other new ");
+}
+
+test "history before an escaped join is skipped" {
+    const escaped = comptime blk: {
+        const at = std.mem.find(u8, own_join, "m.room.member").?;
+        break :blk own_join[0..at] ++ "m.room.\\u006dember" ++ own_join[at + "m.room.member".len ..];
+    };
+    const empty = "{\"next_batch\":\"s1\"}";
+    var database = Database.init();
+    defer database.tmp.cleanup();
+    var in_timeline: Homeserver = .{ .batches = &.{ empty, joined("s2", events(text("before", .fresh) ++ "," ++ escaped ++ "," ++ text("a", .fresh))) } };
+    try expectRun(&in_timeline, &database, .{}, error.Unauthorized, "a ");
+
+    var other = Database.init();
+    defer other.tmp.cleanup();
+    var in_gap: Homeserver = .{
+        .batches = &.{ empty, joined("s2", limited("p1", text("b", .fresh))) },
+        .pages = &.{page("p1", null, text("a", .fresh) ++ "," ++ escaped ++ "," ++ text("before", .fresh))},
+    };
+    try expectRun(&in_gap, &other, .{}, error.Unauthorized, "a b ");
+}
+
+test "a saved invite is reported once, and again after a new invite" {
+    const invite = "\"rooms\":{\"invite\":{\"!r:example.org\":{\"invite_state\":{\"events\":[" ++
+        "{\"type\":\"m.room.member\",\"sender\":\"@alice:example.org\",\"state_key\":\"@bot:example.org\",\"content\":{\"membership\":\"invite\"}}]}}}}}";
+    var database = Database.init();
+    defer database.tmp.cleanup();
+    try database.save("{\"next_batch\":\"s1\"," ++ invite);
+    const setup: Setup = .{ .handlers = .{ .invite = Transcript.invite } };
+    var first: Homeserver = .{ .batches = &.{ "", "{\"next_batch\":\"s2\"}" } };
+    try expectRun(&first, &database, setup, error.Unauthorized, "invite ");
+    var second: Homeserver = .{ .batches = &.{ "", "", "{\"next_batch\":\"s3\"," ++ invite } };
+    try expectRun(&second, &database, setup, error.Unauthorized, "invite ");
+}
+
+test "the database of another account is refused" {
+    var database = Database.init();
+    defer database.tmp.cleanup();
+    var db = try Store.open(io, allocator, database.path(), .{ .user_id = "@bot:example.org", .device_id = "OTHER" });
+    db.close();
+    var home: Homeserver = .{ .batches = &.{} };
+    try expectRun(&home, &database, .{}, error.StorageFailed, "");
+}
+
+test "recovery cleans up after every allocation failure" {
+    std.testing.log_level = .err;
+    var home: Homeserver = .{
+        .batches = &.{ "", joined("s2", limited("p1", text("b", .fresh))) },
+        .pages = &.{page("p1", null, text("a", .fresh) ++ "," ++ own_join)},
+    };
+    try home.start();
+    defer home.deinit();
+    var saved = Database.init();
+    defer saved.tmp.cleanup();
+    try saved.save(start);
+    var fail_index: usize = 0;
+    while (true) : (fail_index += 1) {
+        // Copying is much faster than creating a database.
+        var database = Database.init();
+        defer database.tmp.cleanup();
+        try saved.tmp.dir.copyFile("bot.db", database.tmp.dir, "bot.db", io, .{});
+        var seen: Transcript = .{};
+        defer seen.deinit();
+        var failing = std.testing.FailingAllocator.init(allocator, .{ .fail_index = fail_index, .resize_fail_index = 0 });
+        const result = runBot(&home, &database, &seen, .{ .gpa = failing.allocator() });
+        try std.testing.expectEqual(failing.allocated_bytes, failing.freed_bytes);
+        if (!failing.has_induced_failure) {
+            try std.testing.expectError(error.Unauthorized, result);
+            try std.testing.expectEqualStrings("a b ", seen.lines.items);
+            break;
+        }
+        try std.testing.expectError(error.OutOfMemory, result);
+    }
+    try std.testing.expect(fail_index > 0);
+}
