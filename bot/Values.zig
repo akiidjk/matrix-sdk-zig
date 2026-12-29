@@ -1,4 +1,5 @@
-//! What `Context.data` keeps, in memory or in the database of `runWithStore`.
+//! What `Context.data` keeps, in memory or in the database of `runWithStore`, and the way of all other data
+//! of a bot into that database.
 const std = @import("std");
 const Values = @This();
 const log = std.log.scoped(.matrix_bot);
@@ -8,7 +9,9 @@ allocator: std.mem.Allocator,
 memory: std.array_hash_map.String([]const u8) = .empty,
 database: ?Database = null,
 /// Keep the event pending even when a handler ignores a failed database operation.
-failure: ?error{ StorageFailed, OutOfMemory } = null,
+failure: ?Failure = null,
+
+pub const Failure = error{ StorageFailed, OutOfMemory };
 
 /// For a namespace and a key, in bytes. Two IDs of rooms or users fit.
 pub const max_key_len = 1024;
@@ -20,7 +23,8 @@ pub const DataError = error{
     /// infinite number. Nothing changed.
     InvalidRequest,
     /// The database failed, and the log has the reason. The bot stops after this event. The next start
-    /// handles it again, within `Options.max_recovered_age_ms`. A poll that ended is lost.
+    /// handles it again, within `Options.max_recovered_age_ms`. An ended poll or a due schedule has no such
+    /// limit.
     StorageFailed,
     OutOfMemory,
 };
@@ -47,8 +51,7 @@ pub const Data = struct {
     /// happens to the handler afterwards. On error the earlier value stays.
     pub fn put(self: Data, key: []const u8, value: anytype) DataError!void {
         try self.check(key);
-        const json = std.json.Stringify.valueAlloc(self.arena, value, .{}) catch |err| return self.values.fail(err);
-        if (json.len > max_value_len or !(std.json.validate(self.arena, json) catch |err| return self.values.fail(err))) return error.InvalidRequest;
+        const json = try self.values.encode(self.arena, value, max_value_len);
         return self.values.write(self.arena, self.namespace, key, json);
     }
 
@@ -69,6 +72,11 @@ pub const Database = struct {
     get: *const fn (*anyopaque, std.mem.Allocator, []const u8, []const u8) anyerror!?[]const u8,
     put: *const fn (*anyopaque, std.mem.Allocator, []const u8, []const u8, []const u8) anyerror!void,
     delete: *const fn (*anyopaque, std.mem.Allocator, []const u8, []const u8) anyerror!void,
+    put_timer: *const fn (*anyopaque, TimerKind, []const u8, i64, []const u8) anyerror!void,
+    delete_timer: *const fn (*anyopaque, std.mem.Allocator, TimerKind, []const u8) anyerror!void,
+    put_votes: *const fn (*anyopaque, std.mem.Allocator, []const u8, []const u8, []const u8) anyerror!void,
+
+    pub const TimerKind = enum { schedule, poll };
 
     /// Borrows `store`.
     pub fn init(comptime Store: type, store: *Store) Database {
@@ -85,14 +93,59 @@ pub const Database = struct {
             fn delete(erased: *anyopaque, arena: std.mem.Allocator, namespace: []const u8, key: []const u8) anyerror!void {
                 return cast(erased).deleteBotValue(arena, namespace, key);
             }
+            fn putTimer(erased: *anyopaque, kind: TimerKind, key: []const u8, due_ms: i64, json: []const u8) anyerror!void {
+                switch (kind) {
+                    inline else => |tag| return cast(erased).putBotTimer(@field(Store.BotTimer.Kind, @tagName(tag)), .{ .key = key, .due_ms = due_ms, .json = json }),
+                }
+            }
+            fn deleteTimer(erased: *anyopaque, gpa: std.mem.Allocator, kind: TimerKind, key: []const u8) anyerror!void {
+                switch (kind) {
+                    inline else => |tag| return cast(erased).deleteBotTimer(gpa, @field(Store.BotTimer.Kind, @tagName(tag)), key),
+                }
+            }
+            fn putVotes(erased: *anyopaque, gpa: std.mem.Allocator, poll: []const u8, user_id: []const u8, json: []const u8) anyerror!void {
+                return cast(erased).putBotVotes(gpa, poll, .{ .user_id = user_id, .json = json });
+            }
         };
-        return .{ .store = store, .get = typed.get, .put = typed.put, .delete = typed.delete };
+        return .{
+            .store = store,
+            .get = typed.get,
+            .put = typed.put,
+            .delete = typed.delete,
+            .put_timer = typed.putTimer,
+            .delete_timer = typed.deleteTimer,
+            .put_votes = typed.putVotes,
+        };
     }
 };
 
 pub fn deinit(self: *Values) void {
     for (self.memory.values()) |entry| self.allocator.free(entry);
     self.memory.deinit(self.allocator);
+}
+
+/// Nothing happens without a database, here and in the two functions below.
+pub fn saveTimer(self: *Values, kind: Database.TimerKind, key: []const u8, due_ms: i64, json: []const u8) Failure!void {
+    const database = self.database orelse return;
+    database.put_timer(database.store, kind, key, due_ms, json) catch |err| return self.fail(err);
+}
+
+pub fn deleteTimer(self: *Values, kind: Database.TimerKind, key: []const u8) Failure!void {
+    const database = self.database orelse return;
+    database.delete_timer(database.store, self.allocator, kind, key) catch |err| return self.fail(err);
+}
+
+pub fn saveVotes(self: *Values, poll: []const u8, user_id: []const u8, votes: anytype) Failure!void {
+    const database = self.database orelse return;
+    const json = std.json.Stringify.valueAlloc(self.allocator, votes, .{}) catch |err| return self.fail(err);
+    defer self.allocator.free(json);
+    database.put_votes(database.store, self.allocator, poll, user_id, json) catch |err| return self.fail(err);
+}
+
+pub fn encode(self: *Values, arena: std.mem.Allocator, value: anytype, max_len: usize) DataError![]const u8 {
+    const json = std.json.Stringify.valueAlloc(arena, value, .{}) catch |err| return self.fail(err);
+    if (json.len > max_len or !(std.json.validate(arena, json) catch |err| return self.fail(err))) return error.InvalidRequest;
+    return json;
 }
 
 /// Copied, because a later write in the same handler frees the entry.
@@ -125,7 +178,8 @@ fn slotAlloc(allocator: std.mem.Allocator, namespace: []const u8, key: []const u
     return std.mem.concat(allocator, u8, &.{ std.mem.asBytes(&len), namespace, key, json });
 }
 
-fn fail(self: *Values, err: anyerror) DataError {
+/// Only for an error that a repeated event can recover from.
+pub fn fail(self: *Values, err: anyerror) Failure {
     if (err == error.OutOfMemory) {
         if (self.database != null) self.failure = error.OutOfMemory;
         return error.OutOfMemory;

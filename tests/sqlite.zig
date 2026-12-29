@@ -318,6 +318,46 @@ test "bot values are kept apart from each other and from settled invites" {
     }
 }
 
+test "timers and votes of bots are apart by kind and poll, and from values of applications" {
+    var database = try Database.init();
+    defer database.deinit();
+    const namespaces = [_][]const u8{ "poll", "schedule", "vote:$p" };
+    {
+        var db = try database.open();
+        defer db.close();
+        for (namespaces) |namespace| try db.putBotValue(allocator, namespace, "@b:x", "value");
+        try db.putBotTimer(.schedule, .{ .key = "$p", .due_ms = 3, .json = "s" });
+        try db.putBotTimer(.poll, .{ .key = "$p", .due_ms = 1, .json = "old" });
+        try db.putBotTimer(.poll, .{ .key = "$p", .due_ms = 9, .json = "p" });
+        try db.putBotTimer(.poll, .{ .key = "$q", .due_ms = -1, .json = "q" });
+        for ([_][]const u8{ "$p", "$q" }) |poll| try db.putBotVotes(allocator, poll, .{ .user_id = "@b:x", .json = poll });
+        try db.deleteBotTimer(allocator, .poll, "missing");
+    }
+    var db = try database.open();
+    defer db.close();
+    var polls = try db.botTimers(allocator, .poll);
+    defer polls.deinit();
+    try std.testing.expectEqualDeep(@as([]const Store.BotTimer, &.{ .{ .key = "$q", .due_ms = -1, .json = "q" }, .{ .key = "$p", .due_ms = 9, .json = "p" } }), polls.items);
+
+    // A schedule with the same key leaves the votes of the poll alone.
+    try db.deleteBotTimer(allocator, .schedule, "$p");
+    var kept = try db.botVotes(allocator, "$p");
+    defer kept.deinit();
+    try std.testing.expectEqualDeep(@as([]const Store.BotVotes, &.{.{ .user_id = "@b:x", .json = "$p" }}), kept.items);
+    try db.deleteBotTimer(allocator, .poll, "$p");
+    var gone = try db.botVotes(allocator, "$p");
+    defer gone.deinit();
+    try std.testing.expectEqual(0, gone.items.len);
+    var other = try db.botVotes(allocator, "$q");
+    defer other.deinit();
+    try std.testing.expectEqual(1, other.items.len);
+    for (namespaces) |namespace| {
+        const value = (try db.getBotValue(allocator, namespace, "@b:x")).?;
+        defer allocator.free(value);
+        try std.testing.expectEqualStrings("value", value);
+    }
+}
+
 test "bot items come once, in server order, and only the current one can be finished" {
     var arena_state = std.heap.ArenaAllocator.init(allocator);
     defer arena_state.deinit();

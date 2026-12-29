@@ -8,6 +8,25 @@ const TestServer = @import("support/TestServer.zig");
 const allocator = std.testing.allocator;
 const io = std.testing.io;
 
+/// What the wall and boot clocks say to a bot that runs with `FakeClock.start`. The others stay real, so requests
+/// still time out.
+const FakeClock = struct {
+    var now_ms: std.atomic.Value(i64) = .init(0);
+    var vtable: std.Io.VTable = undefined;
+
+    fn start(ms: i64) std.Io {
+        now_ms.store(ms, .monotonic);
+        vtable = io.vtable.*;
+        vtable.now = now;
+        return .{ .userdata = io.userdata, .vtable = &vtable };
+    }
+
+    fn now(userdata: ?*anyopaque, clock: std.Io.Clock) std.Io.Timestamp {
+        if (clock != .real and clock != .boot) return io.vtable.now(userdata, clock);
+        return .{ .nanoseconds = @as(i96, now_ms.load(.monotonic)) * std.time.ns_per_ms };
+    }
+};
+
 /// Serves batch `n` after token `s<n>`, then rejects the token, which ends the bot.
 const Homeserver = struct {
     server: TestServer = undefined,
@@ -22,6 +41,9 @@ const Homeserver = struct {
     alice: ?[]const u8 = "join",
     own: []const u8 = "join",
     levels: []const u8 = "{}",
+    /// The timeout of each sync in milliseconds, each followed by a space. A sync without any room in its
+    /// answer takes all of it on the `FakeClock`.
+    timeouts: std.ArrayList(u8) = .empty,
     /// Order of the requests for sync, history, joins and sends.
     log: std.ArrayList(u8) = .empty,
 
@@ -34,6 +56,7 @@ const Homeserver = struct {
     fn deinit(self: *Homeserver) void {
         self.server.deinit();
         self.log.deinit(allocator);
+        self.timeouts.deinit(allocator);
     }
 
     fn handle(_: std.Io, target: []const u8, w: *std.Io.Writer, server: *TestServer) !bool {
@@ -43,6 +66,11 @@ const Homeserver = struct {
         if (std.mem.find(u8, target, "/sync?") != null) {
             const since = if (std.mem.find(u8, target, "&since=s")) |at| target[at + "&since=s".len] - '0' else 0;
             try self.log.print(allocator, "sync {d}\n", .{since});
+            const wait = target[std.mem.find(u8, target, "?timeout=").? + "?timeout=".len ..];
+            const timeout = wait[0..std.mem.findScalar(u8, wait, '&').?];
+            try self.timeouts.print(allocator, "{s} ", .{timeout});
+            if (since < self.batches.len and std.mem.find(u8, self.batches[since], "\"rooms\"") == null)
+                _ = FakeClock.now_ms.fetchAdd(try std.fmt.parseInt(i64, timeout, 10), .monotonic);
             // The bot must not ask for this one again. A 403 ends it instead of a retry.
             if (since < self.batches.len and self.batches[since].len == 0) return TestServer.replyJson(w, "403 Forbidden", "{}");
             if (since < self.batches.len) return TestServer.replyJson(w, "200 OK", self.batches[since]);
@@ -168,6 +196,7 @@ const Setup = struct {
     max_age_ms: ?u64 = 60_000,
     gpa: std.mem.Allocator = allocator,
     invites: bot.InvitePolicy = .nobody,
+    io: std.Io = io,
 };
 
 fn runBot(home: *Homeserver, database: *Database, seen: *Transcript, setup: Setup) bot.RunError!void {
@@ -176,7 +205,7 @@ fn runBot(home: *Homeserver, database: *Database, seen: *Transcript, setup: Setu
 
 fn runTable(home: *Homeserver, database: *Database, seen: *Transcript, setup: Setup, comptime commands: anytype) bot.RunError!void {
     var buf: [64]u8 = undefined;
-    return bot.runWithStore(setup.gpa, io, .{
+    return bot.runWithStore(setup.gpa, setup.io, .{
         .base_url = home.server.url(&buf, "") catch unreachable,
         .access_token = "synthetic",
         .scheme_policy = .allow_loopback_http,
@@ -916,21 +945,6 @@ test "votes over the age limit still count in an open poll" {
     try expectRun(&home, &database, polling, error.Unauthorized, "a result 1 ");
 }
 
-test "a poll that is open at a restart is not ended and has no result" {
-    var database = Database.init();
-    defer database.tmp.cleanup();
-    var first: Homeserver = .{ .batches = &.{ start, joined("s2", events(text("a", .fresh))) } };
-    try expectRun(&first, &database, polling, error.Unauthorized, "a ");
-    var second: Homeserver = .{ .batches = &.{ "", "", joined("s3", events(text("wait", .fresh))), joined("s4", events("")) } };
-    try second.start();
-    defer second.deinit();
-    var seen: Transcript = .{};
-    defer seen.deinit();
-    try std.testing.expectError(error.Unauthorized, runBot(&second, &database, &seen, polling));
-    try std.testing.expectEqualStrings("", seen.lines.items);
-    try std.testing.expectEqualStrings("sync 2\nsync 3\nsync 4\n", second.log.items);
-}
-
 const Tally = struct { count: u32 = 0, last_event: []const u8 = "" };
 
 /// Counts each event once even if the handler runs again.
@@ -1129,4 +1143,588 @@ test "saved bot data cleans up after every allocation failure" {
         break;
     }
     try std.testing.expect(fail_index > 0);
+}
+
+fn quiet(comptime token: []const u8) []const u8 {
+    return "{\"next_batch\":\"" ++ token ++ "\"}";
+}
+
+/// Schedules `r` for every message, or cancels it for `cancel`, and sends what is due.
+fn planner(comptime timing: bot.Timing) Setup {
+    return .{ .io = FakeClock.start(100_000), .handlers = .{ .message = struct {
+        fn message(ctx: *bot.Context, value: bot.Message) !void {
+            if (std.mem.eql(u8, value.body, "cancel")) {
+                const was_open = try ctx.cancelSchedule(ctx.room_id, "r");
+                return ctx.userData(Transcript).lines.print(allocator, "cancel={} ", .{was_open});
+            }
+            try ctx.schedule(ctx.room_id, "r", @as([]const u8, value.body), timing);
+            try Transcript.message(ctx, value);
+        }
+    }.message, .scheduled = sendDue } };
+}
+
+fn sendDue(ctx: *bot.Context, due: bot.Scheduled) !void {
+    const body = try due.data([]const u8);
+    try ctx.userData(Transcript).lines.print(allocator, "{s}@{d}={s} ", .{ due.id, due.due_ms, body });
+    try ctx.send(ctx.room_id, .{ .body = body });
+}
+
+test "a reminder runs once at its time in a quiet room" {
+    var database = Database.init();
+    defer database.tmp.cleanup();
+    var home: Homeserver = .{ .batches = &.{ start, joined("s2", events(text("tea", .fresh))), quiet("s3"), quiet("s4") } };
+    try home.start();
+    defer home.deinit();
+    var seen: Transcript = .{};
+    defer seen.deinit();
+    std.testing.log_level = .err;
+    try std.testing.expectError(error.Unauthorized, runBot(&home, &database, &seen, planner(.{ .at_ms = 110_000 })));
+    try std.testing.expectEqualStrings("tea r@110000=tea ", seen.lines.items);
+    // The third sync ends when the reminder is due, and then nothing is left to wait for.
+    try std.testing.expectEqualStrings("0 30000 10000 30000 30000 ", home.timeouts.items);
+}
+
+/// Runs a bot at a time of the `FakeClock` until the server rejects its token.
+fn expectAt(ms: i64, home: *Homeserver, database: *Database, setup: Setup, expected: bot.RunError, lines: []const u8) !void {
+    _ = FakeClock.start(ms);
+    try expectRun(home, database, setup, expected, lines);
+}
+
+/// Like `expectAt`, and appends the transaction IDs of its sends to `ids`.
+fn collectSends(ms: i64, batches: []const []const u8, database: *Database, setup: Setup, expected: bot.RunError, lines: []const u8, ids: *std.ArrayList(u8)) !void {
+    std.testing.log_level = .err;
+    _ = FakeClock.start(ms);
+    var home: Homeserver = .{ .batches = batches };
+    try home.start();
+    defer home.deinit();
+    var seen: Transcript = .{};
+    defer seen.deinit();
+    try std.testing.expectError(expected, runBot(&home, database, &seen, setup));
+    try std.testing.expectEqualStrings(lines, seen.lines.items);
+    var buf: [1024]u8 = undefined;
+    try ids.appendSlice(allocator, sends(home.log.items, &buf));
+}
+
+test "a reminder that came due while the bot was stopped is delivered after the restart, once" {
+    var database = Database.init();
+    defer database.tmp.cleanup();
+    const setup = planner(.{ .at_ms = 110_000 });
+    var first: Homeserver = .{ .batches = &.{ start, joined("s2", events(text("tea", .fresh))) } };
+    try expectAt(100_000, &first, &database, setup, error.Unauthorized, "tea ");
+    var second: Homeserver = .{ .batches = &.{ "", "", quiet("s3"), quiet("s4") } };
+    try expectAt(500_000, &second, &database, setup, error.Unauthorized, "r@110000=tea ");
+    var third: Homeserver = .{ .batches = &.{ "", "", "", "", quiet("s5") } };
+    try expectAt(600_000, &third, &database, setup, error.Unauthorized, "");
+}
+
+test "a missed schedule is caught up as its policy says, and then keeps its times" {
+    const Case = struct { bot.Timing, []const u8 };
+    inline for ([_]Case{
+        .{ .{ .at_ms = 110_000, .every_ms = 10_000 }, "r@110000=tea r@150000=tea " },
+        .{ .{ .at_ms = 110_000, .every_ms = 10_000, .catch_up = .all }, "r@110000=tea r@120000=tea r@130000=tea r@140000=tea r@150000=tea " },
+        .{ .{ .at_ms = 110_000, .every_ms = 10_000, .catch_up = .{ .within_ms = 5_000 } }, "r@140000=tea r@150000=tea " },
+        .{ .{ .at_ms = 110_000, .every_ms = 10_000, .catch_up = .{ .within_ms = 4_999 } }, "r@150000=tea " },
+        .{ .{ .at_ms = 110_000, .catch_up = .{ .within_ms = 35_000 } }, "r@110000=tea " },
+        .{ .{ .at_ms = 110_000, .catch_up = .{ .within_ms = 34_999 } }, "" },
+    }) |case| {
+        var database = Database.init();
+        defer database.tmp.cleanup();
+        const setup = planner(case[0]);
+        var first: Homeserver = .{ .batches = &.{ start, joined("s2", events(text("tea", .fresh))) } };
+        try expectAt(100_000, &first, &database, setup, error.Unauthorized, "tea ");
+        const backlog = case[0].catch_up == .all;
+        // Each sync without a wait runs one of the backlog. The last one ends at 150000, or never in time.
+        var second: Homeserver = .{ .batches = if (backlog) &.{ "", "", quiet("s3"), quiet("s4"), quiet("s5"), quiet("s6"), quiet("s7") } else &.{ "", "", quiet("s3"), quiet("s4") } };
+        try expectAt(145_000, &second, &database, setup, error.Unauthorized, case[1]);
+    }
+}
+
+test "a crash during a scheduled handler repeats it with its transaction ID, and no other occurrence shares one" {
+    inline for (.{ null, 10_000 }) |every_ms| {
+        var database = Database.init();
+        defer database.tmp.cleanup();
+        const setup = planner(.{ .at_ms = 110_000, .every_ms = every_ms });
+        var ids: std.ArrayList(u8) = .empty;
+        defer ids.deinit(allocator);
+        try collectSends(100_000, &.{ start, joined("s2", events(text("tea", .fresh))) }, &database, setup, error.Unauthorized, "tea ", &ids);
+        // Fails to record that it ran.
+        try database.exec("CREATE TRIGGER once BEFORE DELETE ON bot_schedule BEGIN SELECT RAISE(ABORT, 'test'); END;" ++
+            "CREATE TRIGGER again BEFORE UPDATE ON bot_schedule BEGIN SELECT RAISE(ABORT, 'test'); END");
+        try collectSends(115_000, &.{ "", "", quiet("s3") }, &database, setup, error.StorageFailed, "r@110000=tea ", &ids);
+        try database.exec("DROP TRIGGER once; DROP TRIGGER again");
+        // Much later it is still the same occurrence.
+        try collectSends(185_000, &.{ "", "", "", quiet("s4") }, &database, setup, error.Unauthorized, "r@110000=tea ", &ids);
+        // The same ID and time again, which is another reminder.
+        try collectSends(190_000, &.{ "", "", "", "", joined("s5", events(text("milk", .fresh))) }, &database, setup, error.Unauthorized, "milk r@110000=milk ", &ids);
+        var lines = std.mem.tokenizeScalar(u8, ids.items, '\n');
+        const crashed = lines.next().?;
+        try std.testing.expectEqualStrings(crashed, lines.next().?);
+        try std.testing.expect(!std.mem.eql(u8, crashed, lines.next().?));
+        try std.testing.expectEqual(null, lines.next());
+    }
+}
+
+test "every occurrence of a repeated schedule has its own transaction ID" {
+    var database = Database.init();
+    defer database.tmp.cleanup();
+    var ids: std.ArrayList(u8) = .empty;
+    defer ids.deinit(allocator);
+    try collectSends(100_000, &.{ start, joined("s2", events(text("tea", .fresh))), quiet("s3"), quiet("s4") }, &database, planner(.{ .at_ms = 110_000, .every_ms = 10_000 }), error.Unauthorized, "tea r@110000=tea r@120000=tea ", &ids);
+    var lines = std.mem.tokenizeScalar(u8, ids.items, '\n');
+    try std.testing.expect(!std.mem.eql(u8, lines.next().?, lines.next().?));
+}
+
+test "an event can cancel a schedule, also one that came due while the bot was stopped" {
+    var database = Database.init();
+    defer database.tmp.cleanup();
+    const setup = planner(.{ .at_ms = 110_000 });
+    var first: Homeserver = .{ .batches = &.{ start, joined("s2", events(text("tea", .fresh))) } };
+    try expectAt(100_000, &first, &database, setup, error.Unauthorized, "tea ");
+    var second: Homeserver = .{ .batches = &.{ "", "", joined("s3", events(commandText("c1", "cancel") ++ "," ++ commandText("c2", "cancel"))) } };
+    try expectAt(500_000, &second, &database, setup, error.Unauthorized, "cancel=true cancel=false ");
+    var third: Homeserver = .{ .batches = &.{ "", "", "", quiet("s4") } };
+    try expectAt(500_000, &third, &database, setup, error.Unauthorized, "");
+}
+
+test "a scheduled handler can cancel or replace its own schedule" {
+    const Own = struct {
+        fn plan(ctx: *bot.Context, value: bot.Message) !void {
+            for ([_][]const u8{ "stop", "move", "other" }) |id| try ctx.schedule(ctx.room_id, id, 0, .{ .at_ms = 110_000, .every_ms = 60_000 });
+            try Transcript.message(ctx, value);
+        }
+        fn run(ctx: *bot.Context, due: bot.Scheduled) !void {
+            const count = try due.data(u8);
+            if (std.mem.eql(u8, due.id, "stop")) try std.testing.expect(try ctx.cancelSchedule(ctx.room_id, due.id));
+            // Due at once, but only after the next sync.
+            if (std.mem.eql(u8, due.id, "move") and count == 0) try ctx.schedule(ctx.room_id, due.id, 1, .{ .at_ms = 105_000 });
+            // The old value and ID are still valid.
+            try ctx.userData(Transcript).lines.print(allocator, "{s}@{d}={d} ", .{ due.id, due.due_ms, try due.data(u8) });
+        }
+    };
+    var database = Database.init();
+    defer database.tmp.cleanup();
+    const setup: Setup = .{ .io = FakeClock.start(0), .handlers = .{ .message = Own.plan, .scheduled = Own.run } };
+    var home: Homeserver = .{ .batches = &.{ start, joined("s2", events(text("a", .fresh))), quiet("s3"), quiet("s4"), quiet("s5"), quiet("s6") } };
+    try expectAt(100_000, &home, &database, setup, error.Unauthorized, "a stop@110000=0 move@110000=0 other@110000=0 move@105000=1 other@170000=0 ");
+}
+
+test "cancellation during a scheduled handler lets it finish and does not repeat it" {
+    const Slow = struct {
+        fn run(ctx: *bot.Context, due: bot.Scheduled) !void {
+            ctx.userData(Transcript).entered.set(ctx.io);
+            try ctx.io.sleep(.fromMilliseconds(300), .awake); // Until the test cancels the bot.
+            try sendDue(ctx, due);
+        }
+    };
+    std.testing.log_level = .err;
+    var database = Database.init();
+    defer database.tmp.cleanup();
+    var setup = planner(.{ .at_ms = 100_000 });
+    setup.handlers.scheduled = Slow.run;
+    var home: Homeserver = .{ .batches = &.{ start, joined("s2", events(text("tea", .fresh))) } };
+    try home.start();
+    defer home.deinit();
+    var seen: Transcript = .{};
+    defer seen.deinit();
+    var future = try io.concurrent(runBot, .{ &home, &database, &seen, setup });
+    const entered = seen.entered.waitTimeout(io, .{ .duration = .{ .raw = .fromSeconds(5), .clock = .awake } });
+    const result = future.cancel(io);
+    try entered;
+    try std.testing.expectError(error.Canceled, result);
+    try std.testing.expectEqualStrings("tea r@100000=tea ", seen.lines.items);
+    var next: Homeserver = .{ .batches = &.{ "", "", quiet("s3") } };
+    try expectAt(200_000, &next, &database, setup, error.Unauthorized, "");
+}
+
+test "invalid and excess schedules are refused, and damaged ones are ignored" {
+    const Limits = struct {
+        fn run(ctx: *bot.Context, value: bot.Message) !void {
+            const soon: bot.Timing = .{ .at_ms = 110_000 };
+            const room = ctx.room_id;
+            try std.testing.expectError(error.InvalidRequest, ctx.schedule("room", "r", 0, soon));
+            for ([_][]const u8{ "", "\xff", &@as([bot.max_schedule_id_len + 1]u8, @splat('x')) }) |id|
+                try std.testing.expectError(error.InvalidRequest, ctx.schedule(room, id, 0, soon));
+            try std.testing.expectError(error.InvalidRequest, ctx.schedule(room, "r", &@as([bot.max_schedule_data_len]u8, @splat('x')), soon));
+            try std.testing.expectError(error.InvalidRequest, ctx.schedule(room, "r", 0, .{ .at_ms = 0, .every_ms = bot.min_schedule_interval_ms - 1 }));
+            try std.testing.expectError(error.InvalidRequest, ctx.schedule(room, "r", 0, .{ .at_ms = 0, .catch_up = .{ .within_ms = 0 } }));
+            try std.testing.expect(!try ctx.cancelSchedule(room, "r"));
+            // The longest times do not overflow.
+            try ctx.schedule(room, "late", 0, .{ .at_ms = std.math.maxInt(i64), .every_ms = std.math.maxInt(u64) });
+            try ctx.schedule(room, "early", 0, .{ .at_ms = std.math.minInt(i64), .every_ms = std.math.maxInt(u64), .catch_up = .{ .within_ms = 1 } });
+            try Transcript.message(ctx, value);
+        }
+    };
+    var database = Database.init();
+    defer database.tmp.cleanup();
+    const setup: Setup = .{ .io = FakeClock.start(0), .handlers = .{ .message = Limits.run, .scheduled = sendDue } };
+    var home: Homeserver = .{ .batches = &.{ start, joined("s2", events(text("a", .fresh))), quiet("s3") } };
+    try expectAt(100_000, &home, &database, setup, error.Unauthorized, "a ");
+
+    var other = Database.init();
+    defer other.tmp.cleanup();
+    const reminder = planner(.{ .at_ms = 110_000 });
+    var first: Homeserver = .{ .batches = &.{ start, joined("s2", events(text("tea", .fresh))) } };
+    try expectAt(100_000, &first, &other, reminder, error.Unauthorized, "tea ");
+    try other.exec("INSERT INTO bot_schedule VALUES (CAST('schedule' AS BLOB), X'00', 1, X'7B'), (CAST('schedule' AS BLOB), X'01', 1, CAST('{}' AS BLOB))");
+    var second: Homeserver = .{ .batches = &.{ "", "", quiet("s3") } };
+    try expectAt(120_000, &second, &other, reminder, error.Unauthorized, "r@110000=tea ");
+}
+
+test "schedules wait in the database for a bot that handles them" {
+    var database = Database.init();
+    defer database.tmp.cleanup();
+    const setup = planner(.{ .at_ms = 110_000 });
+    var without = setup;
+    without.handlers.scheduled = null;
+    var first: Homeserver = .{ .batches = &.{ start, joined("s2", events(text("tea", .fresh))), quiet("s3") } };
+    try first.start();
+    defer first.deinit();
+    var seen: Transcript = .{};
+    defer seen.deinit();
+    std.testing.log_level = .err;
+    try std.testing.expectError(error.Unauthorized, runBot(&first, &database, &seen, without));
+    try std.testing.expectEqualStrings("0 30000 30000 30000 ", first.timeouts.items);
+    var second: Homeserver = .{ .batches = &.{ "", "", "", quiet("s4") } };
+    try expectAt(130_000, &second, &database, setup, error.Unauthorized, "r@110000=tea ");
+}
+
+test "saved schedules clean up after every allocation failure and lose none" {
+    std.testing.log_level = .err;
+    const setup = planner(.{ .at_ms = 100_000, .every_ms = 60_000 });
+    var home: Homeserver = .{ .batches = &.{ "", joined("s2", events(text("tea", .fresh))), quiet("s3") } };
+    try home.start();
+    defer home.deinit();
+    var saved = Database.init();
+    defer saved.tmp.cleanup();
+    try saved.save(start);
+    var fail_index: usize = 0;
+    while (true) : (fail_index += 1) {
+        var database = Database.init();
+        defer database.tmp.cleanup();
+        try saved.tmp.dir.copyFile("bot.db", database.tmp.dir, "bot.db", io, .{});
+        var seen: Transcript = .{};
+        defer seen.deinit();
+        var failing = std.testing.FailingAllocator.init(allocator, .{ .fail_index = fail_index, .resize_fail_index = 0 });
+        var limited_setup = setup;
+        limited_setup.gpa = failing.allocator();
+        _ = FakeClock.start(100_000);
+        const result = runBot(&home, &database, &seen, limited_setup);
+        try std.testing.expectEqual(failing.allocated_bytes, failing.freed_bytes);
+        if (!failing.has_induced_failure) {
+            try std.testing.expectError(error.Unauthorized, result);
+            try std.testing.expectEqualStrings("tea r@100000=tea ", seen.lines.items);
+            break;
+        }
+        // A handler can fail without the bot. Otherwise the next run does what is left.
+        if (result != error.OutOfMemory) continue;
+        home.log.clearRetainingCapacity();
+        try std.testing.expectError(error.Unauthorized, runBot(&home, &database, &seen, setup));
+        try std.testing.expect(std.mem.find(u8, seen.lines.items, "r@100000=tea ") != null);
+    }
+    try std.testing.expect(fail_index > 0);
+}
+
+fn ballot(comptime id: []const u8, comptime user: []const u8, comptime sent: []const u8, comptime answer: []const u8) []const u8 {
+    return "{\"type\":\"org.matrix.msc3381.poll.response\",\"event_id\":\"" ++ id ++ "\",\"sender\":\"@" ++ user ++ ":example.org\",\"origin_server_ts\":" ++ sent ++
+        ",\"content\":{\"m.relates_to\":{\"rel_type\":\"m.reference\",\"event_id\":\"$sent\"},\"org.matrix.msc3381.poll.response\":{\"answers\":[\"" ++ answer ++ "\"]}}}";
+}
+
+fn redacting(comptime id: []const u8, comptime target: []const u8) []const u8 {
+    return "{\"type\":\"m.room.redaction\",\"event_id\":\"" ++ id ++ "\",\"sender\":\"@alice:example.org\",\"origin_server_ts\":120000,\"content\":{\"redacts\":\"" ++ target ++ "\"}}";
+}
+
+const room_created = joined("s1", events("{\"type\":\"m.room.create\",\"event_id\":\"$create\",\"sender\":\"@bob:example.org\",\"state_key\":\"\",\"content\":{\"room_version\":\"11\"}}"));
+/// The start of the poll in the timeline, and two votes.
+const poll_and_votes = "{\"type\":\"org.matrix.msc3381.poll.start\",\"event_id\":\"$sent\",\"sender\":\"@bot:example.org\",\"origin_server_ts\":100000,\"content\":{}}," ++
+    ballot("$a", "alice", "110000", "p") ++ "," ++ ballot("$b", "bob", "110000", "s");
+
+const PollBot = struct {
+    /// Opens a poll of one minute for every message.
+    fn ask(ctx: *bot.Context, value: bot.Message) !void {
+        try ctx.startPoll(ctx.room_id, .{ .question = "Lunch?", .answers = &.{ .{ .id = "p", .text = "Pizza" }, .{ .id = "s", .text = "Soup" } } }, 60_000);
+        try Transcript.message(ctx, value);
+    }
+
+    fn ended(ctx: *bot.Context, result: bot.PollResult) !void {
+        try ctx.userData(Transcript).lines.print(allocator, "{s} p={d} s={d} ", .{ result.question, result.answers[0].votes, result.answers[1].votes });
+        try ctx.reply("done");
+    }
+
+    // Every vote is over the age limit after the restart.
+    fn setup() Setup {
+        return .{ .io = FakeClock.start(0), .max_age_ms = 1_000, .handlers = .{ .message = ask, .poll_ended = ended } };
+    }
+
+    /// Opens the poll at 100000 and stops with two votes.
+    fn open(database: *Database) !void {
+        var home: Homeserver = .{ .batches = &.{ room_created, joined("s2", events(text("ask", .fresh))), joined("s3", events(poll_and_votes)) } };
+        try expectAt(100_000, &home, database, setup(), error.Unauthorized, "ask ");
+    }
+
+    fn expectNoneLeft(database: *Database) !void {
+        var db = try database.open();
+        defer db.close();
+        var timers = try db.botTimers(allocator, .poll);
+        defer timers.deinit();
+        try std.testing.expectEqual(0, timers.items.len);
+        var votes = try db.botVotes(allocator, "$sent");
+        defer votes.deinit();
+        try std.testing.expectEqual(0, votes.items.len);
+    }
+};
+
+test "a poll that expired offline ends once, with the votes and redactions from before and during the break" {
+    var database = Database.init();
+    defer database.tmp.cleanup();
+    try PollBot.open(&database);
+    var home: Homeserver = .{
+        .batches = &.{ "", "", "", joined("s4", limited("p1", comptime ballot("$late", "erin", "160001", "s"))), quiet("s5") },
+        // Far over the age limit, but the poll needs them.
+        .pages = &.{ page("p1", "p2", comptime ballot("$c", "carol", "150000", "p")), page("p2", null, comptime redacting("$r", "$b") ++ "," ++ text("old", .old)) },
+    };
+    try expectAt(1_000_000, &home, &database, PollBot.setup(), error.Unauthorized, "Lunch? p=2 s=0 ");
+    try PollBot.expectNoneLeft(&database);
+    var again: Homeserver = .{ .batches = &.{ "", "", "", "", "", quiet("s6") } };
+    try expectAt(1_000_000, &again, &database, PollBot.setup(), error.Unauthorized, "");
+}
+
+test "a poll that is open at a restart keeps its votes and its deadline" {
+    var database = Database.init();
+    defer database.tmp.cleanup();
+    try PollBot.open(&database);
+    try home: {
+        var home: Homeserver = .{ .batches = &.{ "", "", "", joined("s4", events(comptime ballot("$c", "alice", "130000", "s"))), quiet("s5"), quiet("s6") } };
+        try home.start();
+        defer home.deinit();
+        var seen: Transcript = .{};
+        defer seen.deinit();
+        const setup = PollBot.setup();
+        _ = FakeClock.start(140_000);
+        try std.testing.expectError(error.Unauthorized, runBot(&home, &database, &seen, setup));
+        try std.testing.expectEqualStrings("Lunch? p=0 s=2 ", seen.lines.items);
+        // It ends after one more sync at 160000.
+        break :home std.testing.expectEqualStrings("0 20000 0 30000 ", home.timeouts.items);
+    };
+}
+
+test "a crash at the end of a poll repeats it with the same transaction IDs" {
+    var database = Database.init();
+    defer database.tmp.cleanup();
+    try PollBot.open(&database);
+    try database.exec("CREATE TRIGGER fail BEFORE DELETE ON bot_schedule BEGIN SELECT RAISE(ABORT, 'test'); END");
+    var ids: std.ArrayList(u8) = .empty;
+    defer ids.deinit(allocator);
+    try collectSends(170_000, &.{ "", "", "", quiet("s4") }, &database, PollBot.setup(), error.StorageFailed, "Lunch? p=1 s=1 ", &ids);
+    try database.exec("DROP TRIGGER fail");
+    const crashed = try allocator.dupe(u8, ids.items);
+    defer allocator.free(crashed);
+    ids.clearRetainingCapacity();
+    try collectSends(900_000, &.{ "", "", "", "", quiet("s5") }, &database, PollBot.setup(), error.Unauthorized, "Lunch? p=1 s=1 ", &ids);
+    try std.testing.expectEqual(2, std.mem.countScalar(u8, crashed, '\n'));
+    try std.testing.expectEqualStrings(crashed, ids.items);
+}
+
+test "a handler that starts a poll again after a crash keeps the first one with its deadline" {
+    var database = Database.init();
+    defer database.tmp.cleanup();
+    try database.save(room_created);
+    try database.exec("CREATE TRIGGER fail BEFORE UPDATE OF cursor ON bot_progress BEGIN SELECT RAISE(ABORT, 'test'); END");
+    var first: Homeserver = .{ .batches = &.{ "", joined("s2", events(text("ask", .fresh))) } };
+    try expectAt(100_000, &first, &database, PollBot.setup(), error.StorageFailed, "ask ");
+    try database.exec("DROP TRIGGER fail");
+    var second: Homeserver = .{ .batches = &.{ "", "", joined("s3", events(poll_and_votes)), quiet("s4"), quiet("s5") } };
+    try expectAt(155_000, &second, &database, PollBot.setup(), error.Unauthorized, "ask Lunch? p=1 s=1 ");
+    try std.testing.expectEqual(160_000, FakeClock.now_ms.load(.monotonic));
+}
+
+test "a poll that was redacted during a break ends without a result" {
+    var database = Database.init();
+    defer database.tmp.cleanup();
+    try PollBot.open(&database);
+    var home: Homeserver = .{ .batches = &.{ "", "", "", joined("s4", events(comptime redacting("$r", "$sent"))), quiet("s5") } };
+    try expectAt(1_000_000, &home, &database, PollBot.setup(), error.Unauthorized, "");
+    try PollBot.expectNoneLeft(&database);
+}
+
+test "damaged polls and votes are ignored" {
+    for ([_]struct { []const u8, []const u8 }{
+        .{ "UPDATE bot_value SET json = X'7B' WHERE key = CAST('@bob:example.org' AS BLOB)", "Lunch? p=1 s=0 " },
+        .{ "UPDATE bot_value SET key = X'FF' WHERE key = CAST('@bob:example.org' AS BLOB)", "Lunch? p=1 s=0 " },
+        .{ "UPDATE bot_schedule SET json = X'7B'", "" },
+        .{ "UPDATE bot_schedule SET key = X'FF'", "" },
+        // Valid JSON, but nested deeper than the SDK reads events.
+        .{ "UPDATE bot_schedule SET json = CAST(json_set(CAST(json AS TEXT), '$.content', '{\"a\":' || replace(hex(zeroblob(100)), '0', '[') || replace(hex(zeroblob(100)), '0', ']') || '}') AS BLOB)", "" },
+        // Would add a key to the event around it.
+        .{ "UPDATE bot_schedule SET json = CAST(json_set(CAST(json AS TEXT), '$.content', json_extract(CAST(json AS TEXT), '$.content') || ',\"x\":1') AS BLOB)", "" },
+        .{ "UPDATE bot_schedule SET json = CAST(replace(CAST(json AS TEXT), 'Lunch', '') AS BLOB), key = X''", "" },
+        .{ "UPDATE bot_schedule SET json = CAST(replace(CAST(json AS TEXT), 'answers', 'other') AS BLOB)", "" },
+    }, 0..) |case, index| {
+        errdefer std.debug.print("case {d}\n", .{index});
+        var database = Database.init();
+        defer database.tmp.cleanup();
+        try PollBot.open(&database);
+        try database.exec(case[0]);
+        var home: Homeserver = .{ .batches = &.{ "", "", "", quiet("s4") } };
+        try expectAt(200_000, &home, &database, PollBot.setup(), error.Unauthorized, case[1]);
+    }
+}
+
+test "a saved poll cleans up after every allocation failure and still ends" {
+    std.testing.log_level = .err;
+    var saved = Database.init();
+    defer saved.tmp.cleanup();
+    try PollBot.open(&saved);
+    var home: Homeserver = .{ .batches = &.{ "", "", "", joined("s4", events(comptime ballot("$c", "carol", "120000", "p") ++ "," ++ redacting("$r", "$a"))), quiet("s5") } };
+    try home.start();
+    defer home.deinit();
+    const setup = PollBot.setup();
+    _ = FakeClock.start(200_000);
+    var fail_index: usize = 0;
+    while (true) : (fail_index += 1) {
+        var database = Database.init();
+        defer database.tmp.cleanup();
+        try saved.tmp.dir.copyFile("bot.db", database.tmp.dir, "bot.db", io, .{});
+        var seen: Transcript = .{};
+        defer seen.deinit();
+        var failing = std.testing.FailingAllocator.init(allocator, .{ .fail_index = fail_index, .resize_fail_index = 0 });
+        var limited_setup = setup;
+        limited_setup.gpa = failing.allocator();
+        const result = runBot(&home, &database, &seen, limited_setup);
+        try std.testing.expectEqual(failing.allocated_bytes, failing.freed_bytes);
+        if (!failing.has_induced_failure) {
+            try std.testing.expectError(error.Unauthorized, result);
+            try std.testing.expectEqualStrings("Lunch? p=1 s=1 ", seen.lines.items);
+            break;
+        }
+        if (result != error.OutOfMemory) continue;
+        seen.lines.clearRetainingCapacity();
+        try std.testing.expectError(error.Unauthorized, runBot(&home, &database, &seen, setup));
+        // Empty if the failure came after the end was recorded.
+        if (seen.lines.items.len != 0) try std.testing.expectEqualStrings("Lunch? p=1 s=1 ", seen.lines.items);
+        try PollBot.expectNoneLeft(&database);
+    }
+    try std.testing.expect(fail_index > 0);
+}
+
+test "a schedule whose record does not match its key or breaks a limit never runs" {
+    // The key is the length of the room ID, the room ID and the ID.
+    const update = "UPDATE bot_schedule SET json = CAST(";
+    for ([_][]const u8{
+        update ++ "replace(CAST(json AS TEXT), '!r:example.org', '!s:example.org') AS BLOB)",
+        update ++ "replace(CAST(json AS TEXT), '\"id\":\"r\"', '\"id\":\"x\"') AS BLOB)",
+        update ++ "json_set(CAST(json AS TEXT), '$.data', '{') AS BLOB)",
+        update ++ "json_set(CAST(json AS TEXT), '$.data', '\"' || hex(zeroblob(8192)) || '\"') AS BLOB)",
+        // Also changed in the key: an empty ID, a long one and one that is not UTF-8.
+        update ++ "replace(CAST(json AS TEXT), '\"id\":\"r\"', '\"id\":\"\"') AS BLOB), key = CAST(X'0E' || '!r:example.org' AS BLOB)",
+        update ++ "replace(CAST(json AS TEXT), '\"id\":\"r\"', '\"id\":\"' || hex(zeroblob(129)) || '\"') AS BLOB), key = CAST(X'0E' || '!r:example.org' || hex(zeroblob(129)) AS BLOB)",
+        update ++ "replace(CAST(json AS TEXT), '\"id\":\"r\"', '\"id\":[255]') AS BLOB), key = CAST(X'0E' || '!r:example.org' || X'FF' AS BLOB)",
+    }, 0..) |damage, index| {
+        errdefer std.debug.print("case {d}\n", .{index});
+        var database = Database.init();
+        defer database.tmp.cleanup();
+        const setup = planner(.{ .at_ms = 110_000 });
+        var first: Homeserver = .{ .batches = &.{ start, joined("s2", events(text("tea", .fresh))) } };
+        try expectAt(100_000, &first, &database, setup, error.Unauthorized, "tea ");
+        try database.exec(damage);
+        var second: Homeserver = .{ .batches = &.{ "", "", quiet("s3") } };
+        try expectAt(120_000, &second, &database, setup, error.Unauthorized, "");
+    }
+}
+
+fn countOpen(ctx: *bot.Context, _: bot.Message) !void {
+    try ctx.userData(Transcript).lines.print(allocator, "{d} {d} ", .{ ctx.bot.schedules.entries.items.len, ctx.bot.polls.items.len });
+}
+
+test "a start takes no more schedules and polls than can be open" {
+    var database = Database.init();
+    defer database.tmp.cleanup();
+    try PollBot.open(&database);
+    const rows = "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < ";
+    try database.exec(std.fmt.comptimePrint(rows ++ "{d}) INSERT INTO bot_schedule SELECT namespace, CAST('$x' || i AS BLOB), 1 << 60, json FROM bot_schedule, n;", .{bot.max_open_polls}) ++
+        std.fmt.comptimePrint(rows ++ "{d}) INSERT INTO bot_schedule SELECT CAST('schedule' AS BLOB), CAST(X'0E' || '!r:example.org' || i AS BLOB), 1 << 60, " ++
+            "CAST('{{\"room_id\":\"!r:example.org\",\"id\":\"' || i || '\",\"data\":\"0\",\"every_ms\":null,\"catch_up\":{{\"once\":{{}}}},\"nonce\":1}}' AS BLOB) FROM n;", .{bot.max_schedules + 1}));
+    var home: Homeserver = .{ .batches = &.{ "", "", "", joined("s4", events(text("count", .fresh))) } };
+    try expectAt(120_000, &home, &database, .{ .io = FakeClock.start(0), .handlers = .{ .message = countOpen } }, error.Unauthorized, std.fmt.comptimePrint("{d} {d} ", .{ bot.max_schedules, bot.max_open_polls }));
+    // The rest waits for another start.
+    var db = try database.open();
+    defer db.close();
+    var kept = try db.botTimers(allocator, .schedule);
+    defer kept.deinit();
+    try std.testing.expectEqual(bot.max_schedules + 1, kept.items.len);
+}
+
+test "a scheduled handler that runs out of memory reading its value runs again after the restart" {
+    const Hungry = struct {
+        /// Fails the next allocation of the bot, once.
+        var failing: std.testing.FailingAllocator = undefined;
+        var fail: bool = undefined;
+
+        fn plan(ctx: *bot.Context, _: bot.Message) !void {
+            const values: [4096]u16 = @splat(7);
+            try ctx.schedule(ctx.room_id, "r", @as([]const u16, &values), .{ .at_ms = 110_000 });
+        }
+        fn run(ctx: *bot.Context, due: bot.Scheduled) !void {
+            if (fail) failing.fail_index = failing.alloc_index;
+            defer failing.fail_index = std.math.maxInt(usize);
+            const values = due.data([]const u16) catch |err| {
+                try ctx.userData(Transcript).lines.print(allocator, "{t} ", .{err});
+                return err;
+            };
+            try ctx.userData(Transcript).lines.print(allocator, "{d}@{d} ", .{ values.len, due.due_ms });
+        }
+    };
+    var database = Database.init();
+    defer database.tmp.cleanup();
+    var setup: Setup = .{ .io = FakeClock.start(0), .handlers = .{ .message = Hungry.plan, .scheduled = Hungry.run } };
+    var first: Homeserver = .{ .batches = &.{ start, joined("s2", events(text("tea", .fresh))) } };
+    try expectAt(100_000, &first, &database, setup, error.Unauthorized, "");
+    // A resize must not hide the failure.
+    Hungry.failing = .init(allocator, .{ .resize_fail_index = 0 });
+    Hungry.fail = true;
+    setup.gpa = Hungry.failing.allocator();
+    var second: Homeserver = .{ .batches = &.{ "", "", quiet("s3") } };
+    try expectAt(120_000, &second, &database, setup, error.OutOfMemory, "OutOfMemory ");
+    try std.testing.expect(Hungry.failing.has_induced_failure);
+    Hungry.fail = false;
+    setup.gpa = allocator;
+    var third: Homeserver = .{ .batches = &.{ "", "", "", quiet("s4"), quiet("s5") } };
+    try expectAt(130_000, &third, &database, setup, error.Unauthorized, "4096@110000 ");
+}
+
+test "recovery decodes an old event once, however many polls are open" {
+    var saved = Database.init();
+    defer saved.tmp.cleanup();
+    try PollBot.open(&saved);
+    try saved.exec("WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 200) INSERT INTO bot_schedule SELECT namespace, CAST('$x' || i AS BLOB), due_at, json FROM bot_schedule, n");
+    const padding: [20_000]u8 = @splat('x');
+    const large = "{\"type\":\"other\",\"event_id\":\"$large\",\"sender\":\"@alice:example.org\",\"origin_server_ts\":1000,\"content\":{\"a\":\"\\n" ++ @as([]const u8, &padding) ++ "\"}}";
+    var used: [2]usize = undefined;
+    inline for (.{ comptime text("old", .old), large }, &used) |event, *bytes| {
+        var database = Database.init();
+        defer database.tmp.cleanup();
+        try saved.tmp.dir.copyFile("bot.db", database.tmp.dir, "bot.db", io, .{});
+        var counting = std.testing.FailingAllocator.init(allocator, .{});
+        var setup = PollBot.setup();
+        setup.gpa = counting.allocator();
+        var home: Homeserver = .{ .batches = &.{ "", "", "", joined("s4", limited("p1", "")) }, .pages = &.{page("p1", null, event)} };
+        try expectAt(120_000, &home, &database, setup, error.Unauthorized, "");
+        bytes.* = counting.allocated_bytes;
+    }
+    // One copy for each poll takes 4 MB.
+    try std.testing.expect(used[1] - used[0] < 1_000_000);
+}
+
+test "a crash can make within_ms run for a later time, which has its own transaction ID" {
+    var database = Database.init();
+    defer database.tmp.cleanup();
+    const setup = planner(.{ .at_ms = 110_000, .every_ms = 10_000, .catch_up = .{ .within_ms = 5_000 } });
+    var ids: std.ArrayList(u8) = .empty;
+    defer ids.deinit(allocator);
+    try collectSends(100_000, &.{ start, joined("s2", events(text("tea", .fresh))) }, &database, setup, error.Unauthorized, "tea ", &ids);
+    try database.exec("CREATE TRIGGER fail BEFORE UPDATE ON bot_schedule BEGIN SELECT RAISE(ABORT, 'test'); END");
+    try collectSends(110_000, &.{ "", "", quiet("s3") }, &database, setup, error.StorageFailed, "r@110000=tea ", &ids);
+    try database.exec("DROP TRIGGER fail");
+    try collectSends(141_000, &.{ "", "", "", quiet("s4") }, &database, setup, error.Unauthorized, "r@140000=tea ", &ids);
+    var lines = std.mem.tokenizeScalar(u8, ids.items, '\n');
+    try std.testing.expect(!std.mem.eql(u8, lines.next().?, lines.next().?));
 }
