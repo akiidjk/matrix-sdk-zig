@@ -2423,7 +2423,12 @@ test "cancellation at the end of a poll still delivers its result" {
                     defer _ = ctx.io.swapCancelProtection(protection);
                     try std.testing.expectEqual(.blocked, protection);
                     ctx.userData(Transcript).entered.set(ctx.io);
-                    try std.testing.expectError(error.Canceled, ctx.io.sleep(.fromSeconds(5), .awake));
+                    // A single nanosleep can miss the interrupt on macOS.
+                    const start = std.Io.Clock.awake.now(ctx.io);
+                    while (start.durationTo(std.Io.Clock.awake.now(ctx.io)).toMilliseconds() < 4_000) {
+                        ctx.io.checkCancel() catch break;
+                        ctx.io.sleep(.fromMilliseconds(10), .awake) catch break;
+                    } else return error.MissedCancellation;
                     ctx.io.recancel();
                 }
                 try announceResult(ctx, result);
