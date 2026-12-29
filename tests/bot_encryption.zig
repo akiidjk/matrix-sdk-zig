@@ -34,14 +34,21 @@ const World = struct {
     entered: std.Io.Event = .unset,
     /// See `OldSender`.
     is_old_sender: bool = false,
+    recovery_key: []const u8 = "",
+    saved_keys: usize = 0,
+    refuses_key: bool = false,
 
     /// Starts with a first run, which publishes the keys of the bot.
     fn start(self: *World, first: []const u8) !void {
+        return self.startWith(first, hs.bob);
+    }
+
+    fn startWith(self: *World, first: []const u8, bob_id: []const u8) !void {
         std.testing.log_level = .err;
         self.* = .{
             .tmp = std.testing.tmpDir(.{}),
             .arena = .init(allocator),
-            .bob = .init(allocator, try crypto.Machine.openMemory(hs.bob, hs.bob_device)),
+            .bob = .init(allocator, try crypto.Machine.openMemory(bob_id, hs.bob_device)),
             .encryption = undefined,
             .db_path = undefined,
         };
@@ -54,6 +61,8 @@ const World = struct {
         };
         try self.server.start(io, allocator);
         errdefer self.deinit();
+        self.server.bob_id = bob_id;
+        self.server.joined_json = try std.fmt.allocPrint(a, "{{\"joined\":{{\"@alice:example.org\":{{}},\"{s}\":{{}}}}}}", .{bob_id});
         try self.run(&.{first});
         var bob = try Bob.connect(self);
         defer bob.close();
@@ -72,17 +81,21 @@ const World = struct {
         self.arena.deinit();
     }
 
-    fn runAny(self: *World, batches: []const []const u8) bot.RunError!void {
-        self.server.sync_batches = batches;
-        var buf: [64]u8 = undefined;
-        const options: bot.Options = .{
-            .base_url = self.server.url(&buf) catch unreachable,
+    fn botOptions(self: *World, url: *[64]u8) bot.Options {
+        return .{
+            .base_url = self.server.url(url) catch unreachable,
             .access_token = "tok-alice",
             .scheme_policy = .allow_loopback_http,
             .handlers = self.handlers,
             .user_data = self,
             .max_recovered_age_ms = self.max_age_ms,
         };
+    }
+
+    fn runAny(self: *World, batches: []const []const u8) bot.RunError!void {
+        self.server.sync_batches = batches;
+        var buf: [64]u8 = undefined;
+        const options = self.botOptions(&buf);
         const commands = .{ .ping = .{ .run = ping }, .go = .{ .run = go } };
         if (!self.is_old_sender) return bot.runWithEncryption(allocator, io, options, commands, Store, self.db_path, crypto, self.encryption);
         OldSender.server = &self.server;
@@ -129,12 +142,84 @@ const World = struct {
         const list = try std.mem.join(a, ",", events);
         const rooms = if (events.len == 0) "" else try std.fmt.allocPrint(a, ",\"rooms\":{{\"join\":{{\"" ++ room_id ++ "\":{{\"timeline\":{{\"events\":[{s}]}}}}}}}}", .{list});
         var keys: []const u8 = "";
-        if (with_keys) if (self.server.to_device_queues.getPtr(hs.alice ++ "|" ++ hs.alice_device)) |queue| {
+        if (with_keys) if (self.server.to_device_queues.getPtr(try std.fmt.allocPrint(a, "{s}|{s}", .{ hs.alice, self.server.alice_device_id }))) |queue| {
             keys = try std.mem.join(a, ",", queue.items);
             for (queue.items) |item| allocator.free(item);
             queue.clearRetainingCapacity();
         };
         return std.fmt.allocPrint(a, "{{\"next_batch\":\"{s}\",\"to_device\":{{\"events\":[{s}]}}{s}}}", .{ next, keys, rooms });
+    }
+
+    fn setUp(self: *World, setup: bot.IdentitySetup) bot.IdentityError!void {
+        var buf: [64]u8 = undefined;
+        return bot.setUpIdentity(allocator, io, self.botOptions(&buf), crypto, self.encryption, setup);
+    }
+
+    /// Notes the new key in `recovery_key`.
+    fn saveKey(user_data: ?*anyopaque, key: []const u8) anyerror!void {
+        const self: *World = @ptrCast(@alignCast(user_data.?));
+        if (self.refuses_key) return error.SyntheticFailure;
+        self.recovery_key = try self.arena.allocator().dupe(u8, key);
+        self.saved_keys += 1;
+    }
+
+    fn recover(self: *World, key: []const u8) bot.IdentityError!bot.RecoveredIdentity {
+        var buf: [64]u8 = undefined;
+        return bot.recoverIdentity(allocator, io, self.botOptions(&buf), crypto, self.encryption, key);
+    }
+
+    fn verify(self: *World, user_id: []const u8, master_key: []const u8) bot.IdentityError!void {
+        var buf: [64]u8 = undefined;
+        return bot.verifyUser(allocator, io, self.botOptions(&buf), crypto, self.encryption, user_id, master_key);
+    }
+
+    fn resetBobIdentity(self: *World) !void {
+        var bob = try Bob.connect(self);
+        defer bob.close();
+        var outcome = try self.bob.bootstrapCrossSigning(io, allocator, &bob.http, &bob.session, .{ .reset = true });
+        defer outcome.deinit(allocator);
+        try std.testing.expect(outcome == .uploaded or self.server.fault != null);
+    }
+
+    /// The public key that the server has. Empty without an identity.
+    fn masterKey(self: *World, user_id: []const u8) ![]const u8 {
+        const identity = self.server.identities.get(user_id) orelse return "";
+        return self.arena.allocator().dupe(u8, identity.object.get("master_key").?.object.get("keys").?.object.values()[0].string);
+    }
+
+    /// The bot logs in again, without its old files.
+    fn replaceDevice(self: *World) !void {
+        const a = self.arena.allocator();
+        self.server.alice_device_id = "ALICE2";
+        self.db_path = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}/bot2.db", .{self.tmp.sub_path});
+        self.encryption.path = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}/keys2", .{self.tmp.sub_path});
+    }
+
+    /// Another client of the account of the bot does something.
+    fn useOtherClient(self: *World, comptime function: anytype, options: anytype) !void {
+        var url: [64]u8 = undefined;
+        var http: matrix.HttpClient = .init(allocator, io);
+        defer http.deinit();
+        var session = try hs.makeSession(allocator, try self.server.url(&url), hs.alice, "OTHER", "tok-alice");
+        defer session.deinit(allocator);
+        const machine = try crypto.Machine.openMemory(hs.alice, "OTHER");
+        defer machine.deinit() catch @panic("crypto shutdown failed");
+        var client: crypto.Client = .init(allocator, machine);
+        defer client.deinit();
+        var outcome = try function(&client, io, allocator, &http, &session, options);
+        defer outcome.deinit(allocator);
+        try std.testing.expect(outcome != .failed);
+    }
+
+    /// Bob publishes a cross-signing identity. With `signs_device`, it signs the device of bob.
+    fn createBobIdentity(self: *World, signs_device: bool) !void {
+        if (!signs_device) self.server.fault = .{ .match = "signatures/upload", .status = "400 Bad Request" };
+        defer self.server.fault = null;
+        var bob = try Bob.connect(self);
+        defer bob.close();
+        var outcome = try self.bob.bootstrapCrossSigning(io, allocator, &bob.http, &bob.session, .{});
+        defer outcome.deinit(allocator);
+        try std.testing.expectEqual(signs_device, outcome == .uploaded);
     }
 
     fn eventAt(self: *World, place: usize) []const u8 {
@@ -158,8 +243,17 @@ const World = struct {
         try std.testing.expectEqualStrings("", self.server.plaintext.items);
     }
 
+    /// The bot has decided about every event, rather than still waiting for a key or a device.
+    fn expectWaiting(self: *World, count: usize) !void {
+        var db = try Store.open(io, allocator, self.db_path, .{ .user_id = hs.alice, .device_id = self.server.alice_device_id });
+        defer db.close();
+        var saved = try db.botTimers(allocator, .encrypted);
+        defer saved.deinit();
+        try std.testing.expectEqual(count, saved.items.len);
+    }
+
     fn expectNotSaved(self: *World, text: []const u8) !void {
-        for ([_][]const u8{ "bot.db", "bot.db-wal" }) |name| {
+        for ([_][]const u8{ "bot.db", "bot.db-wal", "bot2.db", "bot2.db-wal" }) |name| {
             const bytes = self.tmp.dir.readFileAlloc(io, name, allocator, .unlimited) catch |err| switch (err) {
                 error.FileNotFound => continue,
                 else => return err,
@@ -167,6 +261,23 @@ const World = struct {
             defer allocator.free(bytes);
             try std.testing.expect(std.mem.find(u8, bytes, text) == null);
         }
+        var files: usize = 0;
+        for ([_][]const u8{ "keys", "keys2" }) |name| {
+            var dir = self.tmp.dir.openDir(io, name, .{ .iterate = true }) catch |err| switch (err) {
+                error.FileNotFound => continue,
+                else => return err,
+            };
+            defer dir.close(io);
+            var walker = try dir.walk(allocator);
+            defer walker.deinit();
+            while (try walker.next(io)) |entry| if (entry.kind == .file) {
+                const bytes = try dir.readFileAlloc(io, entry.path, allocator, .unlimited);
+                defer allocator.free(bytes);
+                files += 1;
+                try std.testing.expect(std.mem.find(u8, bytes, text) == null);
+            };
+        }
+        try std.testing.expect(files != 0);
     }
 
     fn exec(self: *World, sql: []const u8) !void {
@@ -189,7 +300,7 @@ const Bob = struct {
         var buf: [64]u8 = undefined;
         return .{
             .http = .init(allocator, io),
-            .session = try hs.makeSession(allocator, try world.server.url(&buf), hs.bob, hs.bob_device, "tok-bob"),
+            .session = try hs.makeSession(allocator, try world.server.url(&buf), world.server.bob_id, hs.bob_device, "tok-bob"),
         };
     }
 
@@ -843,4 +954,400 @@ test "a retry canceled between the handlers leaves only the event handler" {
     try world.expectSeen("waited ");
     try world.resumeAfter(3, &.{try world.sync("s4", false, &.{})});
     try world.expectSeen("waited event ");
+}
+
+/// Announces that the keys of bob have changed.
+fn withBobChanged(a: std.mem.Allocator, sync: []const u8) ![]const u8 {
+    return std.mem.concat(a, u8, &.{ "{\"device_lists\":{\"changed\":[\"@bob:example.org\"]},", sync[1..] });
+}
+
+test "the policy decides whether a device that its owner has not signed can run commands" {
+    const cases = [_]struct { bot.SenderPolicy, []const u8 }{
+        .{ .any_device, "unsigned signed " },
+        .{ .signed_devices, "signed " },
+        .{ .verified_users, "" },
+    };
+    for (cases) |case| {
+        var world: World = undefined;
+        try world.start(encrypted_room);
+        defer world.deinit();
+        world.encryption.senders = case[0];
+        const a = world.arena.allocator();
+        const unsigned = try world.sendText("unsigned");
+        // The second sync sends the request for the devices of bob, which ends the wait.
+        try world.resumeAfter(1, &.{ try world.sync("s2", true, &.{world.eventAt(unsigned)}), try world.sync("s3", false, &.{}) });
+        try world.createBobIdentity(true);
+        const signed = try world.sendText("signed");
+        const last = try withBobChanged(a, try world.sync("s4", true, &.{world.eventAt(signed)}));
+        // Old keys must not decide, so the event waits for an answer.
+        world.server.fail_queries = 1;
+        try world.resumeAfter(3, &.{ last, try world.sync("s5", false, &.{}) });
+        try world.expectSeen(case[1]);
+    }
+}
+
+const create_key: bot.IdentitySetup = .{ .recovery_key = .{ .create = World.saveKey } };
+
+test "an identity and its key backup survive a restart, and a repeated setup changes neither" {
+    var world: World = undefined;
+    try world.start(encrypted_room);
+    defer world.deinit();
+    try world.setUp(create_key);
+    const master_key = try world.masterKey(hs.alice);
+    try std.testing.expect(master_key.len != 0);
+    try std.testing.expect(world.server.account_data.contains("m.secret_storage.default_key"));
+
+    const place = try world.sendText("!ping");
+    try world.resumeAfter(1, &.{ try world.sync("s2", true, &.{world.eventAt(place)}), try world.sync("s3", false, &.{}) });
+    try world.expectSeen("ping ");
+    // The room keys of bob and of the bot.
+    try std.testing.expectEqual(2, world.server.backup_keys.get(room_id).?.object.get("sessions").?.object.count());
+    {
+        const machine = try crypto.Machine.openSqlite(world.encryption.path, hs.passphrase, hs.alice, hs.alice_device);
+        defer machine.deinit() catch @panic("crypto shutdown failed");
+        try std.testing.expect((try machine.crossSigningStatus()).is_complete);
+    }
+
+    const bodies = world.server.account_bodies.items.len;
+    try std.testing.expectError(error.RecoveryKeyExists, world.setUp(create_key));
+    try std.testing.expectError(error.WrongRecoveryKey, world.setUp(.{ .recovery_key = .{ .existing = "synthetic" } }));
+    try std.testing.expectEqual(bodies, world.server.account_bodies.items.len);
+    try std.testing.expectEqual(1, world.saved_keys);
+    try world.setUp(.{ .recovery_key = .{ .existing = world.recovery_key } });
+    try std.testing.expectEqualStrings(master_key, try world.masterKey(hs.alice));
+
+    try std.testing.expect(std.mem.find(u8, world.server.account_bodies.items, world.recovery_key) == null);
+    try world.expectNotSaved(world.recovery_key);
+}
+
+test "setup refuses an unverifiable recovery key before writing secrets" {
+    var world: World = undefined;
+    try world.start(encrypted_room);
+    defer world.deinit();
+    try world.setUp(create_key);
+    const data = &world.server.account_data;
+    const id = data.get("m.secret_storage.default_key").?.object.get("key").?.string;
+    const name = try std.mem.concat(world.arena.allocator(), u8, &.{ "m.secret_storage.key.", id });
+    const description = &data.getPtr(name).?.object;
+    try std.testing.expect(description.swapRemove("mac"));
+    try std.testing.expect(description.swapRemove("iv"));
+    var other = try crypto.backup.RecoveryKey.create(allocator);
+    defer other.deinit(allocator);
+    const writes = world.server.account_bodies.items.len;
+    try std.testing.expectError(error.NoRecoveryKey, world.setUp(.{ .recovery_key = .{ .existing = other.recovery_key } }));
+    try std.testing.expectEqual(writes, world.server.account_bodies.items.len);
+}
+
+test "a new device recovers the identity, the verified users and the room keys of a lost one" {
+    var world: World = undefined;
+    try world.start(encrypted_room);
+    defer world.deinit();
+    try world.createBobIdentity(true);
+    try world.setUp(create_key);
+    try world.verify(hs.bob, try world.masterKey(hs.bob));
+    const old = try world.sendText("old");
+    try world.resumeAfter(1, &.{ try world.sync("s2", true, &.{world.eventAt(old)}), try world.sync("s3", false, &.{}) });
+    try world.expectSeen("old ");
+    const master_key = try world.masterKey(hs.alice);
+
+    try world.replaceDevice();
+    try std.testing.expectError(error.IdentityExists, world.setUp(.{ .recovery_key = .{ .existing = world.recovery_key } }));
+    try std.testing.expectError(error.WrongRecoveryKey, world.recover("synthetic"));
+    const recovered = try world.recover(world.recovery_key);
+    try std.testing.expectEqual(bot.RecoveredIdentity{ .backup = .recovered, .room_keys = 1 }, recovered);
+    try std.testing.expectEqualStrings(master_key, try world.masterKey(hs.alice));
+    // Safe to repeat.
+    try std.testing.expectEqual(bot.RecoveredIdentity{ .backup = .recovered }, try world.recover(world.recovery_key));
+
+    {
+        const machine = try crypto.Machine.openSqlite(world.encryption.path, hs.passphrase, hs.alice, "ALICE2");
+        defer machine.deinit() catch @panic("crypto shutdown failed");
+        try std.testing.expect((try machine.crossSigningStatus()).is_complete);
+        // Kept apart from the keys that decrypt, but the bot still knows that the room is encrypted.
+        try std.testing.expect(!try machine.hasRoomKeys(room_id));
+        const restored_path = try std.fs.path.join(allocator, &.{ world.encryption.path, "restored" });
+        defer allocator.free(restored_path);
+        const restored = try crypto.Machine.openSqlite(restored_path, hs.passphrase, hs.alice, "ALICE2");
+        defer restored.deinit() catch @panic("crypto shutdown failed");
+        try std.testing.expect(try restored.hasRoomKeys(room_id));
+        const status = try restored.backupStatus(allocator);
+        defer status.deinit();
+        try std.testing.expect(status.value.version == null);
+    }
+
+    world.encryption.senders = .verified_users;
+    try world.run(&.{encrypted_room});
+    // Bob learns of the new device and shares the same room key with it, which the bot then trusts again.
+    const news = try matrix.sync.parseBatch(allocator, "{\"next_batch\":\"x\",\"device_lists\":{\"changed\":[\"@alice:example.org\"]}}");
+    defer news.deinit();
+    allocator.free(try world.bob.processSyncChanges(io, allocator, &news.value));
+    const new = try world.sendText("new");
+    const session_of = "\"session_id\":\"";
+    const id = struct {
+        fn of(event: []const u8) []const u8 {
+            const start = std.mem.find(u8, event, session_of).? + session_of.len;
+            return event[start..][0..43];
+        }
+    }.of;
+    try std.testing.expectEqualStrings(id(world.eventAt(old)), id(world.eventAt(new)));
+    try world.resumeAfter(1, &.{ try world.sync("s2", true, &.{world.eventAt(new)}), try world.sync("s3", false, &.{}) });
+    try world.expectSeen("old new ");
+    // Neither a run nor a repeated recovery makes the old message run again under a new ID, but fresh ones do run.
+    const a = world.arena.allocator();
+    try world.resumeAfter(3, &.{try world.sync("s4", false, &.{try renamed(a, world.eventAt(old), "$replayed")})});
+    try world.expectSeen("old new ");
+    _ = try world.recover(world.recovery_key);
+    const fresh = try world.sendText("fresh");
+    try world.resumeAfter(4, &.{try world.sync("s5", true, &.{ try renamed(a, world.eventAt(old), "$again"), try renamed(a, world.eventAt(new), "$new-again"), world.eventAt(fresh) })});
+    try world.expectSeen("old new fresh ");
+    try world.expectNotSaved(world.recovery_key);
+}
+
+test "only verified_users rejects an intervening identity reset after losing the crypto store" {
+    var world: World = undefined;
+    try world.start(encrypted_room);
+    defer world.deinit();
+    try world.createBobIdentity(true);
+    try world.setUp(create_key);
+    try world.verify(hs.bob, try world.masterKey(hs.bob));
+    try world.resetBobIdentity();
+    try world.replaceDevice();
+    _ = try world.recover(world.recovery_key);
+    world.encryption.senders = .verified_users;
+    try world.run(&.{encrypted_room});
+    const first = try world.sendText("first");
+    try world.resumeAfter(1, &.{ try world.sync("s2", true, &.{world.eventAt(first)}), try world.sync("s3", false, &.{}) });
+    try world.expectSeen("");
+    try world.expectWaiting(0);
+
+    // The new store has never seen the identity that the previous device verified.
+    world.encryption.senders = .signed_devices;
+    const second = try world.sendText("second");
+    try world.resumeAfter(3, &.{try world.sync("s4", true, &.{world.eventAt(second)})});
+    try world.expectSeen("second ");
+    world.encryption.senders = .any_device;
+    const third = try world.sendText("third");
+    try world.resumeAfter(4, &.{try world.sync("s5", true, &.{world.eventAt(third)})});
+    try world.expectSeen("second third ");
+}
+
+test "only the owner of the expected master key becomes a verified user" {
+    var world: World = undefined;
+    try world.start(encrypted_room);
+    defer world.deinit();
+    const a = world.arena.allocator();
+    world.encryption.senders = .verified_users;
+    try world.createBobIdentity(true);
+    const master_key = try world.masterKey(hs.bob);
+    try std.testing.expectError(error.NoIdentity, world.verify(hs.bob, master_key));
+    try world.setUp(create_key);
+    try std.testing.expectError(error.WrongMasterKey, world.verify(hs.bob, try world.masterKey(hs.alice)));
+    try std.testing.expectError(error.UnknownUser, world.verify("@carol:example.org", master_key));
+
+    const before = try world.sendText("before");
+    try world.resumeAfter(1, &.{ try world.sync("s2", true, &.{world.eventAt(before)}), try world.sync("s3", false, &.{}) });
+    try world.expectSeen("");
+    try world.verify(hs.bob, master_key);
+    // The backend keeps the trust that it has saved with a room key, so the next key counts.
+    const same_key = try world.sendText("same-key");
+    try world.bob.machine.invalidateGroupSession(room_id);
+    const verified = try world.sendText("verified");
+    try world.resumeAfter(3, &.{try world.sync("s4", true, &.{ world.eventAt(same_key), world.eventAt(verified) })});
+    try world.expectSeen("verified ");
+
+    // Someone else could be behind a new identity.
+    {
+        var bob = try Bob.connect(&world);
+        defer bob.close();
+        var outcome = try world.bob.bootstrapCrossSigning(io, allocator, &bob.http, &bob.session, .{ .reset = true });
+        defer outcome.deinit(allocator);
+        try std.testing.expect(outcome == .uploaded);
+        try world.bob.machine.invalidateGroupSession(room_id);
+    }
+    const replaced = try world.sendText("replaced");
+    // A key that comes before the bot knows of the change is still from the device that the old identity signed.
+    try world.resumeAfter(4, &.{ try withBobChanged(a, try world.sync("s5", false, &.{})), try world.sync("s6", true, &.{world.eventAt(replaced)}), try world.sync("s7", false, &.{}) });
+    try world.expectSeen("verified ");
+    try std.testing.expectError(error.WrongMasterKey, world.verify(hs.bob, master_key));
+}
+
+test "a setup asks for the password only if the homeserver does, and can be repeated after each failure" {
+    var world: World = undefined;
+    try world.start(encrypted_room);
+    defer world.deinit();
+    world.server.password = "synthetic-password";
+    try std.testing.expectError(error.AuthenticationRequired, world.setUp(create_key));
+    try std.testing.expectError(error.AuthenticationRequired, world.setUp(.{ .recovery_key = create_key.recovery_key, .password = "wrong" }));
+    try std.testing.expectEqual(0, world.server.identity_uploads);
+    const setup: bot.IdentitySetup = .{ .recovery_key = create_key.recovery_key, .password = "synthetic-password" };
+    // The answer that gets lost must not leave an identity without its keys.
+    world.server.lose_identity_reply = true;
+    world.refuses_key = true;
+    try std.testing.expectError(error.RecoveryKeyNotSaved, world.setUp(setup));
+    const master_key = try world.masterKey(hs.alice);
+    try std.testing.expect(master_key.len != 0);
+    try std.testing.expectEqual(0, world.server.account_data.count());
+
+    world.refuses_key = false;
+    world.server.fault = .{ .match = "PUT /_matrix/client/v3/user/%40alice%3Aexample.org/account_data/m.secret_storage.default_key", .status = "403 Forbidden" };
+    try std.testing.expectError(error.RequestFailed, world.setUp(setup));
+    world.server.fault = null;
+    try world.setUp(setup);
+    try std.testing.expectEqual(2, world.saved_keys);
+    try std.testing.expectEqualStrings(master_key, try world.masterKey(hs.alice));
+    // The last saved key is the right one.
+    try std.testing.expectEqual(.recovered, (try world.recover(world.recovery_key)).backup);
+}
+
+test "a setup never replaces an identity or a backup of another client" {
+    var world: World = undefined;
+    try world.start(encrypted_room);
+    defer world.deinit();
+    try std.testing.expectError(error.NoRecoveryKey, world.recover((try crypto.backup.RecoveryKey.create(world.arena.allocator())).recovery_key));
+    try world.useOtherClient(crypto.Client.createBackup, crypto.backup.ReplaceOptions{});
+    try std.testing.expectError(error.BackupExists, world.setUp(create_key));
+    try std.testing.expectEqual(0, world.saved_keys);
+    world.server.backup = null;
+    try world.setUp(create_key);
+
+    // Someone resets the identity elsewhere, and the bot still holds the old keys.
+    try world.useOtherClient(crypto.Client.bootstrapCrossSigning, crypto.verification.BootstrapOptions{ .reset = true });
+    const master_key = try world.masterKey(hs.alice);
+    const uploads = world.server.identity_uploads;
+    try std.testing.expectError(error.IdentityExists, world.setUp(.{ .recovery_key = .{ .existing = world.recovery_key } }));
+    try std.testing.expectError(error.IdentityNotRecovered, world.recover(world.recovery_key));
+    try std.testing.expectEqual(uploads, world.server.identity_uploads);
+    try std.testing.expectEqualStrings(master_key, try world.masterKey(hs.alice));
+}
+
+test "after a verified user resets the identity, no policy accepts the room keys of before" {
+    for (std.enums.values(bot.SenderPolicy)) |policy| {
+        var world: World = undefined;
+        try world.start(encrypted_room);
+        defer world.deinit();
+        const a = world.arena.allocator();
+        world.encryption.senders = policy;
+        try world.createBobIdentity(true);
+        try world.setUp(create_key);
+        try world.verify(hs.bob, try world.masterKey(hs.bob));
+        const before = try world.sendText("before");
+        // The bot asks for the devices of a verified user before it accepts them for the first time.
+        try world.resumeAfter(1, &.{ try world.sync("s2", true, &.{world.eventAt(before)}), try world.sync("s3", false, &.{}) });
+        try world.expectSeen("before ");
+
+        // Whoever has the device can go on with the same room key.
+        try world.resetBobIdentity();
+        const same_sync = try world.sendText("same-sync");
+        const later = try world.sendText("later");
+        try world.resumeAfter(3, &.{
+            try withBobChanged(a, try world.sync("s4", true, &.{world.eventAt(same_sync)})),
+            try world.sync("s5", false, &.{world.eventAt(later)}),
+            try world.sync("s6", false, &.{}),
+        });
+        try world.expectSeen("before ");
+        try world.expectWaiting(0);
+    }
+}
+
+test "no policy accepts an unsigned device of a verified user whose identity was replaced" {
+    for (std.enums.values(bot.SenderPolicy)) |policy| {
+        var world: World = undefined;
+        try world.start(encrypted_room);
+        defer world.deinit();
+        const a = world.arena.allocator();
+        world.encryption.senders = policy;
+        try world.createBobIdentity(true);
+        try world.setUp(create_key);
+        try world.verify(hs.bob, try world.masterKey(hs.bob));
+        world.server.fault = .{ .match = "signatures/upload", .status = "400 Bad Request" };
+        try world.resetBobIdentity();
+        world.server.fault = null;
+        const forged = try world.sendText("forged");
+        try world.resumeAfter(1, &.{ try withBobChanged(a, try world.sync("s2", false, &.{})), try world.sync("s3", true, &.{world.eventAt(forged)}), try world.sync("s4", false, &.{}) });
+        try world.expectSeen("");
+        try world.expectWaiting(0);
+    }
+}
+
+test "a strict policy refuses a device that its owner has removed, also with its old room key" {
+    var world: World = undefined;
+    try world.start(encrypted_room);
+    defer world.deinit();
+    world.encryption.senders = .signed_devices;
+    try world.createBobIdentity(true);
+    const before = try world.sendText("before");
+    try world.resumeAfter(1, &.{ try world.sync("s2", true, &.{world.eventAt(before)}), try world.sync("s3", false, &.{}) });
+    const stolen = try world.sendText("stolen");
+    const removed = world.server.device_keys.getPtr(hs.bob).?.fetchRemove(hs.bob_device).?;
+    allocator.free(removed.key);
+    allocator.free(removed.value);
+    try world.resumeAfter(3, &.{ try withBobChanged(world.arena.allocator(), try world.sync("s4", true, &.{world.eventAt(stolen)})), try world.sync("s5", false, &.{}) });
+    try world.expectSeen("before ");
+    try world.expectWaiting(0);
+}
+
+test "an event waits while the homeserver of its sender is unreachable" {
+    var world: World = undefined;
+    const bob_id = "@bob:elsewhere.example";
+    try world.startWith(encrypted_room, bob_id);
+    defer world.deinit();
+    const a = world.arena.allocator();
+    world.encryption.senders = .signed_devices;
+    // Makes the bot ask for the device of bob, which is not signed yet.
+    const unsigned = try world.sendText("unsigned");
+    try world.resumeAfter(1, &.{ try world.sync("s2", true, &.{world.eventAt(unsigned)}), try world.sync("s3", false, &.{}) });
+    try world.createBobIdentity(true);
+    const signed = try world.sendText("signed");
+    world.server.unreachable_server = "elsewhere.example";
+    const news = try std.mem.replaceOwned(u8, a, try withBobChanged(a, try world.sync("s4", true, &.{world.eventAt(signed)})), hs.bob, bob_id);
+    try world.resumeAfter(3, &.{ news, try world.sync("s5", false, &.{}), try world.sync("s6", false, &.{}) });
+    try world.expectSeen("");
+    try world.expectWaiting(1);
+    world.server.unreachable_server = null;
+    // A new run does not wait to ask again.
+    try world.resumeAfter(6, &.{ try world.sync("s7", false, &.{}), try world.sync("s8", false, &.{}) });
+    try world.expectSeen("signed ");
+}
+
+test "a setup finishes if both the answer and the authentication session are lost" {
+    for ([_]@FieldType(hs.ReplayHomeserver, "ended_session"){ .challenge, .unknown }) |answer| {
+        var world: World = undefined;
+        try world.start(encrypted_room);
+        defer world.deinit();
+        world.server.password = "synthetic-password";
+        world.server.lose_identity_reply = true;
+        world.server.ended_session = answer;
+        try world.setUp(.{ .recovery_key = create_key.recovery_key, .password = "synthetic-password" });
+        try std.testing.expectEqual(1, world.saved_keys);
+    }
+}
+
+test "a lost answer to a new backup saves no recovery key, and deleting the empty backup helps" {
+    var world: World = undefined;
+    try world.start(encrypted_room);
+    defer world.deinit();
+    world.server.lose_backup_reply = true;
+    try std.testing.expectError(error.BackupExists, world.setUp(create_key));
+    try std.testing.expectEqual(0, world.saved_keys);
+    world.server.backup = null;
+    try world.setUp(create_key);
+}
+
+test "a recovered device sends no plaintext to a room of the old one, even if the homeserver denies the encryption" {
+    var world: World = undefined;
+    try world.start(encrypted_room);
+    defer world.deinit();
+    try world.setUp(create_key);
+    const old = try world.sendText("old");
+    try world.resumeAfter(1, &.{ try world.sync("s2", true, &.{world.eventAt(old)}), try world.sync("s3", false, &.{}) });
+    try world.replaceDevice();
+    try std.testing.expectEqual(1, (try world.recover(world.recovery_key)).room_keys);
+    action = struct {
+        fn run(ctx: *bot.Context) !void {
+            answerEncryption(&ctx.userData(World).server, false);
+            try std.testing.expectError(error.EncryptedRoom, ctx.reply("secret"));
+        }
+    }.run;
+    try world.run(&.{ plain_room, batch("s2", plain_command) });
+    try world.expectSeen("old plain:!go ");
 }

@@ -80,6 +80,33 @@ pub const ReplayHomeserver = struct {
     has_queried_bob: bool = false,
     /// The body of the last upload.
     upload: std.ArrayList(u8) = .empty,
+    /// The device of `expected_alice_token`.
+    alice_device_id: []const u8 = alice_device,
+    /// The user of the token "tok-bob".
+    bob_id: []const u8 = bob,
+    /// The server name of users whose keys `keys/query` reports as unavailable, with status 200.
+    unreachable_server: ?[]const u8 = null,
+    /// Holds the fields below.
+    arena: std.heap.ArenaAllocator,
+    /// Public cross-signing keys by user, as uploaded.
+    identities: std.json.ObjectMap = .empty,
+    account_data: std.json.ObjectMap = .empty,
+    /// The only backup version, "1".
+    backup: ?std.json.ObjectMap = null,
+    backup_keys: std.json.ObjectMap = .empty,
+    /// Uploads of a new identity need it.
+    password: ?[]const u8 = null,
+    identity_uploads: usize = 0,
+    /// Stores the next identity but answers with an error.
+    lose_identity_reply: bool = false,
+    /// After a lost answer, how the server refuses the authentication session, which it has ended.
+    ended_session: enum { none, challenge, unknown } = .none,
+    /// Stores the next backup version but answers with an error.
+    lose_backup_reply: bool = false,
+    /// Answers requests whose "METHOD target" contains `match`.
+    fault: ?struct { match: []const u8, status: []const u8, body: []const u8 = "{}" } = null,
+    /// Bodies of all requests about identities, backups and account data.
+    account_bodies: std.ArrayList(u8) = .empty,
 
     pub fn start(self: *ReplayHomeserver, io: std.Io, allocator: std.mem.Allocator) !void {
         const addr = try std.Io.net.IpAddress.parseIp4("127.0.0.1", 0);
@@ -87,6 +114,7 @@ pub const ReplayHomeserver = struct {
             .io = io,
             .allocator = allocator,
             .listener = try addr.listen(io, .{ .reuse_address = true }),
+            .arena = .init(allocator),
         };
         errdefer self.listener.deinit(io);
         self.task = try io.concurrent(serve, .{self});
@@ -141,6 +169,8 @@ pub const ReplayHomeserver = struct {
         }
         self.txn_event_ids.deinit(self.allocator);
 
+        self.arena.deinit();
+        self.account_bodies.deinit(self.allocator);
         self.plaintext.deinit(self.allocator);
         self.upload.deinit(self.allocator);
         for (self.room_events.items) |ev| self.allocator.free(ev);
@@ -250,7 +280,7 @@ pub const ReplayHomeserver = struct {
         const sender: []const u8 = if (std.mem.eql(u8, auth_token, self.expected_alice_token))
             alice
         else if (std.mem.eql(u8, auth_token, "tok-bob"))
-            bob
+            self.bob_id
         else {
             return .{
                 .status = "401 Unauthorized",
@@ -258,9 +288,13 @@ pub const ReplayHomeserver = struct {
             };
         };
 
+        if (self.fault) |fault| if (std.mem.find(u8, try std.mem.concat(a, u8, &.{ method, " ", target }), fault.match) != null)
+            return .{ .status = fault.status, .body = try self.allocator.dupe(u8, fault.body) };
+        if (try self.accountReply(a, method, target, sender, body)) |reply| return reply;
+
         if (std.mem.endsWith(u8, target, "/account/whoami")) return .{ .body = try std.json.Stringify.valueAlloc(self.allocator, .{
             .user_id = sender,
-            .device_id = if (std.mem.eql(u8, sender, alice)) alice_device else bob_device,
+            .device_id = if (std.mem.eql(u8, sender, alice)) self.alice_device_id else bob_device,
         }, .{}) };
         if (std.mem.eql(u8, target, "/_matrix/client/v3/createRoom"))
             return .{ .body = try self.allocator.dupe(u8, "{\"room_id\":\"" ++ new_room_id ++ "\"}") };
@@ -309,7 +343,7 @@ pub const ReplayHomeserver = struct {
             }
             var signed_count: usize = 0;
             if (parsed.object.get("one_time_keys")) |ok| {
-                const dev = if (std.mem.eql(u8, sender, alice)) alice_device else bob_device;
+                const dev = if (std.mem.eql(u8, sender, alice)) self.alice_device_id else bob_device;
                 const u_gop = try self.otks.getOrPut(self.allocator, sender);
                 if (!u_gop.found_existing) {
                     u_gop.key_ptr.* = try self.allocator.dupe(u8, sender);
@@ -338,7 +372,7 @@ pub const ReplayHomeserver = struct {
         }
 
         if (std.mem.eql(u8, method, "POST") and std.mem.eql(u8, target, "/_matrix/client/v3/keys/query")) {
-            const has_bob = std.mem.find(u8, body, "\"" ++ bob ++ "\"") != null;
+            const has_bob = std.mem.find(u8, body, try std.fmt.allocPrint(a, "\"{s}\"", .{self.bob_id})) != null;
             if (self.fail_queries > 0 or (self.query_only_bob and self.has_queried_bob and !has_bob)) {
                 self.fail_queries -|= 1;
                 return .{ .status = "400 Bad Request", .body = try self.allocator.dupe(u8, "{}") };
@@ -346,8 +380,13 @@ pub const ReplayHomeserver = struct {
             if (has_bob) self.has_queried_bob = true;
             const parsed = try std.json.parseFromSliceLeaky(std.json.Value, a, body, .{});
             var dk_out: std.json.ObjectMap = .empty;
+            var failures: std.json.ObjectMap = .empty;
             var it = parsed.object.get("device_keys").?.object.iterator();
             while (it.next()) |entry| {
+                if (self.unreachable_server) |name| if (std.mem.endsWith(u8, entry.key_ptr.*, name)) {
+                    try failures.put(a, name, .{ .object = .empty });
+                    continue;
+                };
                 var dev_out: std.json.ObjectMap = .empty;
                 if (self.device_keys.get(entry.key_ptr.*)) |devs| {
                     var dit = devs.iterator();
@@ -358,10 +397,18 @@ pub const ReplayHomeserver = struct {
                 }
                 try dk_out.put(a, entry.key_ptr.*, .{ .object = dev_out });
             }
-            return .{ .body = try std.json.Stringify.valueAlloc(self.allocator, .{
-                .device_keys = std.json.Value{ .object = dk_out },
-                .failures = std.json.Value{ .object = .empty },
-            }, .{}) };
+            var out: std.json.ObjectMap = .empty;
+            try out.put(a, "device_keys", .{ .object = dk_out });
+            try out.put(a, "failures", .{ .object = failures });
+            for ([_][]const u8{ "master_key", "self_signing_key", "user_signing_key" }) |name| {
+                var users: std.json.ObjectMap = .empty;
+                for (dk_out.keys()) |user| {
+                    if (std.mem.eql(u8, name, "user_signing_key") and !std.mem.eql(u8, user, sender)) continue;
+                    if (self.identities.get(user)) |identity| try users.put(a, user, identity.object.get(name).?);
+                }
+                try out.put(a, try std.mem.concat(a, u8, &.{ name, "s" }), .{ .object = users });
+            }
+            return .{ .body = try std.json.Stringify.valueAlloc(self.allocator, std.json.Value{ .object = out }, .{}) };
         }
 
         if (std.mem.eql(u8, method, "POST") and std.mem.eql(u8, target, "/_matrix/client/v3/keys/claim")) {
@@ -503,6 +550,96 @@ pub const ReplayHomeserver = struct {
         }
 
         return error.UnexpectedTarget;
+    }
+
+    /// Cross-signing, account data and one room key backup. Null for other requests.
+    fn accountReply(self: *ReplayHomeserver, a: std.mem.Allocator, method: []const u8, target: []const u8, sender: []const u8, body: []const u8) !?Reply {
+        const prefix = "/_matrix/client/v3/";
+        if (!std.mem.startsWith(u8, target, prefix)) return null;
+        const path = target[prefix.len..];
+        const is_get = std.mem.eql(u8, method, "GET");
+        const keep = self.arena.allocator();
+        const parsed: std.json.Value = if (body.len == 0) .null else try std.json.parseFromSliceLeaky(std.json.Value, keep, body, .{ .allocate = .alloc_always });
+        var answer: std.json.Value = .{ .object = .empty };
+
+        if (std.mem.eql(u8, path, "keys/device_signing/upload")) {
+            const auth = parsed.object.get("auth");
+            const master = try std.json.Stringify.valueAlloc(a, parsed.object.get("master_key").?.object.get("keys").?, .{});
+            const is_known = if (self.identities.get(sender)) |known| std.mem.eql(u8, master, try std.json.Stringify.valueAlloc(a, known.object.get("master_key").?.object.get("keys").?, .{})) else false;
+            // Matrix lets a client repeat the same keys without authentication.
+            if (auth != null and is_known) switch (self.ended_session) {
+                .none => {},
+                .challenge => return .{ .status = "401 Unauthorized", .body = try self.allocator.dupe(u8, "{\"flows\":[{\"stages\":[\"m.login.password\"]}],\"session\":\"uia-2\",\"errcode\":\"M_UNKNOWN\",\"error\":\"synthetic\"}") },
+                .unknown => return .{ .status = "400 Bad Request", .body = try self.allocator.dupe(u8, "{\"errcode\":\"M_UNKNOWN\",\"error\":\"synthetic\"}") },
+            };
+            if (self.password) |password| if (auth != null or !is_known) {
+                const is_right = if (auth) |value| std.mem.eql(u8, value.object.get("password").?.string, password) else false;
+                if (!is_right) return .{ .status = "401 Unauthorized", .body = try self.allocator.dupe(u8, if (auth == null)
+                    "{\"flows\":[{\"stages\":[\"m.login.password\"]}],\"session\":\"uia\"}"
+                else
+                    "{\"flows\":[{\"stages\":[\"m.login.password\"]}],\"session\":\"uia\",\"errcode\":\"M_FORBIDDEN\",\"error\":\"synthetic\"}") };
+            };
+            self.identity_uploads += 1;
+            try self.identities.put(keep, sender, parsed);
+            if (self.lose_identity_reply) {
+                self.lose_identity_reply = false;
+                return .{ .status = "502 Bad Gateway", .body = try self.allocator.dupe(u8, "{}") };
+            }
+        } else if (std.mem.eql(u8, path, "keys/signatures/upload")) {
+            for (parsed.object.keys(), parsed.object.values()) |user, objects| for (objects.object.keys(), objects.object.values()) |name, signed| {
+                if (self.device_keys.getPtr(user)) |devices| if (devices.getPtr(name)) |stored| {
+                    var value = try std.json.parseFromSliceLeaky(std.json.Value, a, stored.*, .{});
+                    try addSignatures(a, &value, signed);
+                    const updated = try std.json.Stringify.valueAlloc(self.allocator, value, .{});
+                    self.allocator.free(stored.*);
+                    stored.* = updated;
+                    continue;
+                };
+                try addSignatures(keep, self.identities.getPtr(user).?.object.getPtr("master_key").?, signed);
+            };
+        } else if (std.mem.startsWith(u8, path, "user/") and std.mem.find(u8, path, "/account_data/") != null) {
+            const name = path[std.mem.findLast(u8, path, "/").? + 1 ..];
+            if (is_get) answer = self.account_data.get(name) orelse return try self.notFound() else {
+                try self.account_data.put(keep, try keep.dupe(u8, name), parsed);
+            }
+        } else if (std.mem.startsWith(u8, path, "room_keys/version")) {
+            if (is_get) {
+                answer = .{ .object = try (self.backup orelse return try self.notFound()).clone(a) };
+                try answer.object.put(a, "count", .{ .integer = 0 });
+                try answer.object.put(a, "etag", .{ .string = "0" });
+            } else self.backup = parsed.object;
+            if (!is_get and self.lose_backup_reply) {
+                self.lose_backup_reply = false;
+                return .{ .status = "502 Bad Gateway", .body = try self.allocator.dupe(u8, "{}") };
+            }
+            try answer.object.put(a, "version", .{ .string = "1" });
+        } else if (std.mem.startsWith(u8, path, "room_keys/keys?version=1")) {
+            if (is_get) try answer.object.put(a, "rooms", .{ .object = self.backup_keys }) else {
+                const rooms = parsed.object.get("rooms").?.object;
+                for (rooms.keys(), rooms.values()) |room, sessions| {
+                    const stored = try self.backup_keys.getOrPutValue(keep, room, sessions);
+                    const from = sessions.object.get("sessions").?.object;
+                    for (from.keys(), from.values()) |id, session| try stored.value_ptr.object.getPtr("sessions").?.object.put(keep, id, session);
+                }
+                try answer.object.put(a, "count", .{ .integer = 1 });
+                try answer.object.put(a, "etag", .{ .string = "1" });
+            }
+        } else return null;
+        try self.account_bodies.appendSlice(self.allocator, body);
+        return .{ .body = try std.json.Stringify.valueAlloc(self.allocator, answer, .{}) };
+    }
+
+    fn notFound(self: *ReplayHomeserver) !Reply {
+        return .{ .status = "404 Not Found", .body = try self.allocator.dupe(u8, "{\"errcode\":\"M_NOT_FOUND\",\"error\":\"synthetic\"}") };
+    }
+
+    fn addSignatures(a: std.mem.Allocator, target: *std.json.Value, source: std.json.Value) !void {
+        const all = try target.object.getOrPutValue(a, "signatures", .{ .object = .empty });
+        const added = source.object.get("signatures").?.object;
+        for (added.keys(), added.values()) |user, signatures| {
+            const ours = try all.value_ptr.object.getOrPutValue(a, user, .{ .object = .empty });
+            for (signatures.object.keys(), signatures.object.values()) |name, signature| try ours.value_ptr.object.put(a, name, signature);
+        }
     }
 
     pub fn buildSyncBatch(

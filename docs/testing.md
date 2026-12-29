@@ -12,7 +12,7 @@ Run `zig build test-bot-commands` for the parser of bot commands.
 
 Run `zig build test-bot-recovery` for [bots with a database](../tests/bot_recovery.zig). It simulates failures between saving, handling and finishing an event with SQLite triggers and restarts on a loopback homeserver. It also covers repeated, refused and rejected invites and interrupted joins across restarts and policy changes, and the values of `Context.data`, schedules and polls across restarts, crashes, damage and failed writes. Tests of times use a fake clock.
 
-Run `zig build test-bot-encryption -Dcrypto=true` for [bots in encrypted rooms](../tests/bot_encryption.zig). A second device encrypts and decrypts with the real backend on a loopback homeserver. The suite takes two to three minutes in Debug, because each start of a bot derives a key from the passphrase.
+Run `zig build test-bot-encryption -Dcrypto=true` for [bots in encrypted rooms](../tests/bot_encryption.zig). A second device encrypts and decrypts with the real backend on a loopback homeserver. The suite takes two to three minutes in Debug, because each start of a bot derives a key from the passphrase. It also covers the identity of a bot: setup, recovery on a new device, failures and the policies for senders.
 
 ## Search, push rules and calls
 

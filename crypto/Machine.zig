@@ -173,6 +173,15 @@ pub const Machine = opaque {
         return out != 0;
     }
 
+    /// Whether the user is tracked and their known devices and identity can be out of date. Unlike `outgoingRequests`,
+    /// this includes a user whose server failed to answer, whom the backend does not ask about again for a while.
+    /// The backend loads all tracked users for each call.
+    pub fn isUserOutdated(self: *Machine, user_id: []const u8) Error!bool {
+        var out: u8 = 0;
+        try c.check(c.matrix_crypto_machine_is_user_outdated(c.handle(self), input(user_id), &out, null));
+        return out != 0;
+    }
+
     pub fn invalidateGroupSession(self: *Machine, room_id: []const u8) Error!void {
         return c.check(c.matrix_crypto_machine_invalidate_group_session(c.handle(self), input(room_id), null));
     }

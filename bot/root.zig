@@ -3,6 +3,7 @@ const std = @import("std");
 const matrix = @import("matrix");
 const command_line = @import("commands.zig");
 const Encryption = @import("Encryption.zig");
+const identity = @import("identity.zig");
 const OpenPoll = @import("OpenPoll.zig");
 const Schedules = @import("Schedules.zig");
 const Values = @import("Values.zig");
@@ -54,7 +55,8 @@ pub const Options = struct {
 /// For `runWithEncryption`. Slices are borrowed until it returns.
 pub const EncryptionOptions = struct {
     /// A directory for the keys of this device, apart from the database. Created if missing. A lost or older copy
-    /// cannot be replaced, and then the bot needs a new device, so keep it as long as the access token.
+    /// cannot be replaced, and then the bot needs a new device, so keep it as long as the access token. The new device
+    /// can take over the identity, see `recoverIdentity`.
     path: []const u8,
     /// Encrypts the directory. Not empty. Never log it or keep it beside the directory.
     passphrase: []const u8,
@@ -68,7 +70,13 @@ pub const EncryptionOptions = struct {
         /// They save the values, polls and votes as readable JSON, as for any other room.
         store_unencrypted,
     },
+    /// Whose encrypted events reach handlers, commands, votes and choices.
+    senders: SenderPolicy = .any_device,
 };
+
+pub const SenderPolicy = Encryption.SenderPolicy;
+pub const IdentitySetup = identity.Setup;
+pub const RecoveredIdentity = identity.Recovered;
 
 pub const InvitePolicy = union(enum) {
     nobody,
@@ -245,6 +253,8 @@ pub const RunError = error{
     OutOfMemory,
 };
 
+pub const IdentityError = RunError || identity.Error;
+
 /// The action may have taken effect after `RequestFailed`, `Canceled` and `OutOfMemory`.
 pub const ActionError = error{
     NotJoined,
@@ -318,8 +328,8 @@ pub const Context = struct {
     /// Null for an invite or a schedule.
     event_id: ?[]const u8,
     event: matrix.Event,
-    /// Whether the event arrived encrypted, by a device of `sender`. That a device belongs to the account is the word
-    /// of the homeserver, because the bot verifies nobody yet. A plaintext event in an encrypted room proves no
+    /// Whether the event arrived encrypted, by a device of `sender` that `EncryptionOptions.senders` accepts. With
+    /// `any_device`, that the device belongs to the account is the word of the homeserver. A plaintext event in an encrypted room proves no
     /// sender: it runs no command and counts as no vote or choice, but still reaches the other handlers.
     was_encrypted: bool = false,
     user_data: ?*anyopaque,
@@ -1147,11 +1157,96 @@ pub fn runWithStore(allocator: std.mem.Allocator, io: std.Io, options: Options, 
 ///
 /// An event whose key comes late, also after a restart, is handled once the key is there, so after newer events.
 /// `Options.max_recovered_age_ms` limits the wait. The bot skips an event if the sender does not own the device that
-/// encrypted it, or if it repeats an earlier message under another ID.
+/// encrypted it, if `EncryptionOptions.senders` refuses the device, or if it repeats an earlier message under another ID.
+///
+/// `setUpIdentity` gives the bot an identity and a key backup. Without it, a lost crypto store loses all room keys.
 ///
 /// Only one bot may use the crypto store at a time. Nothing else may use the device of the access token.
 pub fn runWithEncryption(allocator: std.mem.Allocator, io: std.Io, options: Options, comptime commands: anytype, comptime Store: type, path: []const u8, comptime Crypto: type, encryption: EncryptionOptions) RunError!void {
     return runAny(allocator, io, options, commands, Store, path, Crypto, encryption);
+}
+
+/// Gives the account of the bot a cross-signing identity, signs the device of the bot with it, and backs up the room
+/// keys of the bot on the homeserver. A new device can take over both with `recoverIdentity` and the recovery key.
+///
+/// Call it once, while the bot does not run, with the same `options` and `encryption` as `runWithEncryption`, which then
+/// uses both by itself. Nothing else sets them up. Never replaces an identity, a backup or a recovery key of the account,
+/// and can be repeated, but an error can leave something that only you can remove.
+///
+/// After login checks, retries a failing request up to seven times, respecting server delays. If the process ends during that time,
+/// or the call gives up, the homeserver can have an identity whose keys nobody has: `IdentityExists` with no other
+/// device. Then only a reset from another client of the account helps. See `BackupExists` for the same with the backup.
+pub fn setUpIdentity(allocator: std.mem.Allocator, io: std.Io, options: Options, comptime Crypto: type, encryption: EncryptionOptions, setup: IdentitySetup) IdentityError!void {
+    var opened: OpenAccount(Crypto) = undefined;
+    try opened.open(allocator, io, options, encryption);
+    defer opened.close(allocator);
+    var account = opened.account(allocator, io);
+    return account.setUp(options.user_data, setup);
+}
+
+/// Takes over the identity and the key backup of the account on a new device of the bot, and downloads the room keys. Call
+/// it like `setUpIdentity`. Creates and replaces nothing on the homeserver, and can be repeated.
+///
+/// The room keys go into a store of their own in `EncryptionOptions.path`. The bot decrypts nothing with them, so nobody can
+/// make it run again what its earlier device has answered. They let the bot know that a room is encrypted.
+pub fn recoverIdentity(allocator: std.mem.Allocator, io: std.Io, options: Options, comptime Crypto: type, encryption: EncryptionOptions, recovery_key: []const u8) IdentityError!RecoveredIdentity {
+    var opened: OpenAccount(Crypto) = undefined;
+    try opened.open(allocator, io, options, encryption);
+    defer opened.close(allocator);
+    var account = opened.account(allocator, io);
+    const history = try openMachine(Crypto, opened.session.user_id, opened.session.device_id, opened.history_path, encryption.passphrase);
+    defer history.deinit() catch |err| log.warn("the store of restored keys did not close: {t}", .{err});
+    return account.recover(history, recovery_key);
+}
+
+/// Signs the identity of a user, for `SenderPolicy.verified_users`. Call it like `setUpIdentity`, which must come first.
+/// A recovered device recognizes the user if the homeserver returns the signed identity. Verify important users again after recovery.
+///
+/// `master_key` is the public master key of the user, in unpadded base64. Get it from the user in another way than
+/// through the homeserver, which could otherwise pass its own.
+pub fn verifyUser(allocator: std.mem.Allocator, io: std.Io, options: Options, comptime Crypto: type, encryption: EncryptionOptions, user_id: []const u8, master_key: []const u8) IdentityError!void {
+    var opened: OpenAccount(Crypto) = undefined;
+    try opened.open(allocator, io, options, encryption);
+    defer opened.close(allocator);
+    var account = opened.account(allocator, io);
+    return account.verifyUser(user_id, master_key);
+}
+
+/// The crypto store of the bot without its database.
+fn OpenAccount(comptime Crypto: type) type {
+    return struct {
+        http: matrix.HttpClient,
+        session: matrix.auth.Session,
+        machine: *Crypto.Machine,
+        client: Crypto.Client,
+        history_path: []const u8,
+
+        /// The fields refer to each other, so `self` must not move.
+        fn open(self: *@This(), allocator: std.mem.Allocator, io: std.Io, options: Options, encryption: EncryptionOptions) RunError!void {
+            self.http = .init(allocator, io);
+            errdefer self.http.deinit();
+            var who = try identify(&self.http, allocator, options);
+            defer who.deinit(allocator);
+            self.session = try openSession(allocator, options, who);
+            errdefer self.session.deinit(allocator);
+            self.history_path = try historyPath(allocator, encryption);
+            errdefer allocator.free(self.history_path);
+            self.machine = try openMachine(Crypto, who.user_id, who.device_id, encryption.path, encryption.passphrase);
+            self.client = .init(allocator, self.machine);
+        }
+
+        fn close(self: *@This(), allocator: std.mem.Allocator) void {
+            self.client.deinit();
+            self.machine.deinit() catch |err| log.warn("the crypto store did not close: {t}", .{err});
+            allocator.free(self.history_path);
+            self.session.deinit(allocator);
+            self.http.deinit();
+        }
+
+        fn account(self: *@This(), allocator: std.mem.Allocator, io: std.Io) identity.Account(Crypto, waitAfter) {
+            return .{ .allocator = allocator, .io = io, .http = &self.http, .session = &self.session, .client = &self.client };
+        }
+    };
 }
 
 /// Keeps everything in memory if `Store` is `void`. `Crypto` needs a `Store`, or is `void`.
@@ -1166,16 +1261,7 @@ fn runAny(allocator: std.mem.Allocator, io: std.Io, options: Options, comptime c
     defer http.deinit();
     var who = try identify(&http, allocator, options);
     defer who.deinit(allocator);
-    var session = matrix.auth.Session.init(allocator, .{
-        .base_url = options.base_url,
-        .scheme_policy = options.scheme_policy,
-        .user_id = who.user_id,
-        .device_id = who.device_id,
-        .access_token = options.access_token,
-    }) catch |err| switch (err) {
-        error.InvalidUserId, error.InvalidDeviceId, error.InvalidRefreshToken => unreachable, // `whoami` checked them.
-        else => |e| return e,
-    };
+    var session = try openSession(allocator, options, who);
     defer session.deinit(allocator);
     var client = matrix.SyncClient.init(allocator, &http, &session);
     defer client.deinit();
@@ -1184,12 +1270,16 @@ fn runAny(allocator: std.mem.Allocator, io: std.Io, options: Options, comptime c
 
     var db: Store = if (durable) Store.open(io, allocator, path, .{ .user_id = who.user_id, .device_id = who.device_id orelse "" }) catch |err| return storageError(err);
     defer if (durable) db.close();
-    const machine = if (encrypts) try openMachine(Crypto, who, encryption.?) else {};
+    const machine = if (encrypts) try openMachine(Crypto, who.user_id, who.device_id, encryption.?.path, encryption.?.passphrase) else {};
     defer if (encrypts) machine.deinit() catch |err| log.warn("the crypto store did not close: {t}", .{err});
+    const history: if (encrypts) ?*Crypto.Machine else void = if (encrypts) try openHistory(Crypto, allocator, io, who, encryption.?) else {};
+    defer if (encrypts) if (history) |old| old.deinit() catch |err| log.warn("the store of restored keys did not close: {t}", .{err});
     var crypto = if (encrypts) Crypto.Client.init(allocator, machine) else {};
     defer if (encrypts) crypto.deinit();
     if (encrypts) {
-        bot.encryption = .init(Crypto, &crypto);
+        bot.encryption = .init(Crypto, &crypto, history, encryption.?.senders);
+        if (encryption.?.senders == .verified_users and !(machine.crossSigningStatus() catch |err| return Encryption.failed(err)).has_user_signing)
+            log.warn("the bot has no identity, so it refuses the encrypted events of all users", .{});
         bot.refuses_decrypted = encryption.?.decrypted_data == .refuse;
     }
     if (durable) {
@@ -1256,13 +1346,42 @@ fn runAny(allocator: std.mem.Allocator, io: std.Io, options: Options, comptime c
     }
 }
 
+fn openSession(allocator: std.mem.Allocator, options: Options, who: matrix.auth.Whoami) RunError!matrix.auth.Session {
+    return matrix.auth.Session.init(allocator, .{
+        .base_url = options.base_url,
+        .scheme_policy = options.scheme_policy,
+        .user_id = who.user_id,
+        .device_id = who.device_id,
+        .access_token = options.access_token,
+    }) catch |err| switch (err) {
+        error.InvalidUserId, error.InvalidDeviceId, error.InvalidRefreshToken => unreachable, // `whoami` checked them.
+        else => |e| return e,
+    };
+}
+
 /// The backend refuses a store of another account or device.
-fn openMachine(comptime Crypto: type, who: matrix.auth.Whoami, options: EncryptionOptions) RunError!*Crypto.Machine {
-    const device_id = who.device_id orelse {
+fn openMachine(comptime Crypto: type, user_id: []const u8, maybe_device_id: ?[]const u8, path: []const u8, passphrase: []const u8) RunError!*Crypto.Machine {
+    const device_id = maybe_device_id orelse {
         log.warn("the access token has no device, which encryption needs", .{});
         return error.EncryptionFailed;
     };
-    return Crypto.Machine.openSqlite(options.path, options.passphrase, who.user_id, device_id) catch |err| Encryption.failed(err);
+    return Crypto.Machine.openSqlite(path, passphrase, user_id, device_id) catch |err| Encryption.failed(err);
+}
+
+fn historyPath(allocator: std.mem.Allocator, options: EncryptionOptions) error{OutOfMemory}![]u8 {
+    return std.fs.path.join(allocator, &.{ options.path, "restored" });
+}
+
+/// The store that `recoverIdentity` made, if any.
+fn openHistory(comptime Crypto: type, allocator: std.mem.Allocator, io: std.Io, who: matrix.auth.Whoami, options: EncryptionOptions) RunError!?*Crypto.Machine {
+    const path = try historyPath(allocator, options);
+    defer allocator.free(path);
+    std.Io.Dir.cwd().access(io, path, .{}) catch |err| return switch (err) {
+        error.FileNotFound => null,
+        error.Canceled => error.Canceled,
+        else => Encryption.failed(err),
+    };
+    return try openMachine(Crypto, who.user_id, who.device_id, path, options.passphrase);
 }
 
 /// Saves the keys of a sync before its checkpoint, and then sends what the backend asks for.
