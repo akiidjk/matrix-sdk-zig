@@ -32,7 +32,7 @@
 | Module | What it does | Enable with |
 | --- | --- | --- |
 | `matrix` | Login, sync, rooms, messages, media, threads, Spaces, search, push rules, call signaling | Always on |
-| `matrix_bot` | Bots with typed commands, permissions, rooms, polls, schedules and stored data. [Experimental](docs/bots.md), newer than v1.4.0 | Import it. Restarts need `matrix_sqlite`, encrypted rooms also `matrix_crypto` |
+| `matrix_bot` | Bots with typed commands, permissions, rooms, polls, schedules and stored data. [Experimental](docs/bots.md) | Import it. Restarts need `matrix_sqlite`, encrypted rooms also `matrix_crypto` |
 | `matrix_sqlite` | Saves an account and its outbox, and resumes them after a restart | `.sqlite = true` |
 | `matrix_crypto` | End-to-end encryption, device verification, key backup | `.crypto = true` and [rustup](https://rustup.rs) |
 
@@ -41,7 +41,7 @@
 Add the SDK to a project that uses Zig 0.17:
 
 ```sh
-zig fetch --save https://github.com/akiidjk/matrix-sdk-zig/archive/refs/tags/v1.4.0.tar.gz
+zig fetch --save https://github.com/akiidjk/matrix-sdk-zig/archive/refs/tags/v1.5.0.tar.gz
 ```
 
 Import it in `build.zig`:

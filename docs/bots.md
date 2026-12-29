@@ -15,11 +15,9 @@ You need Zig 0.17, an account for the bot on any homeserver, and your own accoun
 ```sh
 mkdir my_bot && cd my_bot
 zig init --minimal
-zig fetch --save "git+https://github.com/akiidjk/matrix-sdk-zig#97c685db5096917af49d633500bdd616caad09f5"
+zig fetch --save https://github.com/akiidjk/matrix-sdk-zig/archive/refs/tags/v1.5.0.tar.gz
 mkdir src
 ```
-
-`matrix_bot` is newer than v1.4.0, so this guide pins the unreleased SDK revision used by the examples.
 
 Replace `build.zig`:
 
