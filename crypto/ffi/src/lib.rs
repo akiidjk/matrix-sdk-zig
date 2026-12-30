@@ -1099,4 +1099,176 @@ mod tests {
 
         assert_eq!(unsafe { matrix_crypto_machine_free(machine) }, Code::Ok);
     }
+
+    struct Store(std::path::PathBuf);
+
+    impl Store {
+        fn new(name: &str) -> Self {
+            let path =
+                std::env::temp_dir().join(format!("matrix-ffi-{name}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&path);
+            Self(path)
+        }
+
+        fn open(&self) -> *mut Machine {
+            let mut machine = ptr::null_mut();
+            let none = Input {
+                ptr: ptr::null(),
+                len: 0,
+            };
+            let code = unsafe {
+                matrix_crypto_machine_open_sqlite(
+                    input(self.0.to_str().unwrap().as_bytes()),
+                    none,
+                    input(b"@me:example.org"),
+                    input(b"DEVICE"),
+                    &mut machine,
+                    ptr::null_mut(),
+                )
+            };
+            assert_eq!(code, Code::Ok);
+            machine
+        }
+
+        fn execute(&self, sql: &'static str) {
+            let runtime = Builder::new_current_thread().build().unwrap();
+            runtime.block_on(async {
+                let pool = matrix_sdk_sqlite::SqliteStoreConfig::new(&self.0)
+                    .build_pool_of_connections("matrix-sdk-crypto.sqlite3")
+                    .unwrap();
+                let connection = pool.get().await.unwrap();
+                connection
+                    .interact(move |connection| connection.execute_batch(sql))
+                    .await
+                    .unwrap()
+                    .unwrap();
+            });
+        }
+    }
+
+    impl Drop for Store {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn track(machine: *mut Machine, users: &[&str]) -> Code {
+        let users = serde_json::to_vec(users).unwrap();
+        unsafe {
+            matrix_crypto_machine_update_tracked_users(machine, input(&users), ptr::null_mut())
+        }
+    }
+
+    /// The saved users and whether their devices are outdated, without the own user.
+    fn tracked(machine: *mut Machine) -> Vec<(String, bool)> {
+        let machine = unsafe { &*machine };
+        let users = machine
+            .runtime
+            .block_on(machine.olm.store().load_tracked_users())
+            .unwrap();
+        let mut users: Vec<_> = users
+            .into_iter()
+            .map(|user| (user.user_id.to_string(), user.dirty))
+            .filter(|(user, _)| user != "@me:example.org")
+            .collect();
+        users.sort();
+        users
+    }
+
+    fn close(machine: *mut Machine) {
+        assert_eq!(unsafe { matrix_crypto_machine_free(machine) }, Code::Ok);
+    }
+
+    #[test]
+    fn tracked_users_are_saved_together_or_not_at_all() {
+        let store = Store::new("tracked-atomic");
+        let machine = store.open();
+        assert_eq!(track(machine, &["@a:example.org"]), Code::Ok);
+        store.execute(
+            "CREATE TRIGGER fail BEFORE INSERT ON tracked_user
+             WHEN NEW.user_id = CAST('@c:example.org' AS BLOB)
+             BEGIN SELECT RAISE(ABORT, 'synthetic'); END;",
+        );
+        let users = ["@b:example.org", "@c:example.org", "@d:example.org"];
+        assert_eq!(track(machine, &users), Code::Store);
+        close(machine);
+
+        let machine = store.open();
+        assert_eq!(tracked(machine), [("@a:example.org".to_owned(), true)]);
+        store.execute("DROP TRIGGER fail");
+        assert_eq!(track(machine, &users), Code::Ok);
+        close(machine);
+
+        let machine = store.open();
+        assert_eq!(tracked(machine).len(), 4);
+        close(machine);
+    }
+
+    #[test]
+    fn tracked_users_survive_reopening_and_updates() {
+        let store = Store::new("tracked-update");
+        let machine = store.open();
+        let users: Vec<String> = (0..600).map(|i| format!("@u{i:03}:example.org")).collect();
+        let names: Vec<&str> = users.iter().map(String::as_str).collect();
+        let all =
+            |dirty| -> Vec<(String, bool)> { users.iter().map(|u| (u.clone(), dirty)).collect() };
+
+        assert_eq!(track(machine, &[]), Code::Ok);
+        assert_eq!(tracked(machine), []);
+        assert_eq!(track(machine, &names), Code::Ok);
+        assert_eq!(track(machine, &names), Code::Ok);
+        close(machine);
+        let machine = store.open();
+        assert_eq!(tracked(machine), all(true));
+
+        // The answers to `/keys/query` mark all users as up to date.
+        let olm = unsafe { &*machine };
+        for request in olm.runtime.block_on(olm.olm.outgoing_requests()).unwrap() {
+            if let matrix_sdk_crypto::types::requests::AnyOutgoingRequest::KeysQuery(query) =
+                request.request()
+            {
+                let answer = serde_json::json!({ "device_keys": query.device_keys });
+                assert_eq!(
+                    unsafe {
+                        matrix_crypto_machine_mark_request_as_sent(
+                            machine,
+                            input(request.request_id().as_str().as_bytes()),
+                            2, // keys_query
+                            input(answer.to_string().replace("[]", "{}").as_bytes()),
+                            ptr::null_mut(),
+                        )
+                    },
+                    Code::Ok
+                );
+            }
+        }
+        close(machine);
+        let machine = store.open();
+        assert_eq!(tracked(machine), all(false));
+
+        // A sync marks one of them as changed.
+        let mut out = Bytes::EMPTY;
+        assert_eq!(
+            unsafe {
+                matrix_crypto_machine_receive_sync_changes(
+                    machine,
+                    input(b"[]"),
+                    input(br#"["@u007:example.org"]"#),
+                    input(b"[]"),
+                    input(b"{}"),
+                    input(b"[]"),
+                    &mut out,
+                    ptr::null_mut(),
+                )
+            },
+            Code::Ok
+        );
+        assert_eq!(unsafe { matrix_crypto_bytes_free(&mut out) }, Code::Ok);
+        close(machine);
+        let machine = store.open();
+        let mut expected = all(false);
+        expected[7].1 = true;
+        assert_eq!(tracked(machine), expected);
+        close(machine);
+    }
 }

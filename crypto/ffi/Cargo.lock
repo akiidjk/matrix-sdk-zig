@@ -1122,8 +1122,6 @@ dependencies = [
 [[package]]
 name = "matrix-sdk-sqlite"
 version = "0.20.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e81a34018055086a255e208ed861d0421ae9136685ecc1912fabcef33caaed4a"
 dependencies = [
  "as_variant",
  "async-trait",

@@ -350,6 +350,8 @@ fn addCrypto(
         "crypto/ffi/src/lib.rs",
         "crypto/ffi/src/requests.rs",
         "crypto/ffi/src/verification.rs",
+        "crypto/ffi/vendor/matrix-sdk-sqlite/Cargo.toml",
+        "crypto/ffi/vendor/matrix-sdk-sqlite/src/crypto_store.rs",
     }) |path| cargo.addFileInput(b.path(path));
 
     const matrix_crypto = b.addModule("matrix_crypto", .{

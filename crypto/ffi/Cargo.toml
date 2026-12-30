@@ -22,3 +22,7 @@ zeroize = "1"
 
 [profile.dev]
 debug = 0
+
+# Saves tracked users in one transaction. See vendor/README.md.
+[patch.crates-io]
+matrix-sdk-sqlite = { path = "vendor/matrix-sdk-sqlite" }

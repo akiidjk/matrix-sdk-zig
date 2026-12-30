@@ -1,0 +1,43 @@
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -250,6 +250,7 @@
+ unused_async = "warn"
+ 
+ [lints.rust]
++dead_code = "allow" # Changed by matrix-sdk-zig: Cargo reports the lints of a local copy.
+ rust_2018_idioms = "warn"
+ semicolon_in_expressions_from_macros = "warn"
+ trivial_casts = "warn"
+--- a/src/crypto_store.rs
++++ b/src/crypto_store.rs
+@@ -997,20 +997,20 @@
+     }
+ 
+     async fn add_tracked_users(&self, users: Vec<(Key, Vec<u8>)>) -> Result<()> {
+-        Ok(self
+-            .prepare(
++        // Changed by matrix-sdk-zig: one transaction, not one commit and flush per user.
++        self.with_immediate_transaction(|txn| {
++            let mut stmt = txn.prepare(
+                 "INSERT INTO tracked_user (user_id, data) \
+                  VALUES (?1, ?2) \
+                  ON CONFLICT (user_id) DO UPDATE SET data = ?2",
+-                |mut stmt| {
+-                    for (user_id, data) in users {
+-                        stmt.execute((user_id, data))?;
+-                    }
++            )?;
++            for (user_id, data) in users {
++                stmt.execute((user_id, data))?;
++            }
+ 
+-                    Ok(())
+-                },
+-            )
+-            .await?)
++            Ok(())
++        })
++        .await
+     }
+ 
+     async fn get_outgoing_secret_request(
