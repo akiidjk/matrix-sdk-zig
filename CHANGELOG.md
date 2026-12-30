@@ -6,6 +6,10 @@ Fixes:
 
 - `matrix_sqlite.Store.open` no longer waits for a `save` on another connection. It takes the write lock only to create or upgrade the database, or to set its account. Before, it waited for the whole save and failed with `Busy` after 5 seconds.
 
+Changes:
+
+- Encrypt and decrypt attachments many AES blocks at a time. This is much faster on builds without hardware AES, such as `-Dcpu=baseline`.
+
 ## [v1.5.0] - 2026-12-29
 
 Additions:

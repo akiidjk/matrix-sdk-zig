@@ -40,10 +40,15 @@ pub const EncryptAllocError = std.mem.Allocator.Error || std.Io.RandomSecureErro
 /// Supports arbitrary chunk sizes and in-place transformation (`dst.ptr == src.ptr`).
 /// Call `deinit` to wipe round keys, nonce prefix and buffered keystream bytes.
 pub const Aes256Ctr = struct {
+    // Software AES spends as much on one block as on a whole batch, so unused keystream is kept for the next call.
+    const batch_blocks = Aes256.block.parallel.optimal_parallel_blocks;
+    const batch_length = batch_blocks * block_length;
+
     ctx: Aes256EncCtx,
     nonce_prefix: [nonce_prefix_length]u8,
+    /// Counter of the first block after `keystream`.
     counter: u64,
-    keystream: [block_length]u8,
+    keystream: [batch_length]u8,
     keystream_pos: usize,
 
     pub fn init(key: [key_length]u8, iv: [iv_length]u8) Aes256Ctr {
@@ -52,7 +57,7 @@ pub const Aes256Ctr = struct {
             .nonce_prefix = iv[0..nonce_prefix_length].*,
             .counter = std.mem.readInt(u64, iv[nonce_prefix_length..iv_length], .big),
             .keystream = @splat(0),
-            .keystream_pos = block_length,
+            .keystream_pos = batch_length,
         };
     }
 
@@ -61,7 +66,7 @@ pub const Aes256Ctr = struct {
         std.crypto.secureZero(u8, &self.keystream);
         std.crypto.secureZero(u8, &self.nonce_prefix);
         self.counter = 0;
-        self.keystream_pos = block_length;
+        self.keystream_pos = batch_length;
     }
 
     /// Redacts cipher state and round keys. `{any}` bypasses this.
@@ -72,47 +77,30 @@ pub const Aes256Ctr = struct {
     pub fn applyKeystream(self: *Aes256Ctr, dst: []u8, src: []const u8) void {
         std.debug.assert(dst.len == src.len);
         var i: usize = 0;
-
-        if (self.keystream_pos < block_length) {
-            const avail = block_length - self.keystream_pos;
-            const take = @min(avail, src.len);
-            for (dst[0..take], src[0..take], self.keystream[self.keystream_pos..][0..take]) |*d, s, k| {
+        while (i < src.len) {
+            if (self.keystream_pos == batch_length) self.refill();
+            const take = @min(batch_length - self.keystream_pos, src.len - i);
+            for (dst[i..][0..take], src[i..][0..take], self.keystream[self.keystream_pos..][0..take]) |*d, s, k| {
                 d.* = s ^ k;
             }
             self.keystream_pos += take;
             i += take;
         }
+        if (self.keystream_pos == batch_length) std.crypto.secureZero(u8, &self.keystream);
+    }
 
-        if (i + block_length <= src.len) {
-            var ctr_block: [block_length]u8 = undefined;
-            var block: [block_length]u8 = undefined;
-            ctr_block[0..nonce_prefix_length].* = self.nonce_prefix;
-            while (i + block_length <= src.len) : (i += block_length) {
-                std.mem.writeInt(u64, ctr_block[nonce_prefix_length..iv_length], self.counter, .big);
-                self.counter +%= 1;
-                self.ctx.encrypt(&block, &ctr_block);
-                for (dst[i..][0..block_length], src[i..][0..block_length], block) |*d, s, k| {
-                    d.* = s ^ k;
-                }
-            }
-            std.crypto.secureZero(u8, &block);
-            std.crypto.secureZero(u8, &ctr_block);
+    // Inlined, its stack frame slows down calls of a few bytes.
+    noinline fn refill(self: *Aes256Ctr) void {
+        var counters: [batch_length]u8 = undefined;
+        defer std.crypto.secureZero(u8, &counters);
+        for (0..batch_blocks) |j| {
+            const block = counters[j * block_length ..][0..block_length];
+            block[0..nonce_prefix_length].* = self.nonce_prefix;
+            std.mem.writeInt(u64, block[nonce_prefix_length..], self.counter +% j, .big);
         }
-
-        if (i < src.len) {
-            var ctr_block: [block_length]u8 = undefined;
-            ctr_block[0..nonce_prefix_length].* = self.nonce_prefix;
-            std.mem.writeInt(u64, ctr_block[nonce_prefix_length..iv_length], self.counter, .big);
-            self.counter +%= 1;
-            self.ctx.encrypt(&self.keystream, &ctr_block);
-            std.crypto.secureZero(u8, &ctr_block);
-
-            const rem = src.len - i;
-            for (dst[i..][0..rem], src[i..][0..rem], self.keystream[0..rem]) |*d, s, k| {
-                d.* = s ^ k;
-            }
-            self.keystream_pos = rem;
-        }
+        self.ctx.encryptWide(batch_blocks, &self.keystream, &counters);
+        self.counter +%= batch_blocks;
+        self.keystream_pos = 0;
     }
 };
 

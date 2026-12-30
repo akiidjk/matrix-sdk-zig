@@ -327,6 +327,60 @@ test "NIST SP 800-38A F.5.5 AES-256-CTR KAT vector and 64-bit counter wrap" {
     try std.testing.expectEqualSlices(u8, &expected_blocks, &stream_out);
 }
 
+/// Encrypts one block at a time, as the reference for the batched cipher.
+fn referenceCtr(key: [32]u8, iv: [16]u8, dst: []u8, src: []const u8) void {
+    const enc = Aes256.initEnc(key);
+    var ctr_block = iv;
+    var counter = std.mem.readInt(u64, iv[8..16], .big);
+    var i: usize = 0;
+    while (i < src.len) : (i += 16) {
+        std.mem.writeInt(u64, ctr_block[8..16], counter, .big);
+        counter +%= 1;
+        var block: [16]u8 = undefined;
+        enc.encrypt(&block, &ctr_block);
+        const len = @min(16, src.len - i);
+        for (dst[i..][0..len], src[i..][0..len], block[0..len]) |*d, s, k| d.* = s ^ k;
+    }
+}
+
+test "Aes256Ctr matches a one-block reference for any length, split, alignment and counter" {
+    var prng: std.Random.DefaultPrng = .init(0x10e4);
+    const random = prng.random();
+    var src_buf: [1200]u8 = undefined;
+    var expected_buf: [1200]u8 = undefined;
+    var out_buf: [1200]u8 = undefined;
+    for (0..400) |round| {
+        var key: [32]u8 = undefined;
+        var iv: [16]u8 = undefined;
+        random.bytes(&key);
+        random.bytes(&iv);
+        random.bytes(&src_buf);
+        // Three of four rounds wrap the counter within the first 40 blocks, one of them with a prefix that a
+        // carry would also wrap.
+        if (round % 4 != 0) std.mem.writeInt(u64, iv[8..16], 0 -% random.uintLessThan(u64, 40), .big);
+        if (round % 4 == 1) @memset(iv[0..8], 0xff);
+
+        const len = random.uintAtMost(usize, 1100);
+        const src = src_buf[random.uintLessThan(usize, 64)..][0..len];
+        const expected = expected_buf[0..len];
+        referenceCtr(key, iv, expected, src);
+
+        const in_place = round % 3 == 0;
+        const out = if (in_place) src else out_buf[random.uintLessThan(usize, 64)..][0..len];
+        const max_chunk = ([_]usize{ 1, 17, 100, 300, 1100 })[round % 5];
+        var cipher = em.Aes256Ctr.init(key, iv);
+        defer cipher.deinit();
+        var pos: usize = 0;
+        while (pos < len) {
+            // Zero-length calls must not consume keystream.
+            const n = @min(random.uintAtMost(usize, max_chunk), len - pos);
+            cipher.applyKeystream(out[pos..][0..n], src[pos..][0..n]);
+            pos += n;
+        }
+        try std.testing.expectEqualSlices(u8, expected, out);
+    }
+}
+
 test "streaming encrypt/decrypt and EncryptingReader across sizes and odd chunk boundaries" {
     const sizes = [_]usize{ 0, 1, 15, 16, 17, 4096, 100 * 1024 };
     const chunk_sizes = [_]usize{ 7, 13, 31 };
