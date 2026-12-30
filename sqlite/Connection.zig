@@ -43,6 +43,11 @@ pub fn setBusyTimeout(self: Connection, ms: u31) void {
     _ = c.sqlite3_busy_timeout(self.db, ms);
 }
 
+/// SQLite opens a file read-only when it has no permission to write it.
+pub fn isReadOnly(self: Connection) bool {
+    return c.sqlite3_db_readonly(self.db, "main") == 1;
+}
+
 /// Runs all statements in `sql` and discards their rows.
 pub fn exec(self: Connection, sql: []const u8) Error!void {
     var rest = sql;

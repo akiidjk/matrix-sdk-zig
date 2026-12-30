@@ -215,18 +215,21 @@ pub fn open(io: std.Io, allocator: std.mem.Allocator, path: []const u8, account:
     var connection = try Connection.open(path_z, .{ .create = false });
     errdefer connection.close();
     connection.setBusyTimeout(busy_timeout_ms);
-    {
+    const version = blk: {
         // One read transaction, so another process that creates the tables cannot change the answer halfway.
         try connection.exec("BEGIN");
         defer connection.rollback();
-        try checkVersion(connection, migrations.len);
-    }
+        break :blk try checkVersion(connection, migrations.len);
+    };
     // These keep a commit across power loss. The next sync request deletes messages on the server,
     // so losing a commit would lose them. Without `fullfsync`, macOS leaves it in the cache of the drive.
     try connection.exec("PRAGMA synchronous = FULL; PRAGMA fullfsync = ON");
     try enableWal(io, connection);
     try connection.exec("PRAGMA foreign_keys = ON; PRAGMA trusted_schema = OFF");
-    try migrate(connection, &migrations);
+    // Another connection can hold the write lock for seconds during `save`, so take it only to write.
+    // Without it, nothing else here reports a file that cannot be written.
+    if (connection.isReadOnly()) return error.ReadOnly;
+    if (version < migrations.len) try migrate(connection, &migrations);
     try bindAccount(connection, account);
     return .{ .connection = connection };
 }
@@ -277,8 +280,8 @@ fn enableWal(io: std.Io, connection: Connection) OpenError!void {
     return error.Busy;
 }
 
-/// Rejects foreign and newer files before anything is written.
-fn checkVersion(connection: Connection, supported: usize) OpenError!void {
+/// Returns the version. Rejects foreign and newer files before anything is written.
+fn checkVersion(connection: Connection, supported: usize) OpenError!usize {
     const id = try queryInt(connection, "PRAGMA application_id");
     const version = try queryInt(connection, "PRAGMA user_version");
     if (id != application_id) {
@@ -286,6 +289,7 @@ fn checkVersion(connection: Connection, supported: usize) OpenError!void {
         if (!empty) return error.UnknownDatabase;
     }
     if (version < 0 or version > supported) return error.NewerVersion;
+    return @intCast(version);
 }
 
 /// Commits each migration on its own, so an interrupted upgrade continues from the last one.
@@ -294,8 +298,7 @@ fn migrate(connection: Connection, steps: []const []const u8) OpenError!void {
         try connection.exec("BEGIN IMMEDIATE");
         errdefer connection.rollback();
         // Read again under the lock, because another process can be migrating.
-        try checkVersion(connection, steps.len);
-        const version: usize = @intCast(try queryInt(connection, "PRAGMA user_version"));
+        const version = try checkVersion(connection, steps.len);
         if (version == steps.len) return connection.exec("COMMIT");
         try connection.exec(steps[version]);
         var buf: [96]u8 = undefined;
@@ -304,16 +307,24 @@ fn migrate(connection: Connection, steps: []const []const u8) OpenError!void {
 }
 
 fn bindAccount(connection: Connection, account: Account) OpenError!void {
+    if (try isBound(connection, account)) return;
     {
+        // Another process can bind the file first.
         var insert = try connection.prepare("INSERT INTO account (id, user_id, device_id) VALUES (1, ?, ?) ON CONFLICT DO NOTHING");
         defer insert.deinit();
         try insert.run(&.{ .{ .blob = account.user_id }, .{ .blob = account.device_id } });
     }
+    if (!try isBound(connection, account)) return error.Corrupt;
+}
+
+/// Returns false when the file has no account yet.
+fn isBound(connection: Connection, account: Account) OpenError!bool {
     var select = try connection.prepare("SELECT user_id, device_id FROM account");
     defer select.deinit();
-    if (!try select.step()) return error.Corrupt;
+    if (!try select.step()) return false;
     if (!std.mem.eql(u8, try select.blob(0), account.user_id) or !std.mem.eql(u8, try select.blob(1), account.device_id))
         return error.WrongAccount;
+    return true;
 }
 
 fn queryInt(connection: Connection, sql: []const u8) Connection.Error!i64 {
@@ -1311,6 +1322,43 @@ test "each migration is atomic and continues after a failure" {
     // Existing data survives, and an older SDK refuses the file.
     try std.testing.expectEqual(1, try queryInt(connection, "SELECT count(*) FROM account WHERE extra IS NULL"));
     try std.testing.expectError(error.NewerVersion, migrate(connection, &migrations));
+}
+
+test "stores can finish an interrupted upgrade at the same time" {
+    const io = std.testing.io;
+    // Every state that a crash can leave, up to a complete schema without an account.
+    for (0..migrations.len + 1) |version| for (0..3) |_| {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        var buf: [128]u8 = undefined;
+        const path = try std.fmt.bufPrintSentinel(&buf, ".zig-cache/tmp/{s}/sync.db", .{tmp.sub_path}, 0);
+        {
+            var connection = try Connection.open(path, .{});
+            defer connection.close();
+            try migrate(connection, migrations[0..version]);
+        }
+        var results: [4]?anyerror = @splat(null);
+        var threads: [results.len]std.Thread = undefined;
+        for (&threads, &results, 0..) |*thread, *result, i| thread.* = try std.Thread.spawn(.{}, struct {
+            fn run(db_path: []const u8, device_id: []const u8, failure: *?anyerror) void {
+                var db = Store.open(io, std.heap.page_allocator, db_path, .{ .user_id = "@a:x", .device_id = device_id }) catch |err| {
+                    failure.* = err;
+                    return;
+                };
+                db.close();
+            }
+        }.run, .{ path, if (i == 0) "OTHER" else "D", result });
+        for (threads) |thread| thread.join();
+        // Only one account gets the file.
+        const other_won = results[0] == null;
+        if (!other_won) try std.testing.expectEqual(error.WrongAccount, results[0].?);
+        for (results[1..]) |result| try std.testing.expectEqual(@as(?anyerror, if (other_won) error.WrongAccount else null), result);
+
+        var connection = try Connection.open(path, .{});
+        defer connection.close();
+        try std.testing.expectEqual(@as(i64, migrations.len), try queryInt(connection, "PRAGMA user_version"));
+        try std.testing.expectEqual(1, try queryInt(connection, "SELECT count(*) FROM account"));
+    };
 }
 
 test "version 2 adds the outbox and keeps the sync state" {

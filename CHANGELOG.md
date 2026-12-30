@@ -5,6 +5,7 @@
 Fixes:
 
 - Save the tracked users of `matrix_crypto` in one transaction, not one per user. The first sync of an account in encrypted rooms with thousands of members, a join of such a room and the answers to `/keys/query` no longer wait for the disk once per user. A failure or crash now saves all users of a call or none. The build uses a patched copy of `matrix-sdk-sqlite` 0.20.0 in [crypto/ffi/vendor](crypto/ffi/vendor/README.md).
+- `matrix_sqlite.Store.open` no longer waits for a `save` on another connection. It takes the write lock only to create or upgrade the database, or to set its account. Before, it waited for the whole save and failed with `Busy` after 5 seconds.
 
 ## [v1.5.0] - 2026-12-29
 
