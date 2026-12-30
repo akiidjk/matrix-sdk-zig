@@ -29,6 +29,7 @@ pub extern fn sqlite3_open_v2(path: [*:0]const u8, db: *?*Db, flags: c_int, vfs:
 pub extern fn sqlite3_close(db: *Db) c_int;
 pub extern fn sqlite3_busy_timeout(db: *Db, ms: c_int) c_int;
 pub extern fn sqlite3_get_autocommit(db: *Db) c_int;
+pub extern fn sqlite3_db_readonly(db: *Db, name: [*:0]const u8) c_int;
 pub extern fn sqlite3_prepare_v2(db: *Db, sql: [*]const u8, len: c_int, stmt: *?*Stmt, tail: *[*]const u8) c_int;
 pub extern fn sqlite3_finalize(stmt: *Stmt) c_int;
 pub extern fn sqlite3_step(stmt: *Stmt) c_int;

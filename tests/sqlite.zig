@@ -467,6 +467,48 @@ test "stores can open a new database at the same time" {
     }
 }
 
+test "a store opens and reads the last commit while another one is writing" {
+    var database = try Database.init();
+    defer database.deinit();
+    try database.fill(batches.history[0..1]);
+    var writer = try database.open();
+    defer writer.close();
+    var before = try writer.load(allocator);
+    defer before.deinit();
+    try writer.connection.exec("BEGIN IMMEDIATE; UPDATE account SET next_batch = CAST('later' AS BLOB)");
+
+    // The writer never lets go here, so waiting for it would fail.
+    {
+        var reader = try database.open();
+        defer reader.close();
+        var seen = try reader.load(allocator);
+        defer seen.deinit();
+        try batches.expectSameStore(&before, &seen);
+    }
+    try std.testing.expectError(error.WrongAccount, Store.open(io, allocator, database.path(), .{ .user_id = alice.user_id, .device_id = "OTHER" }));
+
+    try writer.connection.exec("COMMIT");
+    var reader = try database.open();
+    defer reader.close();
+    var after = try reader.load(allocator);
+    defer after.deinit();
+    try std.testing.expectEqualStrings("later", after.next_batch.?);
+}
+
+test "open refuses a database that it cannot write" {
+    // Windows has no such mode, and root ignores it.
+    if (!@hasDecl(std.Io.File.Permissions, "fromMode")) return error.SkipZigTest;
+    var database = try Database.init();
+    defer database.deinit();
+    try database.fill(batches.history[0..1]);
+    try database.tmp.dir.setFilePermissions(io, "sync.db", .fromMode(0o400), .{});
+    if (database.tmp.dir.openFile(io, "sync.db", .{ .mode = .read_write })) |file| {
+        file.close(io);
+        return error.SkipZigTest;
+    } else |_| {}
+    try std.testing.expectError(error.ReadOnly, database.open());
+}
+
 test "to-device messages stay until they are deleted" {
     var database = try Database.init();
     defer database.deinit();
