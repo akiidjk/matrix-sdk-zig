@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+Changes:
+
+- Encrypt and decrypt attachments many AES blocks at a time. This is much faster on builds without hardware AES, such as `-Dcpu=baseline`.
+
 ## [v1.5.0] - 2026-12-29
 
 Additions:
