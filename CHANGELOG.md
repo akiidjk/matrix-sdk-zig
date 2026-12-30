@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+Fixes:
+
+- `matrix_sqlite.Store.open` no longer waits for a `save` on another connection. It takes the write lock only to create or upgrade the database, or to set its account. Before, it waited for the whole save and failed with `Busy` after 5 seconds.
+
 ## [v1.5.0] - 2026-12-29
 
 Additions:
