@@ -3,6 +3,7 @@ const std = @import("std");
 const SyncStore = @This();
 const json = @import("json.zig");
 const redaction = @import("redaction.zig");
+const sliding_sync = @import("sliding_sync.zig");
 const StickyEvent = @import("sticky.zig").StickyEvent;
 const sync = @import("sync.zig");
 const RawEvent = sync.RawEvent;
@@ -459,10 +460,16 @@ const Stage = struct {
                 if (timeline.prev_batch) |to| staged.change.gap = .{ .from = "", .to = to };
             } else if (!known.?.isStripped()) {
                 // Copied because the commit frees the token.
-                if (self.store.next_batch) |from| staged.change.gap = .{
-                    .from = try self.arena.dupe(u8, from),
-                    .to = timeline.prev_batch,
-                };
+                if (self.store.next_batch) |from| {
+                    // Sliding Sync checkpoints are not `/messages` stream tokens; omit `from`
+                    // so backfill pages backward from `prev_batch` without sending an invalid `to`.
+                    if (sliding_sync.isCheckpoint(from)) {
+                        if (timeline.prev_batch) |to| staged.change.gap = .{ .from = "", .to = to };
+                    } else staged.change.gap = .{
+                        .from = try self.arena.dupe(u8, from),
+                        .to = timeline.prev_batch,
+                    };
+                }
             }
         }
 

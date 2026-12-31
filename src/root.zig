@@ -30,6 +30,7 @@ pub const send = @import("send.zig");
 pub const Outbox = @import("Outbox.zig");
 pub const RelationView = @import("RelationView.zig");
 pub const sync = @import("sync.zig");
+pub const sliding_sync = @import("sliding_sync.zig");
 pub const SyncStore = @import("SyncStore.zig");
 pub const SyncClient = @import("SyncClient.zig");
 pub const messages = @import("messages.zig");

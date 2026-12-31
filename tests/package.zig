@@ -170,6 +170,7 @@ test {
     _ = @import("presence.zig");
     _ = @import("account.zig");
     _ = @import("report.zig");
+    _ = @import("sliding_sync.zig");
     _ = @import("bot.zig");
 }
 
