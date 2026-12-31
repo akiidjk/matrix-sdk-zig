@@ -1513,4 +1513,28 @@ test "sliding sync checkpoints persist across reopen and incremental empty-from 
     try std.testing.expectEqualStrings("$e3", rows.items[0].event_id);
     try std.testing.expectEqualStrings("$e2", rows.items[1].event_id);
     try std.testing.expectEqualStrings("$e1", rows.items[2].event_id);
+
+    // Third batch: expanded timeline `[older, $e3, $e4]` with `limited=true` and `prev_batch="t_before_older"`
+    // must append ONLY `$e4` and create NO corrupt gap between `$e3` and `$e4`.
+    const cp3 = try matrix.sliding_sync.encodeCheckpointAlloc(allocator, "3", "td_2");
+    defer allocator.free(cp3);
+    const raw3 = try std.fmt.allocPrint(allocator, "{{\"pos\":\"3\",\"rooms\":{{\"!r\":{{\"unstable_expanded_timeline\":true,\"timeline\":[{{\"type\":\"m.room.message\",\"event_id\":\"$e0_older\",\"content\":{{}}}},{{\"type\":\"m.room.message\",\"event_id\":\"$e3\",\"content\":{{}}}},{{\"type\":\"m.room.message\",\"event_id\":\"$e4\",\"content\":{{}}}}],\"limited\":true,\"prev_batch\":\"t_before_e0\"}}}}}}", .{});
+    const doc3 = try matrix.sliding_sync.parseBatch(allocator, raw3);
+    var resp3: matrix.sliding_sync.Response = .{ .body = raw3, .doc = doc3 };
+    var sync3 = try matrix.sliding_sync.toSyncResponse(allocator, &resp3, "@alice:example.org", cp3, &reopened);
+    defer sync3.deinit(allocator);
+    var changes3 = try reopened.applyAt(reopened.next_batch, sync3.batch(), 300);
+    defer changes3.deinit();
+    try db.save(allocator, changes3);
+
+    var gaps_expanded = try db.gaps(allocator, "!r");
+    defer gaps_expanded.deinit();
+    try std.testing.expectEqual(@as(usize, 0), gaps_expanded.items.len);
+    var rows_expanded = try db.timeline(allocator, "!r", null, 10);
+    defer rows_expanded.deinit();
+    try std.testing.expectEqual(@as(usize, 4), rows_expanded.items.len);
+    try std.testing.expectEqualStrings("$e4", rows_expanded.items[0].event_id);
+    try std.testing.expectEqualStrings("$e3", rows_expanded.items[1].event_id);
+    try std.testing.expectEqualStrings("$e2", rows_expanded.items[2].event_id);
+    try std.testing.expectEqualStrings("$e1", rows_expanded.items[3].event_id);
 }

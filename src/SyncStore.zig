@@ -462,14 +462,16 @@ const Stage = struct {
             } else if (!known.?.isStripped()) {
                 // Copied because the commit frees the token.
                 if (self.store.next_batch) |from| {
-                    // Sliding Sync checkpoints are not `/messages` stream tokens; omit `from`
-                    // so backfill pages backward from `prev_batch` and stops on overlap with stored events.
-                    if (sliding_sync.isCheckpoint(from)) {
+                    // Unwrap escaped `/v3/sync` tokens, and omit `from` for Sliding Sync checkpoints
+                    // because `pos` is not a `/messages` stream token.
+                    if (sliding_sync.wireV3Since(from)) |wire_from| {
+                        staged.change.gap = .{
+                            .from = try self.arena.dupe(u8, wire_from),
+                            .to = timeline.prev_batch,
+                        };
+                    } else {
                         staged.change.gap = .{ .from = "", .to = timeline.prev_batch };
-                    } else staged.change.gap = .{
-                        .from = try self.arena.dupe(u8, from),
-                        .to = timeline.prev_batch,
-                    };
+                    }
                 }
             }
         }

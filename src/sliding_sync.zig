@@ -114,8 +114,19 @@ pub const Options = struct {
     timeout: ?std.Io.Timeout = null,
 };
 
+pub const ListOp = struct {
+    op: []const u8,
+    range: ?Range = null,
+    room_ids: []const []const u8 = &.{},
+    room_id: ?[]const u8 = null,
+    index: ?u64 = null,
+
+    pub const jsonParse = json.Strict(@This()).parse;
+};
+
 pub const ListResponse = struct {
     count: u64 = 0,
+    ops: []const ListOp = &.{},
 
     pub const jsonParse = json.Strict(@This()).parse;
 };
@@ -378,11 +389,11 @@ pub fn encodeCheckpointAlloc(allocator: std.mem.Allocator, pos: []const u8, to_d
 }
 
 /// Decodes a checkpoint token produced by `encodeCheckpointAlloc`. Returns null for non-MSC4186
-/// or malformed tokens.
+/// or malformed tokens. Symmetric with `encodeCheckpointAlloc`, including embedded NUL bytes.
 pub fn decodeCheckpointAlloc(allocator: std.mem.Allocator, token: []const u8) std.mem.Allocator.Error!?Checkpoint {
     const rest = std.mem.cutPrefix(u8, token, checkpoint_prefix) orelse return null;
     const raw_pos = (uri.queryParam(rest, "p") catch return null) orelse return null;
-    const pos = uri.decodeAlloc(allocator, raw_pos, false) catch |err| switch (err) {
+    const pos = decodeComponentAlloc(allocator, raw_pos) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         error.InvalidEncoding => return null,
     };
@@ -390,7 +401,7 @@ pub fn decodeCheckpointAlloc(allocator: std.mem.Allocator, token: []const u8) st
         allocator.free(pos);
         return null;
     };
-    const td = if (raw_td) |encoded| uri.decodeAlloc(allocator, encoded, false) catch |err| switch (err) {
+    const td = if (raw_td) |encoded| decodeComponentAlloc(allocator, encoded) catch |err| switch (err) {
         error.OutOfMemory => {
             allocator.free(pos);
             return error.OutOfMemory;
@@ -401,6 +412,43 @@ pub fn decodeCheckpointAlloc(allocator: std.mem.Allocator, token: []const u8) st
         },
     } else null;
     return .{ .pos = pos, .to_device_since = td };
+}
+
+fn decodeComponentAlloc(allocator: std.mem.Allocator, encoded: []const u8) error{ InvalidEncoding, OutOfMemory }![]u8 {
+    var len: usize = 0;
+    var i: usize = 0;
+    while (i < encoded.len) : (len += 1) {
+        if (encoded[i] != '%') {
+            i += 1;
+            continue;
+        }
+        if (i + 2 >= encoded.len or !std.ascii.isHex(encoded[i + 1]) or !std.ascii.isHex(encoded[i + 2]))
+            return error.InvalidEncoding;
+        i += 3;
+    }
+    if (len == 0) return error.InvalidEncoding;
+    const out = try allocator.alloc(u8, len);
+    var dst: usize = 0;
+    i = 0;
+    while (i < encoded.len) : (dst += 1) {
+        if (encoded[i] != '%') {
+            out[dst] = encoded[i];
+            i += 1;
+            continue;
+        }
+        out[dst] = (hexNibble(encoded[i + 1]) << 4) | hexNibble(encoded[i + 2]);
+        i += 3;
+    }
+    return out;
+}
+
+fn hexNibble(ch: u8) u8 {
+    return switch (ch) {
+        '0'...'9' => ch - '0',
+        'a'...'f' => ch - 'a' + 10,
+        'A'...'F' => ch - 'A' + 10,
+        else => unreachable,
+    };
 }
 
 /// Validates local request invariants before sending anything over the network.
@@ -703,10 +751,17 @@ fn writeTarget(w: *std.Io.Writer, base: []const u8, request: Request) std.Io.Wri
 const MembershipKind = enum { join, invite, knock, leave };
 
 /// Determines a room's membership bucket from MSC4186 `invite_state`, `required_state` (state-after),
-/// and `timeline`. Synapse uses `invite_state` for both invites and knocks, so its stripped own
-/// `m.room.member` event distinguishes them. Authoritative `required_state` takes precedence over
-/// historical `timeline` events.
-fn classifyRoom(allocator: std.mem.Allocator, room: Room, self_user_id: []const u8) std.mem.Allocator.Error!MembershipKind {
+/// and the live (trimmed) timeline. Synapse uses `invite_state` for both invites and knocks, so its
+/// stripped own `m.room.member` event distinguishes them. Authoritative `required_state` takes
+/// precedence over timeline events, and callers should request `["m.room.member", "$ME"]` in
+/// `required_state` for reliable classification.
+fn classifyRoom(
+    allocator: std.mem.Allocator,
+    room: Room,
+    live_timeline: []const sync.RawEvent,
+    self_user_id: []const u8,
+    existing: ?SyncStore.Membership,
+) std.mem.Allocator.Error!MembershipKind {
     if (room.invite_state) |stripped| {
         var stripped_kind: ?MembershipKind = null;
         for (stripped) |raw| {
@@ -721,10 +776,17 @@ fn classifyRoom(allocator: std.mem.Allocator, room: Room, self_user_id: []const 
     }
     if (from_state) |kind| return kind;
     var from_timeline: ?MembershipKind = null;
-    for (room.timeline) |raw| {
+    for (live_timeline) |raw| {
         if (try ownMembershipOf(allocator, raw, self_user_id)) |kind| from_timeline = kind;
     }
-    return from_timeline orelse .join;
+    if (from_timeline) |kind| return kind;
+    if (existing) |known| return switch (known) {
+        .join => .join,
+        .invite => .invite,
+        .knock => .knock,
+        .leave => .leave,
+    };
+    return .join;
 }
 
 fn ownMembershipOf(allocator: std.mem.Allocator, raw: sync.RawEvent, self_user_id: []const u8) std.mem.Allocator.Error!?MembershipKind {
@@ -751,16 +813,22 @@ fn ownMembershipOf(allocator: std.mem.Allocator, raw: sync.RawEvent, self_user_i
     return null;
 }
 
-/// Drops historical events preceding an already-known timeline event so an expanded MSC4186
+const TrimmedTimeline = struct {
+    events: []const sync.RawEvent,
+    /// True when the timeline overlapped already-stored events, establishing continuity with local history.
+    overlapped: bool,
+};
+
+/// Drops historical events up through the last already-known timeline event so an expanded MSC4186
 /// timeline (`unstable_expanded_timeline` or increased `timeline_limit`) never appends older
 /// events after newer ones in `SyncStore` / SQLite.
 fn trimExpandedTimeline(
     a: std.mem.Allocator,
     timeline: []const sync.RawEvent,
     known_room: ?*const SyncStore.Room,
-) std.mem.Allocator.Error![]const sync.RawEvent {
-    const room = known_room orelse return timeline;
-    if (timeline.len == 0 or room.recent_event_ids.items.len == 0) return timeline;
+) std.mem.Allocator.Error!TrimmedTimeline {
+    const room = known_room orelse return .{ .events = timeline, .overlapped = false };
+    if (timeline.len == 0 or room.recent_event_ids.items.len == 0) return .{ .events = timeline, .overlapped = false };
     var last_known_index: ?usize = null;
     for (timeline, 0..) |raw, idx| {
         const event_id = try raw.eventIdAlloc(a) orelse continue;
@@ -771,8 +839,8 @@ fn trimExpandedTimeline(
             }
         }
     }
-    const pivot = last_known_index orelse return timeline;
-    return timeline[pivot + 1 ..];
+    const pivot = last_known_index orelse return .{ .events = timeline, .overlapped = false };
+    return .{ .events = timeline[pivot + 1 ..], .overlapped = true };
 }
 
 /// Converts an owned MSC4186 `Response` into a standard `sync.Response` so `SyncStore`,
@@ -830,14 +898,20 @@ pub fn toSyncResponse(
         const owned_id = try a.dupe(u8, room_id);
         const room_ad = roomAccountData(src.extensions, room_id);
         const known_room = if (existing_store) |store| store.room(room_id) else null;
-        const trimmed_timeline = try trimExpandedTimeline(a, room.timeline, known_room);
-        // Only treat the batch as limited when we actually keep live events or the room was not expanded purely with historical events.
-        const effective_limited = room.limited and (trimmed_timeline.len > 0 or room.timeline.len == 0);
-        const state_after: ?sync.Events = if (room.required_state.len > 0 or room.initial)
-            .{ .events = try a.dupe(sync.RawEvent, room.required_state) }
+        const trimmed = try trimExpandedTimeline(a, room.timeline, known_room);
+        // When overlap with already-known events establishes continuity, suppress creating a new
+        // incremental gap between the known event and new events (the server's `prev_batch` points
+        // before the discarded older prefix, not between known and new).
+        const effective_limited = room.limited and !trimmed.overlapped;
+        const effective_prev_batch: ?[]const u8 = if (effective_limited)
+            (if (room.prev_batch) |pb| try a.dupe(u8, pb) else null)
         else
             null;
-        switch (try classifyRoom(a, room, self_user_id)) {
+        // Always supply `state_after` (even when empty) so historical/rejected timeline state events
+        // never overwrite authoritative `required_state` in `SyncStore`.
+        const state_after: sync.Events = .{ .events = try a.dupe(sync.RawEvent, room.required_state) };
+        const known_membership: ?SyncStore.Membership = if (known_room) |kr| kr.membership else null;
+        switch (try classifyRoom(a, room, trimmed.events, self_user_id, known_membership)) {
             .invite => {
                 try out.rooms.invite.map.put(a, owned_id, .{
                     .invite_state = .{ .events = try a.dupe(sync.RawEvent, room.invite_state orelse room.required_state) },
@@ -852,17 +926,17 @@ pub fn toSyncResponse(
                 try out.rooms.leave.map.put(a, owned_id, .{
                     .state_after = state_after,
                     .timeline = .{
-                        .events = try a.dupe(sync.RawEvent, trimmed_timeline),
+                        .events = try a.dupe(sync.RawEvent, trimmed.events),
                         .limited = effective_limited,
-                        .prev_batch = if (room.prev_batch) |pb| try a.dupe(u8, pb) else null,
+                        .prev_batch = effective_prev_batch,
                     },
                     .account_data = .{ .events = try a.dupe(sync.RawEvent, room_ad) },
                 });
             },
             .join => {
                 var summary: sync.Summary = .{
-                    .@"m.joined_member_count" = room.joined_count,
-                    .@"m.invited_member_count" = room.invited_count,
+                    .@"m.joined_member_count" = room.joined_count orelse if (room.initial) @as(u64, 0) else null,
+                    .@"m.invited_member_count" = room.invited_count orelse if (room.initial) @as(u64, 0) else null,
                 };
                 if (room.heroes) |heroes| {
                     const hero_ids = try a.alloc([]const u8, heroes.len);
@@ -872,9 +946,11 @@ pub fn toSyncResponse(
                     // Initial snapshot without heroes clears stale heroes from an earlier session.
                     summary.@"m.heroes" = &.{};
                 }
+                const prev_notif: u64 = if (!room.initial) (if (known_room) |kr| kr.notification_count else 0) else 0;
+                const prev_high: u64 = if (!room.initial) (if (known_room) |kr| kr.highlight_count else 0) else 0;
                 const unread: ?sync.UnreadCounts = if (room.notification_count != null or room.highlight_count != null) .{
-                    .notification_count = room.notification_count orelse 0,
-                    .highlight_count = room.highlight_count orelse 0,
+                    .notification_count = room.notification_count orelse prev_notif,
+                    .highlight_count = room.highlight_count orelse prev_high,
                 } else if (room.initial) .{
                     .notification_count = 0,
                     .highlight_count = 0,
@@ -883,9 +959,9 @@ pub fn toSyncResponse(
                     .summary = summary,
                     .state_after = state_after,
                     .timeline = .{
-                        .events = try a.dupe(sync.RawEvent, trimmed_timeline),
+                        .events = try a.dupe(sync.RawEvent, trimmed.events),
                         .limited = effective_limited,
-                        .prev_batch = if (room.prev_batch) |pb| try a.dupe(u8, pb) else null,
+                        .prev_batch = effective_prev_batch,
                     },
                     .sticky = .{ .events = try a.dupe(sync.RawEvent, room.sticky) },
                     .msc4354_sticky = .{ .events = try a.dupe(sync.RawEvent, room.msc4354_sticky) },

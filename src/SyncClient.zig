@@ -56,9 +56,18 @@ pub const SlidingNextOptions = struct {
     timeout: ?std.Io.Timeout = null,
 };
 
+pub const ListOp = struct {
+    op: []u8,
+    range: ?sliding_sync.Range = null,
+    room_ids: [][]u8 = &.{},
+    room_id: ?[]u8 = null,
+    index: ?u64 = null,
+};
+
 pub const ListCount = struct {
     name: []u8,
     count: u64,
+    ops: []ListOp = &.{},
 };
 
 pub const HeroMeta = struct {
@@ -177,7 +186,10 @@ pub fn resetSlidingSession(self: *SyncClient) void {
 /// Replaces `self.store` with a committed store (e.g. reloaded from SQLite after a failed crypto
 /// or database commit) and resets both in-memory sliding sync cursors so the next `nextSliding`
 /// resumes strictly from the committed checkpoint without acknowledging uncommitted to-device messages.
-pub fn restoreFromStore(self: *SyncClient, store: SyncStore) void {
+/// Acquires `store_mutex` so concurrent `sendText` / `sendMedia` / `sendEvent` calls cannot race.
+pub fn restoreFromStore(self: *SyncClient, io: std.Io, store: SyncStore) error{Canceled}!void {
+    try self.store_mutex.lock(io);
+    defer self.store_mutex.unlock(io);
     const allocator = self.store.allocator;
     if (self.sliding_pos) |pos| {
         allocator.free(pos);
@@ -362,18 +374,68 @@ fn copyListCounts(allocator: std.mem.Allocator, map: std.StringArrayHashMapUnman
     const items = try allocator.alloc(ListCount, map.count());
     var filled: usize = 0;
     errdefer {
-        for (items[0..filled]) |item| allocator.free(item.name);
+        for (items[0..filled]) |item| deinitListCount(allocator, item);
         allocator.free(items);
     }
     for (map.keys(), map.values()) |name, list| {
-        items[filled] = .{ .name = try allocator.dupe(u8, name), .count = list.count };
+        const owned_name = try allocator.dupe(u8, name);
+        errdefer allocator.free(owned_name);
+        const owned_ops = try copyListOps(allocator, list.ops);
+        items[filled] = .{ .name = owned_name, .count = list.count, .ops = owned_ops };
         filled += 1;
     }
     return items;
 }
 
+fn copyListOps(allocator: std.mem.Allocator, ops: []const sliding_sync.ListOp) std.mem.Allocator.Error![]ListOp {
+    const out = try allocator.alloc(ListOp, ops.len);
+    var filled: usize = 0;
+    errdefer {
+        for (out[0..filled]) |item| deinitListOp(allocator, item);
+        allocator.free(out);
+    }
+    for (ops) |op| {
+        const owned_op = try allocator.dupe(u8, op.op);
+        errdefer allocator.free(owned_op);
+        const owned_rid = if (op.room_id) |rid| try allocator.dupe(u8, rid) else null;
+        errdefer if (owned_rid) |rid| allocator.free(rid);
+        const owned_rids = try allocator.alloc([]u8, op.room_ids.len);
+        var r_filled: usize = 0;
+        errdefer {
+            for (owned_rids[0..r_filled]) |rid| allocator.free(rid);
+            allocator.free(owned_rids);
+        }
+        for (op.room_ids) |rid| {
+            owned_rids[r_filled] = try allocator.dupe(u8, rid);
+            r_filled += 1;
+        }
+        out[filled] = .{
+            .op = owned_op,
+            .range = op.range,
+            .room_ids = owned_rids,
+            .room_id = owned_rid,
+            .index = op.index,
+        };
+        filled += 1;
+    }
+    return out;
+}
+
+fn deinitListOp(allocator: std.mem.Allocator, op: ListOp) void {
+    allocator.free(op.op);
+    if (op.room_id) |rid| allocator.free(rid);
+    for (op.room_ids) |rid| allocator.free(rid);
+    allocator.free(op.room_ids);
+}
+
+fn deinitListCount(allocator: std.mem.Allocator, item: ListCount) void {
+    allocator.free(item.name);
+    for (item.ops) |op| deinitListOp(allocator, op);
+    allocator.free(item.ops);
+}
+
 fn freeListCounts(allocator: std.mem.Allocator, items: []ListCount) void {
-    for (items) |item| allocator.free(item.name);
+    for (items) |item| deinitListCount(allocator, item);
     allocator.free(items);
 }
 

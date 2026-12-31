@@ -62,15 +62,15 @@ test "sliding sync request encoding, validation, and checkpoint round-trip" {
     try std.testing.expect(!ss.isValidRequest(.{ .lists = &.{.{ .name = "a", .ranges = &.{.{ 5, 2 }} }} }));
     try std.testing.expect(!ss.isValidRequest(.{ .extensions = .{ .to_device = .{ .enabled = true, .limit = 0 } } }));
 
-    // Checkpoint round-trip preserves arbitrary characters and never collides with ordinary `/v3/sync` tokens.
-    const encoded = try ss.encodeCheckpointAlloc(allocator, "pos/1&a=b", "td:9%20+x");
+    // Checkpoint round-trip preserves arbitrary characters including embedded NUL, and never collides with `/v3/sync`.
+    const encoded = try ss.encodeCheckpointAlloc(allocator, "pos/1\x00&a=b", "td:9\x00%20+x");
     defer allocator.free(encoded);
     try std.testing.expect(ss.isCheckpoint(encoded));
     try std.testing.expectEqual(@as(?[]const u8, null), ss.wireV3Since(encoded));
     var decoded = (try ss.decodeCheckpointAlloc(allocator, encoded)).?;
     defer decoded.deinit(allocator);
-    try std.testing.expectEqualStrings("pos/1&a=b", decoded.pos);
-    try std.testing.expectEqualStrings("td:9%20+x", decoded.to_device_since.?);
+    try std.testing.expectEqualStrings("pos/1\x00&a=b", decoded.pos);
+    try std.testing.expectEqualStrings("td:9\x00%20+x", decoded.to_device_since.?);
 
     // Ordinary `/v3/sync` tokens—even literal "msc4186:foo"—stay untouched; leading-NUL tokens round-trip via escape.
     try std.testing.expect(!ss.isCheckpoint("msc4186:literal"));
@@ -111,7 +111,7 @@ test "Versions.supportsSlidingSync detects org.matrix.simplified_msc3575" {
 const initial_sliding_body =
     \\{
     \\  "pos": "1",
-    \\  "lists": { "rooms": { "count": 42 }, "invites": { "count": 2 } },
+    \\  "lists": { "rooms": { "count": 42, "ops": [{ "op": "SYNC", "range": [0, 0], "room_ids": ["!joined:example.org"] }] }, "invites": { "count": 2 } },
     \\  "rooms": {
     \\    "!joined:example.org": {
     \\      "name": "General",
@@ -199,12 +199,16 @@ const second_sliding_body =
     \\    "!joined:example.org": {
     \\      "unstable_expanded_timeline": true,
     \\      "num_live": 1,
+    \\      "notification_count": 5,
     \\      "timeline": [
+    \\        { "type": "m.room.name", "state_key": "", "sender": "@alice:example.org", "event_id": "$s0_old", "origin_server_ts": 40, "content": { "name": "Stale Timeline Name" } },
+    \\        { "type": "m.room.member", "state_key": "@alice:example.org", "sender": "@alice:example.org", "event_id": "$old_leave_pre", "origin_server_ts": 80, "content": { "membership": "leave" } },
     \\        { "type": "m.room.message", "sender": "@bob:example.org", "event_id": "$m0_older", "origin_server_ts": 90, "content": { "msgtype": "m.text", "body": "older historical" } },
     \\        { "type": "m.room.message", "sender": "@bob:example.org", "event_id": "$m1", "origin_server_ts": 100, "content": { "msgtype": "m.text", "body": "hello" } },
     \\        { "type": "m.room.message", "sender": "@bob:example.org", "event_id": "$m2", "origin_server_ts": 200, "content": { "msgtype": "m.text", "body": "second" } }
     \\      ],
-    \\      "limited": true
+    \\      "limited": true,
+    \\      "prev_batch": "t_before_m0"
     \\    }
     \\  },
     \\  "extensions": {
@@ -300,6 +304,14 @@ test "SyncClient.nextSliding handles state_after, knocks, extension-only safety,
     try std.testing.expect(std.mem.find(u8, server.lastBody(), "\"required_state\":[]") != null);
     try std.testing.expect(std.mem.find(u8, server.lastBody(), "\"timeline_limit\":20") != null);
     try std.testing.expectEqual(@as(?u64, 42), first.updated.listCount("rooms"));
+    try std.testing.expectEqual(@as(usize, 1), first.updated.lists[0].ops.len);
+    try std.testing.expectEqualStrings("SYNC", first.updated.lists[0].ops[0].op);
+    try std.testing.expectEqualStrings("!joined:example.org", first.updated.lists[0].ops[0].room_ids[0]);
+    try std.testing.expectEqual(@as(usize, 1), first.updated.update.response.batch().to_device.events.len);
+    try std.testing.expectEqual(@as(usize, 1), first.updated.update.response.batch().presence.events.len);
+    try std.testing.expectEqual(@as(u64, 49), first.updated.update.response.batch().device_one_time_keys_count.map.get("signed_curve25519").?);
+    try std.testing.expectEqualStrings("@bob:example.org", first.updated.update.response.batch().device_lists.changed[0]);
+    try std.testing.expectEqualStrings("signed_curve25519", first.updated.update.response.batch().device_unused_fallback_key_types.?[0]);
     const meta = first.updated.roomMeta("!joined:example.org").?;
     try std.testing.expectEqualStrings("General", meta.name.?);
     try std.testing.expectEqualStrings("mxc://example.org/av", meta.avatar.?);
@@ -310,7 +322,11 @@ test "SyncClient.nextSliding handles state_after, knocks, extension-only safety,
     try std.testing.expectEqual(matrix.SyncStore.Membership.join, joined.membership);
     // `required_state` has state_after semantics: "Current Name" must NOT be overwritten by historical "$s1_old".
     try std.testing.expect(std.mem.find(u8, joined.stateEvent("m.room.name", "").?.bytes, "Current Name") != null);
+    try std.testing.expect(joined.account_data.get(.{ .event_type = "m.tag" }) != null);
+    try std.testing.expect(client.store.account_data.get(.{ .event_type = "m.direct" }) != null);
+    try std.testing.expectEqual(@as(u64, 3), joined.joined_member_count);
     try std.testing.expectEqual(@as(u64, 2), joined.notification_count);
+    try std.testing.expectEqual(@as(u64, 1), joined.highlight_count);
     try std.testing.expectEqualStrings("@bob:example.org", joined.heroes[0]);
     try std.testing.expectEqual(matrix.SyncStore.Membership.invite, client.store.room("!invited:example.org").?.membership);
     try std.testing.expectEqual(matrix.SyncStore.Membership.knock, client.store.room("!knocked:example.org").?.membership);
@@ -319,7 +335,9 @@ test "SyncClient.nextSliding handles state_after, knocks, extension-only safety,
     try std.testing.expect(client.store.room("!unknown:example.org") == null);
 
     // 2. Incremental sync: verifies `to_device.since="td_1"` was transmitted in POST body,
-    // expanded timeline drops historical `$m0_older`, preserves gap even with `prev_batch == null`,
+    // expanded timeline drops historical prefix (`$old_leave_pre`, `$m0_older`) AND suppresses a new
+    // gap because overlap with `$m1` proved continuity, empty `required_state` keeps state_after
+    // semantics ("Current Name" survives), partial unread update preserves `highlight_count=1`,
     // and extension-only updates do NOT turn `!left` or `!invited` into joins.
     var second = try client.nextSliding(opts);
     defer second.deinit(allocator);
@@ -327,9 +345,11 @@ test "SyncClient.nextSliding handles state_after, knocks, extension-only safety,
     try std.testing.expect(std.mem.find(u8, server.lastBody(), "\"since\":\"td_1\"") != null);
     try std.testing.expectEqual(@as(usize, 1), second.updated.update.changes.rooms[0].timeline.len);
     try std.testing.expectEqualStrings("$m2", second.updated.update.changes.rooms[0].timeline[0].event_id);
-    const gap = second.updated.update.changes.rooms[0].gap.?;
-    try std.testing.expectEqualStrings("", gap.from);
-    try std.testing.expectEqual(@as(?[]const u8, null), gap.to);
+    try std.testing.expect(second.updated.update.changes.rooms[0].gap == null);
+    try std.testing.expectEqual(matrix.SyncStore.Membership.join, client.store.room("!joined:example.org").?.membership);
+    try std.testing.expect(std.mem.find(u8, client.store.room("!joined:example.org").?.stateEvent("m.room.name", "").?.bytes, "Current Name") != null);
+    try std.testing.expectEqual(@as(u64, 5), client.store.room("!joined:example.org").?.notification_count);
+    try std.testing.expectEqual(@as(u64, 1), client.store.room("!joined:example.org").?.highlight_count);
     try std.testing.expectEqual(matrix.SyncStore.Membership.leave, client.store.room("!left:example.org").?.membership);
     try std.testing.expect(client.store.room("!left:example.org").?.account_data.get(.{ .event_type = "m.tag" }) != null);
     try std.testing.expectEqual(matrix.SyncStore.Membership.invite, client.store.room("!invited:example.org").?.membership);
@@ -342,14 +362,17 @@ test "SyncClient.nextSliding handles state_after, knocks, extension-only safety,
     try std.testing.expectEqualStrings("td_1", client.sliding_to_device_since.?);
 
     // 4. Recovery after reset: `connection_reset == true`, `since="td_1"` preserved in POST body,
-    // `initial: true` without heroes/counts clears stale heroes/counts on `!joined`,
+    // `initial: true` without heroes/counts clears stale heroes, joined/invited and unread counts on `!joined`,
     // and rejoining `!left` clears stale pre-leave topic while preserving permanent `m.room.encryption`.
     var recovered = try client.nextSliding(opts);
     defer recovered.deinit(allocator);
     try std.testing.expect(recovered.updated.connection_reset);
     try std.testing.expect(std.mem.find(u8, server.lastBody(), "\"since\":\"td_1\"") != null);
     try std.testing.expectEqual(@as(usize, 0), client.store.room("!joined:example.org").?.heroes.len);
+    try std.testing.expectEqual(@as(u64, 0), client.store.room("!joined:example.org").?.joined_member_count);
+    try std.testing.expectEqual(@as(u64, 0), client.store.room("!joined:example.org").?.invited_member_count);
     try std.testing.expectEqual(@as(u64, 0), client.store.room("!joined:example.org").?.notification_count);
+    try std.testing.expectEqual(@as(u64, 0), client.store.room("!joined:example.org").?.highlight_count);
     const rejoined = client.store.room("!left:example.org").?;
     try std.testing.expectEqual(matrix.SyncStore.Membership.join, rejoined.membership);
     try std.testing.expect(rejoined.stateEvent("m.room.topic", "") == null);
@@ -361,12 +384,12 @@ test "SyncClient.nextSliding handles state_after, knocks, extension-only safety,
     try server.releaseStall();
     try std.testing.expectEqualStrings("fresh_1", client.sliding_pos.?);
 
-    // 6. `restoreFromStore` rolls back both in-memory cursors to the committed checkpoint after a downstream failure.
+    // 6. `restoreFromStore` rolls back both in-memory cursors under `store_mutex` after a downstream failure.
     const committed_cp = try ss.encodeCheckpointAlloc(allocator, "committed_pos", "td_committed");
     defer allocator.free(committed_cp);
     var committed_store = matrix.SyncStore.init(allocator);
     committed_store.next_batch = try allocator.dupe(u8, committed_cp);
-    client.restoreFromStore(committed_store);
+    try client.restoreFromStore(io, committed_store);
     try std.testing.expect(client.sliding_pos == null and client.sliding_to_device_since == null);
     var after_restore = try client.nextSliding(opts);
     defer after_restore.deinit(allocator);
