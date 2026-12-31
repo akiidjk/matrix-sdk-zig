@@ -175,6 +175,10 @@ MatrixCryptoErrorCode matrix_crypto_machine_mark_request_as_sent(
 MatrixCryptoErrorCode matrix_crypto_machine_update_tracked_users(
     MatrixCryptoMachine *machine, MatrixCryptoSlice users_json, MatrixCryptoError *out_error);
 
+/* Marks every tracked user as dirty so device keys are re-queried after a sync reset (e.g. MSC4186). */
+MatrixCryptoErrorCode matrix_crypto_machine_mark_all_tracked_users_as_dirty(
+    MatrixCryptoMachine *machine, MatrixCryptoError *out_error);
+
 /* Writes 1 if the store holds any Megolm session for room_id, so the room was encrypted once. */
 MatrixCryptoErrorCode matrix_crypto_machine_has_room_keys(
     MatrixCryptoMachine *machine, MatrixCryptoSlice room_id, uint8_t *out, MatrixCryptoError *out_error);

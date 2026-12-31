@@ -441,8 +441,9 @@ const Stage = struct {
             .new_room = .{ .membership = membership },
         };
         const target = known orelse &staged.new_room;
-        // Stripped state is a replaceable preview and never part of the real room state.
-        staged.change.resets_state = target.isStripped() or staged.new_room.isStripped();
+        // Stripped state is a replaceable preview, and rejoining a left room clears stale pre-leave state.
+        staged.change.resets_state = target.isStripped() or staged.new_room.isStripped() or
+            (known != null and target.membership == .leave and staged.new_room.membership == .join);
 
         const source = state_after orelse state;
         try target.state.ensureUnusedCapacity(gpa, source.events.len + timeline.events.len + 1);
@@ -462,9 +463,9 @@ const Stage = struct {
                 // Copied because the commit frees the token.
                 if (self.store.next_batch) |from| {
                     // Sliding Sync checkpoints are not `/messages` stream tokens; omit `from`
-                    // so backfill pages backward from `prev_batch` without sending an invalid `to`.
+                    // so backfill pages backward from `prev_batch` and stops on overlap with stored events.
                     if (sliding_sync.isCheckpoint(from)) {
-                        if (timeline.prev_batch) |to| staged.change.gap = .{ .from = "", .to = to };
+                        staged.change.gap = .{ .from = "", .to = timeline.prev_batch };
                     } else staged.change.gap = .{
                         .from = try self.arena.dupe(u8, from),
                         .to = timeline.prev_batch,

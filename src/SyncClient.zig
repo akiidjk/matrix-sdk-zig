@@ -61,6 +61,25 @@ pub const ListCount = struct {
     count: u64,
 };
 
+pub const HeroMeta = struct {
+    user_id: []u8,
+    displayname: ?[]u8 = null,
+    avatar_url: ?[]u8 = null,
+};
+
+/// Per-room MSC4186 metadata preserved alongside the converted `sync.Batch`.
+pub const RoomMeta = struct {
+    room_id: []u8,
+    name: ?[]u8 = null,
+    avatar: ?[]u8 = null,
+    is_dm: ?bool = null,
+    initial: bool = false,
+    num_live: ?u64 = null,
+    bump_stamp: ?u64 = null,
+    unstable_expanded_timeline: bool = false,
+    heroes: ?[]HeroMeta = null,
+};
+
 pub const Update = struct {
     /// Holds what the store does not keep: to-device, presence, ephemeral and device list data.
     response: sync.Response,
@@ -76,16 +95,29 @@ pub const Update = struct {
 
 pub const SlidingUpdate = struct {
     update: Update,
+    /// True when this response opened a fresh MSC4186 connection (`pos == null` on the request,
+    /// i.e. initial sync, restart, or recovery after `M_UNKNOWN_POS`). Because servers omit
+    /// device-list deltas across connection resets, callers using E2EE must invalidate tracked
+    /// users (e.g. `matrix_crypto.Client.markAllTrackedUsersAsDirty`) before sending encrypted events.
+    connection_reset: bool,
     /// Total room count reported by the server for each list in `lists`.
     lists: []ListCount,
+    /// Per-room MSC4186 metadata (`name`, `avatar`, `is_dm`, `bump_stamp`, `num_live`, `heroes`).
+    rooms: []RoomMeta,
 
     pub fn listCount(self: SlidingUpdate, name: []const u8) ?u64 {
         for (self.lists) |item| if (std.mem.eql(u8, item.name, name)) return item.count;
         return null;
     }
 
+    pub fn roomMeta(self: SlidingUpdate, room_id: []const u8) ?RoomMeta {
+        for (self.rooms) |item| if (std.mem.eql(u8, item.room_id, room_id)) return item;
+        return null;
+    }
+
     pub fn deinit(self: *SlidingUpdate, allocator: std.mem.Allocator) void {
         freeListCounts(allocator, self.lists);
+        freeRoomMeta(allocator, self.rooms);
         self.update.deinit(allocator);
         self.* = undefined;
     }
@@ -142,14 +174,31 @@ pub fn resetSlidingSession(self: *SyncClient) void {
     }
 }
 
+/// Replaces `self.store` with a committed store (e.g. reloaded from SQLite after a failed crypto
+/// or database commit) and resets both in-memory sliding sync cursors so the next `nextSliding`
+/// resumes strictly from the committed checkpoint without acknowledging uncommitted to-device messages.
+pub fn restoreFromStore(self: *SyncClient, store: SyncStore) void {
+    const allocator = self.store.allocator;
+    if (self.sliding_pos) |pos| {
+        allocator.free(pos);
+        self.sliding_pos = null;
+    }
+    if (self.sliding_to_device_since) |td| {
+        allocator.free(td);
+        self.sliding_to_device_since = null;
+    }
+    self.store.deinit();
+    self.store = store;
+}
+
 /// Requests and applies one `/v3/sync` batch. Call it again after handling the update, never concurrently.
 /// Handle `response.batch().to_device` first: the next call makes the server delete those messages.
 /// On error or cancellation the store is unchanged. Free the outcome with the allocator passed to `init`.
 pub fn next(self: *SyncClient, options: NextOptions) sync.Error!Outcome {
     const allocator = self.store.allocator;
     const store_since = self.store.next_batch;
-    // Never forward an MSC4186 checkpoint token to `/v3/sync`.
-    const wire_since = if (store_since) |token| (if (sliding_sync.isCheckpoint(token)) null else token) else null;
+    // Never forward an MSC4186 checkpoint token to `/v3/sync`, and unwrap any escaped leading-NUL token.
+    const wire_since = if (store_since) |token| sliding_sync.wireV3Since(token) else null;
     var outcome = try self.session.sync(self.http, allocator, .{
         .since = wire_since,
         .timeout_ms = if (wire_since == null) 0 else options.timeout_ms,
@@ -164,6 +213,10 @@ pub fn next(self: *SyncClient, options: NextOptions) sync.Error!Outcome {
         .failed => |reason| return .{ .failed = reason },
         .synced => |*response| {
             errdefer response.deinit(allocator);
+            // Escape a `/v3/sync` token that starts with NUL so it cannot collide with MSC4186 checkpoints.
+            if (try sliding_sync.encodeV3CheckpointAlloc(response.doc.arena.allocator(), response.doc.value.next_batch)) |escaped| {
+                response.doc.value.next_batch = escaped;
+            }
             const io = self.http.client.io;
             const now_ms: u64 = @intCast(@max(0, std.Io.Clock.real.now(io).toMilliseconds()));
             try self.store_mutex.lock(io);
@@ -182,9 +235,16 @@ pub fn next(self: *SyncClient, options: NextOptions) sync.Error!Outcome {
 /// the update, never concurrently. Automatically restores `to_device.since` from a persisted
 /// MSC4186 checkpoint on the first call, and resets `sliding_pos` (preserving `to_device.since`)
 /// when the server returns `M_UNKNOWN_POS`.
+///
+/// Downstream failure contract: `nextSliding` advances its in-memory `store`, `sliding_pos`, and
+/// `sliding_to_device_since` before returning `.updated`. Do NOT call `nextSliding` again after a
+/// failed `processSyncChanges` or SQLite commit: retry the downstream commit with the returned
+/// `SlidingUpdate`, or reload `SyncStore` from SQLite and pass it to `restoreFromStore` first so
+/// uncommitted to-device messages are never acknowledged.
 pub fn nextSliding(self: *SyncClient, options: SlidingNextOptions) sliding_sync.Error!SlidingOutcome {
     const allocator = self.store.allocator;
     const store_since = self.store.next_batch;
+    const connection_reset = self.sliding_pos == null;
 
     // Seed durable `to_device.since` once from a restored MSC4186 checkpoint in `SyncStore`.
     var restored_td: ?[]u8 = null;
@@ -200,13 +260,14 @@ pub fn nextSliding(self: *SyncClient, options: SlidingNextOptions) sliding_sync.
     };
 
     var extensions = options.extensions;
+    const td_enabled = if (extensions.to_device) |td| td.enabled else false;
     if (extensions.to_device) |*td| {
         if (td.enabled and td.since == null) td.since = active_td;
     }
 
     var outcome = try sliding_sync.syncOnce(self.http, allocator, self.session, .{
         .pos = self.sliding_pos,
-        .timeout_ms = if (self.sliding_pos == null) 0 else options.timeout_ms,
+        .timeout_ms = if (connection_reset) 0 else options.timeout_ms,
         .set_presence = options.set_presence,
         .conn_id = options.conn_id,
         .txn_id = options.txn_id,
@@ -226,13 +287,36 @@ pub fn nextSliding(self: *SyncClient, options: SlidingNextOptions) sliding_sync.
             var sliding_owned = true;
             errdefer if (sliding_owned) sliding_response.deinit(allocator);
             const batch = sliding_response.batch();
+
+            // Validate `extensions.to_device` against what was requested before touching state.
+            var next_td_src: ?[]const u8 = active_td;
+            if (batch.extensions.to_device) |td| {
+                const has_payload = td.events.len > 0 or td.next_batch != null;
+                if (!td_enabled and has_payload) {
+                    sliding_response.deinit(allocator);
+                    sliding_owned = false;
+                    return .{ .failed = .invalid_response };
+                }
+                if (td_enabled) {
+                    if (td.next_batch) |nb| {
+                        if (nb.len == 0) {
+                            sliding_response.deinit(allocator);
+                            sliding_owned = false;
+                            return .{ .failed = .invalid_response };
+                        }
+                        next_td_src = nb;
+                    } else if (td.events.len > 0) {
+                        // Receiving to-device events without a `next_batch` cursor makes them unacknowledgeable.
+                        sliding_response.deinit(allocator);
+                        sliding_owned = false;
+                        return .{ .failed = .invalid_response };
+                    }
+                }
+            }
+
             const next_pos = try allocator.dupe(u8, batch.pos);
             errdefer allocator.free(next_pos);
 
-            const next_td_src: ?[]const u8 = if (batch.extensions.to_device) |td|
-                (if (td.next_batch) |nb| (if (nb.len > 0) nb else active_td) else active_td)
-            else
-                active_td;
             const next_td: ?[]u8 = if (next_td_src) |td| try allocator.dupe(u8, td) else null;
             errdefer if (next_td) |td| allocator.free(td);
 
@@ -242,8 +326,11 @@ pub fn nextSliding(self: *SyncClient, options: SlidingNextOptions) sliding_sync.
             const list_counts = try copyListCounts(allocator, batch.lists.map);
             errdefer freeListCounts(allocator, list_counts);
 
+            const room_metas = try copyRoomMeta(allocator, batch.rooms.map);
+            errdefer freeRoomMeta(allocator, room_metas);
+
             // Once `toSyncResponse` succeeds, `sliding_response` is consumed and owned by `sync_response`.
-            var sync_response = try sliding_sync.toSyncResponse(allocator, sliding_response, self.session.user_id, checkpoint);
+            var sync_response = try sliding_sync.toSyncResponse(allocator, sliding_response, self.session.user_id, checkpoint, &self.store);
             sliding_owned = false;
             errdefer sync_response.deinit(allocator);
 
@@ -263,7 +350,9 @@ pub fn nextSliding(self: *SyncClient, options: SlidingNextOptions) sliding_sync.
 
             return .{ .updated = .{
                 .update = .{ .response = sync_response, .changes = changes },
+                .connection_reset = connection_reset,
                 .lists = list_counts,
+                .rooms = room_metas,
             } };
         },
     }
@@ -285,5 +374,76 @@ fn copyListCounts(allocator: std.mem.Allocator, map: std.StringArrayHashMapUnman
 
 fn freeListCounts(allocator: std.mem.Allocator, items: []ListCount) void {
     for (items) |item| allocator.free(item.name);
+    allocator.free(items);
+}
+
+fn copyRoomMeta(allocator: std.mem.Allocator, map: std.StringArrayHashMapUnmanaged(sliding_sync.Room)) std.mem.Allocator.Error![]RoomMeta {
+    const items = try allocator.alloc(RoomMeta, map.count());
+    var filled: usize = 0;
+    errdefer {
+        for (items[0..filled]) |item| deinitRoomMeta(allocator, item);
+        allocator.free(items);
+    }
+    for (map.keys(), map.values()) |room_id, room| {
+        const owned_id = try allocator.dupe(u8, room_id);
+        errdefer allocator.free(owned_id);
+        const owned_name = if (room.name) |n| try allocator.dupe(u8, n) else null;
+        errdefer if (owned_name) |n| allocator.free(n);
+        const owned_avatar = if (room.avatar) |av| try allocator.dupe(u8, av) else null;
+        errdefer if (owned_avatar) |av| allocator.free(av);
+        const owned_heroes: ?[]HeroMeta = if (room.heroes) |heroes| blk: {
+            const copy = try allocator.alloc(HeroMeta, heroes.len);
+            var h_filled: usize = 0;
+            errdefer {
+                for (copy[0..h_filled]) |hero| deinitHeroMeta(allocator, hero);
+                allocator.free(copy);
+            }
+            for (heroes) |hero| {
+                const uid = try allocator.dupe(u8, hero.user_id);
+                errdefer allocator.free(uid);
+                const dn = if (hero.displayName()) |d| try allocator.dupe(u8, d) else null;
+                errdefer if (dn) |d| allocator.free(d);
+                const av = if (hero.avatar_url) |u| try allocator.dupe(u8, u) else null;
+                copy[h_filled] = .{ .user_id = uid, .displayname = dn, .avatar_url = av };
+                h_filled += 1;
+            }
+            break :blk copy;
+        } else null;
+        items[filled] = .{
+            .room_id = owned_id,
+            .name = owned_name,
+            .avatar = owned_avatar,
+            .is_dm = room.is_dm,
+            .initial = room.initial,
+            .num_live = room.num_live,
+            .bump_stamp = room.bump_stamp,
+            .unstable_expanded_timeline = room.unstable_expanded_timeline,
+            .heroes = owned_heroes,
+        };
+        filled += 1;
+    }
+    return items;
+}
+
+fn deinitHeroMeta(allocator: std.mem.Allocator, hero: HeroMeta) void {
+    allocator.free(hero.user_id);
+    if (hero.displayname) |dn| allocator.free(dn);
+    if (hero.avatar_url) |av| allocator.free(av);
+}
+
+fn freeHeroes(allocator: std.mem.Allocator, heroes: []HeroMeta) void {
+    for (heroes) |hero| deinitHeroMeta(allocator, hero);
+    allocator.free(heroes);
+}
+
+fn deinitRoomMeta(allocator: std.mem.Allocator, item: RoomMeta) void {
+    allocator.free(item.room_id);
+    if (item.name) |n| allocator.free(n);
+    if (item.avatar) |av| allocator.free(av);
+    if (item.heroes) |heroes| freeHeroes(allocator, heroes);
+}
+
+fn freeRoomMeta(allocator: std.mem.Allocator, items: []RoomMeta) void {
+    for (items) |item| deinitRoomMeta(allocator, item);
     allocator.free(items);
 }

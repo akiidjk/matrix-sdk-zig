@@ -754,18 +754,27 @@ pub fn fillGap(self: *Store, allocator: std.mem.Allocator, room_id: []const u8, 
     if (!filled.closed and gap.to != null and std.mem.eql(u8, end.?, gap.to.?)) return error.NoProgress;
 
     const floor = try positionBefore(connection, gap.position);
+    const room_floor = try roomPositionBefore(connection, room, gap.position);
     var position = gap.position;
     // Only these count for the outbox. A discarded duplicate could claim an unrelated entry.
     var saved: std.ArrayList(SyncStore.TimelineEvent) = .empty;
     {
-        var known = try connection.prepare("SELECT 1 FROM timeline WHERE room = ? AND event_id = ?");
+        var known = try connection.prepare("SELECT id FROM timeline WHERE room = ? AND event_id = ?");
         defer known.deinit();
         var insert = try connection.prepare("INSERT INTO timeline (id, room, event_id, json, seen) VALUES (?, ?, ?, ?, 0)");
         defer insert.deinit();
         for (events.items) |event| {
             const event_id: Connection.Value = .{ .blob = event.event_id };
             try known.bind(&.{ room, event_id });
-            if (try known.step()) continue;
+            if (try known.step()) {
+                // An incremental gap without a `from` token (e.g. Sliding Sync) closes once backward
+                // pagination reaches an event already stored before the gap in this room.
+                if (gap.from.len == 0 and room_floor > 0 and try known.int(0) <= room_floor) {
+                    filled.closed = true;
+                    break;
+                }
+                continue;
+            }
             if (position - 1 <= floor) return error.GapExhausted;
             position -= 1;
             try insert.run(&.{ .{ .int = position }, room, event_id, .{ .blob = event.event.bytes } });
@@ -782,6 +791,15 @@ pub fn fillGap(self: *Store, allocator: std.mem.Allocator, room_id: []const u8, 
     }
     try connection.exec("COMMIT");
     return filled;
+}
+
+/// The highest timeline position below `position` in one room, or 0 when the gap is at the start of the room.
+fn roomPositionBefore(connection: Connection, room: Connection.Value, position: i64) Connection.Error!i64 {
+    var select = try connection.prepare("SELECT coalesce(max(id), 0) FROM timeline WHERE room = ?1 AND id < ?2");
+    defer select.deinit();
+    try select.bind(&.{ room, .{ .int = position } });
+    if (!try select.step()) return error.Corrupt;
+    return select.int(0);
 }
 
 /// The highest position below `position` in any room, because rooms share one sequence. 0 if there is none.

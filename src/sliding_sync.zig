@@ -7,6 +7,7 @@ const json = @import("json.zig");
 const secret = @import("secret.zig");
 const Session = @import("auth.zig").Session;
 const sync = @import("sync.zig");
+const SyncStore = @import("SyncStore.zig");
 const uri = @import("uri.zig");
 
 /// Advertised in `/_matrix/client/versions` under `unstable_features`.
@@ -16,7 +17,10 @@ pub const default_max_body_bytes: usize = sync.default_max_body_bytes;
 /// MSC4186 caps `conn_id` at 16 characters.
 pub const max_conn_id_len: usize = 16;
 /// Prefix used when persisting a Sliding Sync checkpoint in `SyncStore.next_batch`.
-pub const checkpoint_prefix = "msc4186:";
+/// The leading NUL separates it cleanly from ordinary Matrix `/v3/sync` tokens, while any `/v3/sync`
+/// token that itself starts with NUL is reversibly wrapped with `v3_escape_prefix`.
+pub const checkpoint_prefix = "\x00msc4186:";
+pub const v3_escape_prefix = "\x00v3:";
 const response_margin_ms = 30_000;
 
 /// One `[event_type, state_key]` entry in `required_state`.
@@ -45,8 +49,10 @@ pub const List = struct {
     /// Key under `lists` in the request JSON. Must be nonempty.
     name: []const u8,
     ranges: []const Range,
+    /// Always serialized (Synapse requires `required_state` on every list).
     required_state: []const StateEntry = &.{},
-    timeline_limit: ?u64 = null,
+    /// Always serialized (Synapse requires `timeline_limit` on every list).
+    timeline_limit: u64 = 0,
     bump_event_types: ?[]const []const u8 = null,
     include_heroes: ?bool = null,
     filters: ?Filters = null,
@@ -54,14 +60,17 @@ pub const List = struct {
 
 pub const RoomSubscription = struct {
     room_id: []const u8,
+    /// Always serialized (Synapse requires `required_state` on every subscription).
     required_state: []const StateEntry = &.{},
-    timeline_limit: ?u64 = null,
+    /// Always serialized (Synapse requires `timeline_limit` on every subscription).
+    timeline_limit: u64 = 0,
     include_heroes: ?bool = null,
 };
 
 pub const ToDeviceRequest = struct {
     enabled: bool = true,
     since: ?[]const u8 = null,
+    /// Must be >= 1 when set (MSC4538: `limit = 0` can advance the cursor while dropping events).
     limit: ?u64 = null,
 };
 
@@ -113,8 +122,14 @@ pub const ListResponse = struct {
 
 pub const Hero = struct {
     user_id: []const u8,
+    /// Synapse sends `displayname`; earlier MSC drafts sent `name`.
+    displayname: ?[]const u8 = null,
     name: ?[]const u8 = null,
     avatar_url: ?[]const u8 = null,
+
+    pub fn displayName(self: Hero) ?[]const u8 {
+        return self.displayname orelse self.name;
+    }
 
     pub const jsonParse = json.Strict(@This()).parse;
 };
@@ -124,16 +139,19 @@ pub const Room = struct {
     avatar: ?[]const u8 = null,
     initial: bool = false,
     is_dm: ?bool = null,
-    /// Present for invited rooms; stripped state events.
+    /// Present for invited and knocked rooms; stripped state events.
     invite_state: ?[]const sync.RawEvent = null,
     notification_count: ?u64 = null,
     highlight_count: ?u64 = null,
+    /// State at the end of `timeline` (equivalent to `state_after`).
     required_state: []const sync.RawEvent = &.{},
     timeline: []const sync.RawEvent = &.{},
     prev_batch: ?[]const u8 = null,
     limited: bool = false,
     num_live: ?u64 = null,
     bump_stamp: ?u64 = null,
+    /// Set by Synapse when increasing `timeline_limit` returns historical events ahead of seen ones.
+    unstable_expanded_timeline: bool = false,
     joined_count: ?u64 = null,
     invited_count: ?u64 = null,
     heroes: ?[]const Hero = null,
@@ -241,14 +259,14 @@ pub const Failure = union(enum) {
     insecure_base_url,
     /// The access token failed local validation; nothing was sent.
     invalid_access_token,
-    /// Local request validation failed (e.g. `conn_id` > 16 bytes, empty list name, inverted range).
+    /// Local request validation failed (e.g. `conn_id` > 16 bytes, empty list name, inverted range, `to_device.limit == 0`).
     invalid_request,
     /// Non-200 HTTP error carrying a valid Matrix standard error JSON payload.
     matrix_error: errors.MatrixHttpError,
     /// Non-200 HTTP response without a valid Matrix error payload (including unfollowed 3xx).
     http_status: errors.HttpStatus,
     response_too_large,
-    /// HTTP 200 response rejected by `parseBatch`.
+    /// HTTP 200 response rejected by `parseBatch` or failed protocol invariants (e.g. malformed `to_device`).
     invalid_response,
     transport: errors.TransportFailure,
 
@@ -327,6 +345,24 @@ pub fn isCheckpoint(token: []const u8) bool {
     return std.mem.startsWith(u8, token, checkpoint_prefix);
 }
 
+/// Wraps a `/v3/sync` token if and only if it starts with a NUL byte, so arbitrary opaque `/v3/sync`
+/// tokens can never collide with `checkpoint_prefix` while ordinary tokens stay untouched.
+pub fn encodeV3CheckpointAlloc(allocator: std.mem.Allocator, token: []const u8) std.mem.Allocator.Error!?[]u8 {
+    if (token.len == 0 or token[0] != 0) return null;
+    const out = try allocator.alloc(u8, v3_escape_prefix.len + token.len);
+    @memcpy(out[0..v3_escape_prefix.len], v3_escape_prefix);
+    @memcpy(out[v3_escape_prefix.len..], token);
+    return out;
+}
+
+/// Extracts the wire `/v3/sync` `since` token from a stored `SyncStore.next_batch`, returning null
+/// if the stored token is a Sliding Sync checkpoint.
+pub fn wireV3Since(stored: []const u8) ?[]const u8 {
+    if (isCheckpoint(stored)) return null;
+    if (std.mem.cutPrefix(u8, stored, v3_escape_prefix)) |raw| return raw;
+    return stored;
+}
+
 /// Encodes `pos` and optional `to_device_since` into a single opaque checkpoint token stored in
 /// `SyncStore.next_batch` so `to_device_since` survives restarts without a SQLite schema change.
 pub fn encodeCheckpointAlloc(allocator: std.mem.Allocator, pos: []const u8, to_device_since: ?[]const u8) std.mem.Allocator.Error![]u8 {
@@ -350,11 +386,19 @@ pub fn decodeCheckpointAlloc(allocator: std.mem.Allocator, token: []const u8) st
         error.OutOfMemory => return error.OutOfMemory,
         error.InvalidEncoding => return null,
     };
-    errdefer allocator.free(pos);
-    const raw_td = uri.queryParam(rest, "td") catch return null;
+    const raw_td = uri.queryParam(rest, "td") catch {
+        allocator.free(pos);
+        return null;
+    };
     const td = if (raw_td) |encoded| uri.decodeAlloc(allocator, encoded, false) catch |err| switch (err) {
-        error.OutOfMemory => return error.OutOfMemory,
-        error.InvalidEncoding => return null,
+        error.OutOfMemory => {
+            allocator.free(pos);
+            return error.OutOfMemory;
+        },
+        error.InvalidEncoding => {
+            allocator.free(pos);
+            return null;
+        },
     } else null;
     return .{ .pos = pos, .to_device_since = td };
 }
@@ -366,6 +410,10 @@ pub fn isValidRequest(request: Request) bool {
     }
     if (request.pos) |pos| {
         if (pos.len == 0) return false;
+    }
+    if (request.extensions.to_device) |td| {
+        // MSC4538: limit == 0 can advance next_batch while returning no events, losing room keys.
+        if (td.limit) |limit| if (limit == 0) return false;
     }
     for (request.lists) |list| {
         if (list.name.len == 0) return false;
@@ -447,11 +495,10 @@ fn writeList(jw: *std.json.Stringify, list: List) std.Io.Writer.Error!void {
         try jw.endArray();
     }
     try jw.endArray();
-    if (list.required_state.len > 0) try writeStateEntries(jw, list.required_state);
-    if (list.timeline_limit) |limit| {
-        try jw.objectField("timeline_limit");
-        try jw.write(limit);
-    }
+    // Synapse requires both `required_state` and `timeline_limit` on every list.
+    try writeStateEntries(jw, list.required_state);
+    try jw.objectField("timeline_limit");
+    try jw.write(list.timeline_limit);
     if (list.bump_event_types) |types| {
         try jw.objectField("bump_event_types");
         try jw.write(types);
@@ -510,11 +557,10 @@ fn writeFilters(jw: *std.json.Stringify, filters: Filters) std.Io.Writer.Error!v
 
 fn writeSubscription(jw: *std.json.Stringify, sub: RoomSubscription) std.Io.Writer.Error!void {
     try jw.beginObject();
-    if (sub.required_state.len > 0) try writeStateEntries(jw, sub.required_state);
-    if (sub.timeline_limit) |limit| {
-        try jw.objectField("timeline_limit");
-        try jw.write(limit);
-    }
+    // Synapse requires both `required_state` and `timeline_limit` on every subscription.
+    try writeStateEntries(jw, sub.required_state);
+    try jw.objectField("timeline_limit");
+    try jw.write(sub.timeline_limit);
     if (sub.include_heroes) |heroes| {
         try jw.objectField("include_heroes");
         try jw.write(heroes);
@@ -656,16 +702,29 @@ fn writeTarget(w: *std.Io.Writer, base: []const u8, request: Request) std.Io.Wri
 
 const MembershipKind = enum { join, invite, knock, leave };
 
-/// Determines a room's membership bucket from MSC4186 `invite_state`, `required_state`, and `timeline`.
+/// Determines a room's membership bucket from MSC4186 `invite_state`, `required_state` (state-after),
+/// and `timeline`. Synapse uses `invite_state` for both invites and knocks, so its stripped own
+/// `m.room.member` event distinguishes them. Authoritative `required_state` takes precedence over
+/// historical `timeline` events.
 fn classifyRoom(allocator: std.mem.Allocator, room: Room, self_user_id: []const u8) std.mem.Allocator.Error!MembershipKind {
-    if (room.invite_state != null) return .invite;
-    var membership: ?MembershipKind = null;
-    for ([_][]const sync.RawEvent{ room.required_state, room.timeline }) |events| {
-        for (events) |raw| {
-            if (try ownMembershipOf(allocator, raw, self_user_id)) |kind| membership = kind;
+    if (room.invite_state) |stripped| {
+        var stripped_kind: ?MembershipKind = null;
+        for (stripped) |raw| {
+            if (try ownMembershipOf(allocator, raw, self_user_id)) |kind| stripped_kind = kind;
         }
+        return if (stripped_kind == .knock) .knock else .invite;
     }
-    return membership orelse .join;
+    // `required_state` represents state at the end of `timeline` (state_after), so it wins over timeline history.
+    var from_state: ?MembershipKind = null;
+    for (room.required_state) |raw| {
+        if (try ownMembershipOf(allocator, raw, self_user_id)) |kind| from_state = kind;
+    }
+    if (from_state) |kind| return kind;
+    var from_timeline: ?MembershipKind = null;
+    for (room.timeline) |raw| {
+        if (try ownMembershipOf(allocator, raw, self_user_id)) |kind| from_timeline = kind;
+    }
+    return from_timeline orelse .join;
 }
 
 fn ownMembershipOf(allocator: std.mem.Allocator, raw: sync.RawEvent, self_user_id: []const u8) std.mem.Allocator.Error!?MembershipKind {
@@ -692,8 +751,34 @@ fn ownMembershipOf(allocator: std.mem.Allocator, raw: sync.RawEvent, self_user_i
     return null;
 }
 
+/// Drops historical events preceding an already-known timeline event so an expanded MSC4186
+/// timeline (`unstable_expanded_timeline` or increased `timeline_limit`) never appends older
+/// events after newer ones in `SyncStore` / SQLite.
+fn trimExpandedTimeline(
+    a: std.mem.Allocator,
+    timeline: []const sync.RawEvent,
+    known_room: ?*const SyncStore.Room,
+) std.mem.Allocator.Error![]const sync.RawEvent {
+    const room = known_room orelse return timeline;
+    if (timeline.len == 0 or room.recent_event_ids.items.len == 0) return timeline;
+    var last_known_index: ?usize = null;
+    for (timeline, 0..) |raw, idx| {
+        const event_id = try raw.eventIdAlloc(a) orelse continue;
+        for (room.recent_event_ids.items) |known_id| {
+            if (std.mem.eql(u8, known_id, event_id)) {
+                last_known_index = idx;
+                break;
+            }
+        }
+    }
+    const pivot = last_known_index orelse return timeline;
+    return timeline[pivot + 1 ..];
+}
+
 /// Converts an owned MSC4186 `Response` into a standard `sync.Response` so `SyncStore`,
 /// `matrix_sqlite.Store`, and `matrix_crypto` consume it identically to `/v3/sync`.
+/// Pass `existing_store` so extension-only updates preserve existing room memberships (never
+/// manufacturing joins) and expanded timelines never append historical events out of order.
 /// Consumes `sliding` on success (leaving it empty/deinited). On `OutOfMemory`, `sliding` remains
 /// intact for the caller to `deinit`.
 pub fn toSyncResponse(
@@ -701,6 +786,7 @@ pub fn toSyncResponse(
     sliding: *Response,
     self_user_id: []const u8,
     checkpoint_token: []const u8,
+    existing_store: ?*const SyncStore,
 ) std.mem.Allocator.Error!sync.Response {
     const arena_ptr = try allocator.create(std.heap.ArenaAllocator);
     errdefer allocator.destroy(arena_ptr);
@@ -743,6 +829,14 @@ pub fn toSyncResponse(
     for (src.rooms.map.keys(), src.rooms.map.values()) |room_id, room| {
         const owned_id = try a.dupe(u8, room_id);
         const room_ad = roomAccountData(src.extensions, room_id);
+        const known_room = if (existing_store) |store| store.room(room_id) else null;
+        const trimmed_timeline = try trimExpandedTimeline(a, room.timeline, known_room);
+        // Only treat the batch as limited when we actually keep live events or the room was not expanded purely with historical events.
+        const effective_limited = room.limited and (trimmed_timeline.len > 0 or room.timeline.len == 0);
+        const state_after: ?sync.Events = if (room.required_state.len > 0 or room.initial)
+            .{ .events = try a.dupe(sync.RawEvent, room.required_state) }
+        else
+            null;
         switch (try classifyRoom(a, room, self_user_id)) {
             .invite => {
                 try out.rooms.invite.map.put(a, owned_id, .{
@@ -751,15 +845,15 @@ pub fn toSyncResponse(
             },
             .knock => {
                 try out.rooms.knock.map.put(a, owned_id, .{
-                    .knock_state = .{ .events = try a.dupe(sync.RawEvent, room.required_state) },
+                    .knock_state = .{ .events = try a.dupe(sync.RawEvent, room.invite_state orelse room.required_state) },
                 });
             },
             .leave => {
                 try out.rooms.leave.map.put(a, owned_id, .{
-                    .state = .{ .events = try a.dupe(sync.RawEvent, room.required_state) },
+                    .state_after = state_after,
                     .timeline = .{
-                        .events = try a.dupe(sync.RawEvent, room.timeline),
-                        .limited = room.limited,
+                        .events = try a.dupe(sync.RawEvent, trimmed_timeline),
+                        .limited = effective_limited,
                         .prev_batch = if (room.prev_batch) |pb| try a.dupe(u8, pb) else null,
                     },
                     .account_data = .{ .events = try a.dupe(sync.RawEvent, room_ad) },
@@ -774,17 +868,23 @@ pub fn toSyncResponse(
                     const hero_ids = try a.alloc([]const u8, heroes.len);
                     for (hero_ids, heroes) |*dst, hero| dst.* = try a.dupe(u8, hero.user_id);
                     summary.@"m.heroes" = hero_ids;
+                } else if (room.initial) {
+                    // Initial snapshot without heroes clears stale heroes from an earlier session.
+                    summary.@"m.heroes" = &.{};
                 }
                 const unread: ?sync.UnreadCounts = if (room.notification_count != null or room.highlight_count != null) .{
                     .notification_count = room.notification_count orelse 0,
                     .highlight_count = room.highlight_count orelse 0,
+                } else if (room.initial) .{
+                    .notification_count = 0,
+                    .highlight_count = 0,
                 } else null;
                 try out.rooms.join.map.put(a, owned_id, .{
                     .summary = summary,
-                    .state = .{ .events = try a.dupe(sync.RawEvent, room.required_state) },
+                    .state_after = state_after,
                     .timeline = .{
-                        .events = try a.dupe(sync.RawEvent, room.timeline),
-                        .limited = room.limited,
+                        .events = try a.dupe(sync.RawEvent, trimmed_timeline),
+                        .limited = effective_limited,
                         .prev_batch = if (room.prev_batch) |pb| try a.dupe(u8, pb) else null,
                     },
                     .sticky = .{ .events = try a.dupe(sync.RawEvent, room.sticky) },
@@ -797,19 +897,28 @@ pub fn toSyncResponse(
         }
     }
 
-    // Extension-only room updates (typing, receipts, or room account_data for rooms omitted from `rooms`).
+    // Extension-only room updates: preserve existing room membership and never fabricate joins
+    // for left, invited, knocked, or unknown rooms.
     if (src.extensions.account_data) |ad| {
         for (ad.rooms.map.keys(), ad.rooms.map.values()) |room_id, events| {
             if (hasRoom(&out.rooms, room_id)) continue;
-            try out.rooms.join.map.put(a, try a.dupe(u8, room_id), .{
-                .account_data = .{ .events = try a.dupe(sync.RawEvent, events) },
-                .ephemeral = .{ .events = try roomEphemeral(a, src.extensions, room_id) },
-            });
+            const membership = existingMembership(existing_store, room_id) orelse continue;
+            switch (membership) {
+                .join => try out.rooms.join.map.put(a, try a.dupe(u8, room_id), .{
+                    .account_data = .{ .events = try a.dupe(sync.RawEvent, events) },
+                    .ephemeral = .{ .events = try roomEphemeral(a, src.extensions, room_id) },
+                }),
+                .leave => try out.rooms.leave.map.put(a, try a.dupe(u8, room_id), .{
+                    .account_data = .{ .events = try a.dupe(sync.RawEvent, events) },
+                }),
+                .invite, .knock => {},
+            }
         }
     }
     if (src.extensions.typing) |typing| {
         for (typing.rooms.map.keys()) |room_id| {
             if (hasRoom(&out.rooms, room_id)) continue;
+            if (existingMembership(existing_store, room_id) != .join) continue;
             try out.rooms.join.map.put(a, try a.dupe(u8, room_id), .{
                 .ephemeral = .{ .events = try roomEphemeral(a, src.extensions, room_id) },
             });
@@ -818,6 +927,7 @@ pub fn toSyncResponse(
     if (src.extensions.receipts) |receipts| {
         for (receipts.rooms.map.keys()) |room_id| {
             if (hasRoom(&out.rooms, room_id)) continue;
+            if (existingMembership(existing_store, room_id) != .join) continue;
             try out.rooms.join.map.put(a, try a.dupe(u8, room_id), .{
                 .ephemeral = .{ .events = try roomEphemeral(a, src.extensions, room_id) },
             });
@@ -833,6 +943,12 @@ pub fn toSyncResponse(
         .body = body,
         .doc = .{ .arena = arena_ptr, .value = out },
     };
+}
+
+fn existingMembership(store: ?*const SyncStore, room_id: []const u8) ?SyncStore.Membership {
+    const s = store orelse return null;
+    const room = s.room(room_id) orelse return null;
+    return room.membership;
 }
 
 fn hasRoom(rooms: *const sync.Rooms, room_id: []const u8) bool {

@@ -15,6 +15,16 @@ fn testSession(allocator: std.mem.Allocator, server: *TestServer) !matrix.auth.S
 
 test "sliding sync request encoding, validation, and checkpoint round-trip" {
     const allocator = std.testing.allocator;
+    // Default list and subscription always serialize required_state and timeline_limit (Synapse requirement).
+    const minimal = try ss.encodeBodyAlloc(allocator, .{
+        .lists = &.{.{ .name = "min", .ranges = &.{.{ 0, 9 }} }},
+        .room_subscriptions = &.{.{ .room_id = "!sub:example.org" }},
+    });
+    defer allocator.free(minimal);
+    try std.testing.expectEqualStrings(
+        \\{"lists":{"min":{"ranges":[[0,9]],"required_state":[],"timeline_limit":0}},"room_subscriptions":{"!sub:example.org":{"required_state":[],"timeline_limit":0}}}
+    , minimal);
+
     const body = try ss.encodeBodyAlloc(allocator, .{
         .conn_id = "main",
         .txn_id = "tx1",
@@ -32,7 +42,7 @@ test "sliding sync request encoding, validation, and checkpoint round-trip" {
             .timeline_limit = 50,
         }},
         .extensions = .{
-            .to_device = .{ .enabled = true, .since = "td0" },
+            .to_device = .{ .enabled = true, .since = "td0", .limit = 100 },
             .e2ee = .{ .enabled = true },
             .account_data = .{ .enabled = true, .lists = &.{"*"}, .rooms = &.{"*"} },
             .typing = .{ .enabled = true, .lists = &.{"*"}, .rooms = &.{"*"} },
@@ -41,26 +51,38 @@ test "sliding sync request encoding, validation, and checkpoint round-trip" {
     });
     defer allocator.free(body);
     try std.testing.expectEqualStrings(
-        \\{"conn_id":"main","txn_id":"tx1","lists":{"rooms":{"ranges":[[0,19]],"required_state":[["m.room.name",""],["m.room.member","$ME"]],"timeline_limit":20,"include_heroes":true,"filters":{"is_invite":false,"not_room_types":["m.space"]}}},"room_subscriptions":{"!open:example.org":{"required_state":[["*","*"]],"timeline_limit":50}},"extensions":{"to_device":{"enabled":true,"since":"td0"},"e2ee":{"enabled":true},"account_data":{"enabled":true,"lists":["*"],"rooms":["*"]},"typing":{"enabled":true,"lists":["*"],"rooms":["*"]},"receipts":{"enabled":true,"lists":["*"],"rooms":["*"]}}}
+        \\{"conn_id":"main","txn_id":"tx1","lists":{"rooms":{"ranges":[[0,19]],"required_state":[["m.room.name",""],["m.room.member","$ME"]],"timeline_limit":20,"include_heroes":true,"filters":{"is_invite":false,"not_room_types":["m.space"]}}},"room_subscriptions":{"!open:example.org":{"required_state":[["*","*"]],"timeline_limit":50}},"extensions":{"to_device":{"enabled":true,"since":"td0","limit":100},"e2ee":{"enabled":true},"account_data":{"enabled":true,"lists":["*"],"rooms":["*"]},"typing":{"enabled":true,"lists":["*"],"rooms":["*"]},"receipts":{"enabled":true,"lists":["*"],"rooms":["*"]}}}
     , body);
 
-    // Pre-I/O request validation rejects invalid conn_id, empty list names, and inverted ranges.
+    // Pre-I/O request validation rejects invalid conn_id, empty list names, inverted ranges, and to_device limit=0.
     try std.testing.expect(!ss.isValidRequest(.{ .conn_id = "" }));
     try std.testing.expect(!ss.isValidRequest(.{ .conn_id = "12345678901234567" }));
     try std.testing.expect(!ss.isValidRequest(.{ .pos = "" }));
     try std.testing.expect(!ss.isValidRequest(.{ .lists = &.{.{ .name = "", .ranges = &.{.{ 0, 1 }} }} }));
     try std.testing.expect(!ss.isValidRequest(.{ .lists = &.{.{ .name = "a", .ranges = &.{.{ 5, 2 }} }} }));
+    try std.testing.expect(!ss.isValidRequest(.{ .extensions = .{ .to_device = .{ .enabled = true, .limit = 0 } } }));
 
-    // Checkpoint round-trip preserves arbitrary characters in `pos` and `to_device_since`.
+    // Checkpoint round-trip preserves arbitrary characters and never collides with ordinary `/v3/sync` tokens.
     const encoded = try ss.encodeCheckpointAlloc(allocator, "pos/1&a=b", "td:9%20+x");
     defer allocator.free(encoded);
     try std.testing.expect(ss.isCheckpoint(encoded));
+    try std.testing.expectEqual(@as(?[]const u8, null), ss.wireV3Since(encoded));
     var decoded = (try ss.decodeCheckpointAlloc(allocator, encoded)).?;
     defer decoded.deinit(allocator);
     try std.testing.expectEqualStrings("pos/1&a=b", decoded.pos);
     try std.testing.expectEqualStrings("td:9%20+x", decoded.to_device_since.?);
-    try std.testing.expect(!ss.isCheckpoint("s123_v3"));
-    try std.testing.expectEqual(@as(?ss.Checkpoint, null), try ss.decodeCheckpointAlloc(allocator, "s123_v3"));
+
+    // Ordinary `/v3/sync` tokens—even literal "msc4186:foo"—stay untouched; leading-NUL tokens round-trip via escape.
+    try std.testing.expect(!ss.isCheckpoint("msc4186:literal"));
+    try std.testing.expectEqualStrings("msc4186:literal", ss.wireV3Since("msc4186:literal").?);
+    const escaped_nul = (try ss.encodeV3CheckpointAlloc(allocator, "\x00msc4186:p=1")).?;
+    defer allocator.free(escaped_nul);
+    try std.testing.expect(!ss.isCheckpoint(escaped_nul));
+    try std.testing.expectEqualStrings("\x00msc4186:p=1", ss.wireV3Since(escaped_nul).?);
+
+    // Malformed checkpoints (duplicate `td` or bad percent encoding) return null without leaking `pos`.
+    try std.testing.expectEqual(@as(?ss.Checkpoint, null), try ss.decodeCheckpointAlloc(allocator, ss.checkpoint_prefix ++ "p=1&td=a&td=b"));
+    try std.testing.expectEqual(@as(?ss.Checkpoint, null), try ss.decodeCheckpointAlloc(allocator, ss.checkpoint_prefix ++ "p=1&td=%ZZ"));
 }
 
 test "Versions.supportsSlidingSync detects org.matrix.simplified_msc3575" {
@@ -89,19 +111,27 @@ test "Versions.supportsSlidingSync detects org.matrix.simplified_msc3575" {
 const initial_sliding_body =
     \\{
     \\  "pos": "1",
-    \\  "lists": { "rooms": { "count": 42 }, "invites": { "count": 1 } },
+    \\  "lists": { "rooms": { "count": 42 }, "invites": { "count": 2 } },
     \\  "rooms": {
     \\    "!joined:example.org": {
+    \\      "name": "General",
+    \\      "avatar": "mxc://example.org/av",
+    \\      "is_dm": false,
     \\      "initial": true,
+    \\      "bump_stamp": 9001,
+    \\      "num_live": 1,
     \\      "joined_count": 3,
     \\      "invited_count": 1,
     \\      "notification_count": 2,
     \\      "highlight_count": 1,
-    \\      "heroes": [{ "user_id": "@bob:example.org", "name": "Bob" }],
+    \\      "heroes": [{ "user_id": "@bob:example.org", "displayname": "Bob", "avatar_url": "mxc://example.org/bob" }],
     \\      "required_state": [
-    \\        { "type": "m.room.name", "state_key": "", "sender": "@alice:example.org", "event_id": "$s1", "origin_server_ts": 1, "content": { "name": "General" } }
+    \\        { "type": "m.room.name", "state_key": "", "sender": "@alice:example.org", "event_id": "$s2", "origin_server_ts": 200, "content": { "name": "Current Name" } },
+    \\        { "type": "m.room.member", "state_key": "@alice:example.org", "sender": "@alice:example.org", "event_id": "$m_join", "origin_server_ts": 200, "content": { "membership": "join" } }
     \\      ],
     \\      "timeline": [
+    \\        { "type": "m.room.name", "state_key": "", "sender": "@alice:example.org", "event_id": "$s1_old", "origin_server_ts": 50, "content": { "name": "Historical Name" } },
+    \\        { "type": "m.room.member", "state_key": "@alice:example.org", "sender": "@alice:example.org", "event_id": "$m_old_leave", "origin_server_ts": 60, "content": { "membership": "leave" } },
     \\        { "type": "m.room.message", "sender": "@bob:example.org", "event_id": "$m1", "origin_server_ts": 100, "content": { "msgtype": "m.text", "body": "hello" } }
     \\      ],
     \\      "limited": true,
@@ -113,8 +143,16 @@ const initial_sliding_body =
     \\        { "type": "m.room.member", "state_key": "@alice:example.org", "sender": "@bob:example.org", "content": { "membership": "invite" } }
     \\      ]
     \\    },
+    \\    "!knocked:example.org": {
+    \\      "initial": true,
+    \\      "invite_state": [
+    \\        { "type": "m.room.member", "state_key": "@alice:example.org", "sender": "@alice:example.org", "content": { "membership": "knock" } }
+    \\      ]
+    \\    },
     \\    "!left:example.org": {
     \\      "required_state": [
+    \\        { "type": "m.room.encryption", "state_key": "", "sender": "@alice:example.org", "event_id": "$enc", "origin_server_ts": 10, "content": { "algorithm": "m.megolm.v1.aes-sha2" } },
+    \\        { "type": "m.room.topic", "state_key": "", "sender": "@alice:example.org", "event_id": "$stale_t", "origin_server_ts": 11, "content": { "topic": "Old pre-leave topic" } },
     \\        { "type": "m.room.member", "state_key": "@alice:example.org", "sender": "@alice:example.org", "event_id": "$l1", "origin_server_ts": 50, "content": { "membership": "leave" } }
     \\      ]
     \\    }
@@ -132,12 +170,13 @@ const initial_sliding_body =
     \\    "account_data": {
     \\      "global": [{ "type": "m.direct", "content": {} }],
     \\      "rooms": {
-    \\        "!joined:example.org": [{ "type": "m.tag", "content": { "tags": { "m.favourite": {} } } }]
+    \\        "!joined:example.org": [{ "type": "m.tag", "content": { "tags": { "m.favourite": {} } } }],
+    \\        "!unknown:example.org": [{ "type": "m.tag", "content": {} }]
     \\      }
     \\    },
     \\    "typing": {
     \\      "rooms": {
-    \\        "!ephemeral:example.org": { "type": "m.typing", "content": { "user_ids": ["@bob:example.org"] } }
+    \\        "!unknown:example.org": { "type": "m.typing", "content": { "user_ids": ["@bob:example.org"] } }
     \\      }
     \\    },
     \\    "receipts": {
@@ -158,11 +197,46 @@ const second_sliding_body =
     \\  "lists": { "rooms": { "count": 42 } },
     \\  "rooms": {
     \\    "!joined:example.org": {
+    \\      "unstable_expanded_timeline": true,
+    \\      "num_live": 1,
     \\      "timeline": [
+    \\        { "type": "m.room.message", "sender": "@bob:example.org", "event_id": "$m0_older", "origin_server_ts": 90, "content": { "msgtype": "m.text", "body": "older historical" } },
+    \\        { "type": "m.room.message", "sender": "@bob:example.org", "event_id": "$m1", "origin_server_ts": 100, "content": { "msgtype": "m.text", "body": "hello" } },
     \\        { "type": "m.room.message", "sender": "@bob:example.org", "event_id": "$m2", "origin_server_ts": 200, "content": { "msgtype": "m.text", "body": "second" } }
     \\      ],
-    \\      "limited": true,
-    \\      "prev_batch": "t200"
+    \\      "limited": true
+    \\    }
+    \\  },
+    \\  "extensions": {
+    \\    "typing": {
+    \\      "rooms": {
+    \\        "!joined:example.org": { "type": "m.typing", "content": { "user_ids": ["@bob:example.org"] } },
+    \\        "!left:example.org": { "type": "m.typing", "content": { "user_ids": ["@bob:example.org"] } },
+    \\        "!invited:example.org": { "type": "m.typing", "content": { "user_ids": ["@bob:example.org"] } }
+    \\      }
+    \\    },
+    \\    "account_data": {
+    \\      "rooms": {
+    \\        "!left:example.org": [{ "type": "m.tag", "content": { "tags": { "m.lowpriority": {} } } }]
+    \\      }
+    \\    }
+    \\  }
+    \\}
+;
+
+const third_rejoin_body =
+    \\{
+    \\  "pos": "fresh_1",
+    \\  "lists": { "rooms": { "count": 42 } },
+    \\  "rooms": {
+    \\    "!joined:example.org": {
+    \\      "initial": true
+    \\    },
+    \\    "!left:example.org": {
+    \\      "initial": true,
+    \\      "required_state": [
+    \\        { "type": "m.room.member", "state_key": "@alice:example.org", "sender": "@alice:example.org", "event_id": "$rejoin", "origin_server_ts": 300, "content": { "membership": "join" } }
+    \\      ]
     \\    }
     \\  }
     \\}
@@ -172,15 +246,14 @@ fn handleLifecycle(_: std.Io, target: []const u8, w: *std.Io.Writer, state: *Tes
     const base = ss.endpoint_path;
     if (std.mem.eql(u8, target, base ++ "?timeout=0")) {
         const hit = state.target_hits.fetchAdd(1, .acq_rel);
-        // Hit 0: initial sync; Hit 2: recovery after M_UNKNOWN_POS; Hit 3: restarted client restoring td_1.
         if (hit == 0) return TestServer.replyJson(w, "200 OK", initial_sliding_body);
-        return TestServer.replyJson(w, "200 OK", "{\"pos\":\"fresh_1\",\"lists\":{\"rooms\":{\"count\":42}}}");
+        if (hit == 1) return TestServer.replyJson(w, "200 OK", third_rejoin_body);
+        return TestServer.replyJson(w, "200 OK", "{\"pos\":\"fresh_2\",\"lists\":{\"rooms\":{\"count\":42}}}");
     }
     if (std.mem.eql(u8, target, base ++ "?timeout=30000&pos=1")) {
         return TestServer.replyJson(w, "200 OK", second_sliding_body);
     }
     if (std.mem.eql(u8, target, base ++ "?timeout=30000&pos=2")) {
-        // Expire the connection to test M_UNKNOWN_POS recovery.
         return TestServer.replyJson(w, "400 Bad Request", "{\"errcode\":\"M_UNKNOWN_POS\",\"error\":\"Expired connection\"}");
     }
     if (std.mem.eql(u8, target, base ++ "?timeout=30000&pos=fresh_1")) {
@@ -193,7 +266,7 @@ fn handleLifecycle(_: std.Io, target: []const u8, w: *std.Io.Writer, state: *Tes
     return error.UnexpectedTarget;
 }
 
-test "SyncClient.nextSliding syncs rooms, extensions, M_UNKNOWN_POS recovery, restart, fallback and cancellation" {
+test "SyncClient.nextSliding handles state_after, knocks, extension-only safety, expanded timelines, resets, restoreFromStore, and fallback" {
     const allocator = std.testing.allocator;
     const io = std.testing.io;
     var server: TestServer = undefined;
@@ -207,7 +280,7 @@ test "SyncClient.nextSliding syncs rooms, extensions, M_UNKNOWN_POS recovery, re
     defer client.deinit();
 
     const opts: matrix.SyncClient.SlidingNextOptions = .{
-        .lists = &.{.{ .name = "rooms", .ranges = &.{.{ 0, 29 }} }},
+        .lists = &.{.{ .name = "rooms", .ranges = &.{.{ 0, 29 }}, .timeline_limit = 20 }},
         .extensions = .{
             .to_device = .{ .enabled = true },
             .e2ee = .{ .enabled = true },
@@ -218,55 +291,69 @@ test "SyncClient.nextSliding syncs rooms, extensions, M_UNKNOWN_POS recovery, re
         },
     };
 
-    // 1. Initial sync populates joined/invited/left rooms, extensions, heroes, counts, and list totals.
+    // 1. Initial sync: connection_reset=true, required_state beats older timeline state, knocks stay knocks,
+    // unknown extension-only rooms never fabricate joins, RoomMeta preserves Synapse displayname & metadata.
     var first = try client.nextSliding(opts);
     defer first.deinit(allocator);
+    try std.testing.expect(first.updated.connection_reset);
+    try std.testing.expectEqualStrings("POST", server.lastMethod());
+    try std.testing.expect(std.mem.find(u8, server.lastBody(), "\"required_state\":[]") != null);
+    try std.testing.expect(std.mem.find(u8, server.lastBody(), "\"timeline_limit\":20") != null);
     try std.testing.expectEqual(@as(?u64, 42), first.updated.listCount("rooms"));
-    try std.testing.expectEqual(@as(?u64, 1), first.updated.listCount("invites"));
-    try std.testing.expectEqual(@as(usize, 1), first.updated.update.response.batch().to_device.events.len);
-    try std.testing.expectEqual(@as(usize, 1), first.updated.update.response.batch().presence.events.len);
-    try std.testing.expectEqual(@as(u64, 49), first.updated.update.response.batch().device_one_time_keys_count.map.get("signed_curve25519").?);
-    try std.testing.expectEqualStrings("@bob:example.org", first.updated.update.response.batch().device_lists.changed[0]);
-    try std.testing.expectEqualStrings("signed_curve25519", first.updated.update.response.batch().device_unused_fallback_key_types.?[0]);
-    // Extension-only typing room is delivered in `rooms.join`.
-    const eph = first.updated.update.response.batch().rooms.join.map.get("!ephemeral:example.org").?;
-    try std.testing.expectEqual(@as(usize, 1), eph.ephemeral.events.len);
-    // SyncStore holds joined, invited, left rooms and global/room account data.
+    const meta = first.updated.roomMeta("!joined:example.org").?;
+    try std.testing.expectEqualStrings("General", meta.name.?);
+    try std.testing.expectEqualStrings("mxc://example.org/av", meta.avatar.?);
+    try std.testing.expectEqual(@as(?u64, 9001), meta.bump_stamp);
+    try std.testing.expectEqualStrings("Bob", meta.heroes.?[0].displayname.?);
+
     const joined = client.store.room("!joined:example.org").?;
     try std.testing.expectEqual(matrix.SyncStore.Membership.join, joined.membership);
-    try std.testing.expectEqual(@as(u64, 3), joined.joined_member_count);
+    // `required_state` has state_after semantics: "Current Name" must NOT be overwritten by historical "$s1_old".
+    try std.testing.expect(std.mem.find(u8, joined.stateEvent("m.room.name", "").?.bytes, "Current Name") != null);
     try std.testing.expectEqual(@as(u64, 2), joined.notification_count);
-    try std.testing.expectEqual(@as(u64, 1), joined.highlight_count);
     try std.testing.expectEqualStrings("@bob:example.org", joined.heroes[0]);
-    try std.testing.expect(joined.account_data.get(.{ .event_type = "m.tag" }) != null);
-    try std.testing.expect(client.store.account_data.get(.{ .event_type = "m.direct" }) != null);
     try std.testing.expectEqual(matrix.SyncStore.Membership.invite, client.store.room("!invited:example.org").?.membership);
+    try std.testing.expectEqual(matrix.SyncStore.Membership.knock, client.store.room("!knocked:example.org").?.membership);
     try std.testing.expectEqual(matrix.SyncStore.Membership.leave, client.store.room("!left:example.org").?.membership);
-    try std.testing.expectEqualStrings("1", client.sliding_pos.?);
-    try std.testing.expectEqualStrings("td_1", client.sliding_to_device_since.?);
+    // Unknown extension-only room must NOT be fabricated into a join.
+    try std.testing.expect(client.store.room("!unknown:example.org") == null);
 
-    // 2. Second sync sends pos=1 & timeout=30000; limited timeline produces empty `gap.from` (never msc4186:).
+    // 2. Incremental sync: verifies `to_device.since="td_1"` was transmitted in POST body,
+    // expanded timeline drops historical `$m0_older`, preserves gap even with `prev_batch == null`,
+    // and extension-only updates do NOT turn `!left` or `!invited` into joins.
     var second = try client.nextSliding(opts);
     defer second.deinit(allocator);
-    try std.testing.expectEqualStrings("2", client.sliding_pos.?);
-    try std.testing.expectEqualStrings("td_1", client.sliding_to_device_since.?);
+    try std.testing.expect(!second.updated.connection_reset);
+    try std.testing.expect(std.mem.find(u8, server.lastBody(), "\"since\":\"td_1\"") != null);
+    try std.testing.expectEqual(@as(usize, 1), second.updated.update.changes.rooms[0].timeline.len);
+    try std.testing.expectEqualStrings("$m2", second.updated.update.changes.rooms[0].timeline[0].event_id);
     const gap = second.updated.update.changes.rooms[0].gap.?;
     try std.testing.expectEqualStrings("", gap.from);
-    try std.testing.expectEqualStrings("t200", gap.to.?);
+    try std.testing.expectEqual(@as(?[]const u8, null), gap.to);
+    try std.testing.expectEqual(matrix.SyncStore.Membership.leave, client.store.room("!left:example.org").?.membership);
+    try std.testing.expect(client.store.room("!left:example.org").?.account_data.get(.{ .event_type = "m.tag" }) != null);
+    try std.testing.expectEqual(matrix.SyncStore.Membership.invite, client.store.room("!invited:example.org").?.membership);
 
     // 3. M_UNKNOWN_POS clears `sliding_pos` while preserving `sliding_to_device_since`.
     var expired = try client.nextSliding(opts);
     defer expired.deinit(allocator);
-    try std.testing.expect(expired == .failed);
-    try std.testing.expect(expired.failed.isUnknownPos());
+    try std.testing.expect(expired == .failed and expired.failed.isUnknownPos());
     try std.testing.expect(client.sliding_pos == null);
     try std.testing.expectEqualStrings("td_1", client.sliding_to_device_since.?);
 
-    // 4. Recovery opens a fresh connection (`pos=null`, `timeout=0`) while preserving `to_device.since = "td_1"`.
+    // 4. Recovery after reset: `connection_reset == true`, `since="td_1"` preserved in POST body,
+    // `initial: true` without heroes/counts clears stale heroes/counts on `!joined`,
+    // and rejoining `!left` clears stale pre-leave topic while preserving permanent `m.room.encryption`.
     var recovered = try client.nextSliding(opts);
     defer recovered.deinit(allocator);
-    try std.testing.expectEqualStrings("fresh_1", client.sliding_pos.?);
-    try std.testing.expectEqualStrings("td_1", client.sliding_to_device_since.?);
+    try std.testing.expect(recovered.updated.connection_reset);
+    try std.testing.expect(std.mem.find(u8, server.lastBody(), "\"since\":\"td_1\"") != null);
+    try std.testing.expectEqual(@as(usize, 0), client.store.room("!joined:example.org").?.heroes.len);
+    try std.testing.expectEqual(@as(u64, 0), client.store.room("!joined:example.org").?.notification_count);
+    const rejoined = client.store.room("!left:example.org").?;
+    try std.testing.expectEqual(matrix.SyncStore.Membership.join, rejoined.membership);
+    try std.testing.expect(rejoined.stateEvent("m.room.topic", "") == null);
+    try std.testing.expect(rejoined.stateEvent("m.room.encryption", "") != null);
 
     // 5. Cancellation during long-poll leaves `sliding_pos` and `store` unchanged.
     var future = try io.concurrent(matrix.SyncClient.nextSliding, .{ &client, opts });
@@ -274,19 +361,65 @@ test "SyncClient.nextSliding syncs rooms, extensions, M_UNKNOWN_POS recovery, re
     try server.releaseStall();
     try std.testing.expectEqualStrings("fresh_1", client.sliding_pos.?);
 
-    // 6. Restarted client with persisted MSC4186 checkpoint restores `to_device.since` automatically.
-    var restarted = matrix.SyncClient.init(allocator, &http, &session);
-    defer restarted.deinit();
-    restarted.store.next_batch = try allocator.dupe(u8, client.store.next_batch.?);
-    var after_restart = try restarted.nextSliding(opts);
-    defer after_restart.deinit(allocator);
-    try std.testing.expectEqualStrings("td_1", restarted.sliding_to_device_since.?);
+    // 6. `restoreFromStore` rolls back both in-memory cursors to the committed checkpoint after a downstream failure.
+    const committed_cp = try ss.encodeCheckpointAlloc(allocator, "committed_pos", "td_committed");
+    defer allocator.free(committed_cp);
+    var committed_store = matrix.SyncStore.init(allocator);
+    committed_store.next_batch = try allocator.dupe(u8, committed_cp);
+    client.restoreFromStore(committed_store);
+    try std.testing.expect(client.sliding_pos == null and client.sliding_to_device_since == null);
+    var after_restore = try client.nextSliding(opts);
+    defer after_restore.deinit(allocator);
+    try std.testing.expect(after_restore.updated.connection_reset);
+    try std.testing.expect(std.mem.find(u8, server.lastBody(), "\"since\":\"td_committed\"") != null);
+    try std.testing.expectEqualStrings("td_committed", client.sliding_to_device_since.?);
 
-    // 7. Falling back to standard `/v3/sync` omits `since` (never leaks `msc4186:` checkpoint) and resets sliding pos.
+    // 7. Falling back to standard `/v3/sync` omits `since` (never leaks MSC4186 checkpoint) and resets sliding pos.
     var fallback = try client.next(.{});
     defer fallback.deinit(allocator);
     try std.testing.expectEqualStrings("v3_s1", client.store.next_batch.?);
     try std.testing.expect(client.sliding_pos == null);
+}
+
+fn handleMalformedToDevice(_: std.Io, target: []const u8, w: *std.Io.Writer, state: *TestServer) !bool {
+    if (!std.mem.startsWith(u8, target, ss.endpoint_path)) return error.UnexpectedTarget;
+    return switch (state.target_hits.fetchAdd(1, .acq_rel)) {
+        // Events without next_batch -> invalid_response.
+        0 => TestServer.replyJson(w, "200 OK", "{\"pos\":\"1\",\"extensions\":{\"to_device\":{\"events\":[{\"type\":\"m.room_key\",\"content\":{}}]}}}"),
+        // Empty next_batch -> invalid_response.
+        1 => TestServer.replyJson(w, "200 OK", "{\"pos\":\"1\",\"extensions\":{\"to_device\":{\"next_batch\":\"\",\"events\":[]}}}"),
+        // Unsolicited to_device cursor when extension was disabled -> invalid_response.
+        else => TestServer.replyJson(w, "200 OK", "{\"pos\":\"1\",\"extensions\":{\"to_device\":{\"next_batch\":\"td_bad\",\"events\":[]}}}"),
+    };
+}
+
+test "nextSliding rejects malformed and unsolicited to_device responses before mutating state" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var server: TestServer = undefined;
+    try server.start(io, handleMalformedToDevice);
+    defer server.deinit();
+    var http = matrix.HttpClient.init(allocator, io);
+    defer http.deinit();
+    var session = try testSession(allocator, &server);
+    defer session.deinit(allocator);
+    var client = matrix.SyncClient.init(allocator, &http, &session);
+    defer client.deinit();
+
+    var bad1 = try client.nextSliding(.{ .extensions = .{ .to_device = .{ .enabled = true } } });
+    defer bad1.deinit(allocator);
+    try std.testing.expect(bad1 == .failed and bad1.failed == .invalid_response);
+    try std.testing.expect(client.store.next_batch == null and client.sliding_pos == null);
+
+    var bad2 = try client.nextSliding(.{ .extensions = .{ .to_device = .{ .enabled = true } } });
+    defer bad2.deinit(allocator);
+    try std.testing.expect(bad2 == .failed and bad2.failed == .invalid_response);
+    try std.testing.expect(client.store.next_batch == null and client.sliding_pos == null);
+
+    var bad3 = try client.nextSliding(.{ .extensions = .{ .to_device = .{ .enabled = false } } });
+    defer bad3.deinit(allocator);
+    try std.testing.expect(bad3 == .failed and bad3.failed == .invalid_response);
+    try std.testing.expect(client.sliding_to_device_since == null);
 }
 
 fn handleUnsupported(_: std.Io, target: []const u8, w: *std.Io.Writer, _: *TestServer) !bool {

@@ -166,6 +166,11 @@ pub const Machine = opaque {
         return c.check(c.matrix_crypto_machine_update_tracked_users(c.handle(self), input(users_json), null));
     }
 
+    /// Marks every tracked user as dirty so their device lists are re-queried (e.g. after an MSC4186 reset).
+    pub fn markAllTrackedUsersAsDirty(self: *Machine) Error!void {
+        return c.check(c.matrix_crypto_machine_mark_all_tracked_users_as_dirty(c.handle(self), null));
+    }
+
     /// Whether the store holds any Megolm session for the room, so the room was encrypted once.
     pub fn hasRoomKeys(self: *Machine, room_id: []const u8) Error!bool {
         var out: u8 = 0;

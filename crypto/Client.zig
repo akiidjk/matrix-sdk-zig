@@ -253,6 +253,18 @@ pub fn processSyncChanges(
     });
 }
 
+/// Marks every tracked user dirty so the next key flush re-queries their devices.
+/// Call this when an MSC4186 Sliding Sync connection resets (`SlidingUpdate.connection_reset`),
+/// because the server omits historical device-list deltas on a fresh connection.
+pub fn markAllTrackedUsersAsDirty(self: *Client, io: std.Io) (Machine.Error || error{Canceled})!void {
+    self.acquire(io, .none) catch |err| switch (err) {
+        error.Canceled => return error.Canceled,
+        error.Timeout => unreachable,
+    };
+    defer self.release(io);
+    try self.machine.markAllTrackedUsersAsDirty();
+}
+
 /// Sends the queued requests as `sendQueuedRequests` does, and then all pending requests returned by
 /// `Machine.outgoingRequests`.
 /// Validates that `session` matches the open `Machine`'s user ID and device ID before any network I/O.

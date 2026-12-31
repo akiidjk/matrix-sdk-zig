@@ -1446,3 +1446,71 @@ test "loading sticky events cleans up after every allocation failure" {
         }
     }.run, .{&db});
 }
+
+test "sliding sync checkpoints persist across reopen and incremental empty-from gaps close on known-event overlap" {
+    var database = try Database.init();
+    defer database.deinit();
+    const cp1 = try matrix.sliding_sync.encodeCheckpointAlloc(allocator, "1", "td_1");
+    defer allocator.free(cp1);
+    const cp2 = try matrix.sliding_sync.encodeCheckpointAlloc(allocator, "2", "td_2");
+    defer allocator.free(cp2);
+
+    var db = try database.open();
+    defer db.close();
+    var store = try db.load(allocator);
+    defer store.deinit();
+
+    // First sliding sync batch saves $e1 and checkpoint cp1.
+    const raw1 = try std.fmt.allocPrint(allocator, "{{\"pos\":\"1\",\"rooms\":{{\"!r\":{{\"initial\":true,\"timeline\":[{{\"type\":\"m.room.message\",\"event_id\":\"$e1\",\"content\":{{}}}}]}}}}}}", .{});
+    const doc1 = try matrix.sliding_sync.parseBatch(allocator, raw1);
+    var resp1: matrix.sliding_sync.Response = .{ .body = raw1, .doc = doc1 };
+    var sync1 = try matrix.sliding_sync.toSyncResponse(allocator, &resp1, "@alice:example.org", cp1, &store);
+    defer sync1.deinit(allocator);
+    var changes1 = try store.applyAt(store.next_batch, sync1.batch(), 100);
+    defer changes1.deinit();
+    try db.save(allocator, changes1);
+
+    // Reopen database and verify binary NUL-prefixed MSC4186 checkpoint round-trips intact.
+    var reopened = try db.load(allocator);
+    defer reopened.deinit();
+    try std.testing.expectEqualStrings(cp1, reopened.next_batch.?);
+    var decoded_cp = (try matrix.sliding_sync.decodeCheckpointAlloc(allocator, reopened.next_batch.?)).?;
+    defer decoded_cp.deinit(allocator);
+    try std.testing.expectEqualStrings("td_1", decoded_cp.to_device_since.?);
+
+    // Second limited sliding sync batch saves $e3 with an incremental gap (from = "", to = "t3").
+    const raw2 = try std.fmt.allocPrint(allocator, "{{\"pos\":\"2\",\"rooms\":{{\"!r\":{{\"timeline\":[{{\"type\":\"m.room.message\",\"event_id\":\"$e3\",\"content\":{{}}}}],\"limited\":true,\"prev_batch\":\"t3\"}}}}}}", .{});
+    const doc2 = try matrix.sliding_sync.parseBatch(allocator, raw2);
+    var resp2: matrix.sliding_sync.Response = .{ .body = raw2, .doc = doc2 };
+    var sync2 = try matrix.sliding_sync.toSyncResponse(allocator, &resp2, "@alice:example.org", cp2, &reopened);
+    defer sync2.deinit(allocator);
+    var changes2 = try reopened.applyAt(reopened.next_batch, sync2.batch(), 200);
+    defer changes2.deinit();
+    try db.save(allocator, changes2);
+
+    var gaps = try db.gaps(allocator, "!r");
+    defer gaps.deinit();
+    try std.testing.expectEqual(@as(usize, 1), gaps.items.len);
+    try std.testing.expectEqualStrings("", gaps.items[0].from);
+    try std.testing.expectEqualStrings("t3", gaps.items[0].to.?);
+
+    // Backfill page returns [$e2, $e1] with non-null `end`: hitting known `$e1` before the gap must close the gap!
+    const page_doc = try matrix.messages.parsePage(allocator,
+        \\{"start":"t3","end":"t0","chunk":[{"type":"m.room.message","event_id":"$e2","content":{}},{"type":"m.room.message","event_id":"$e1","content":{}}]}
+    );
+    defer page_doc.deinit();
+    const filled = try db.fillGap(allocator, "!r", gaps.items[0], page_doc.value);
+    try std.testing.expect(filled.closed);
+    try std.testing.expectEqual(@as(usize, 1), filled.saved);
+
+    // Timeline rows come back newest-first: [$e3, $e2, $e1] with no remaining gaps.
+    var gaps_after = try db.gaps(allocator, "!r");
+    defer gaps_after.deinit();
+    try std.testing.expectEqual(@as(usize, 0), gaps_after.items.len);
+    var rows = try db.timeline(allocator, "!r", null, 10);
+    defer rows.deinit();
+    try std.testing.expectEqual(@as(usize, 3), rows.items.len);
+    try std.testing.expectEqualStrings("$e3", rows.items[0].event_id);
+    try std.testing.expectEqualStrings("$e2", rows.items[1].event_id);
+    try std.testing.expectEqualStrings("$e1", rows.items[2].event_id);
+}
