@@ -714,6 +714,21 @@ pub unsafe extern "C" fn matrix_crypto_machine_update_tracked_users(
 }
 
 #[unsafe(no_mangle)]
+pub unsafe extern "C" fn matrix_crypto_machine_mark_all_tracked_users_as_dirty(
+    machine: *mut Machine,
+    out_error: *mut Error,
+) -> Code {
+    boundary(out_error, || {
+        with_machine(machine, |machine| {
+            machine
+                .runtime
+                .block_on(machine.olm.mark_all_tracked_users_as_dirty())?;
+            Ok(())
+        })
+    })
+}
+
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn matrix_crypto_machine_has_room_keys(
     machine: *mut Machine,
     room: Input,

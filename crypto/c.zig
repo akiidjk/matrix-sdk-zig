@@ -49,6 +49,7 @@ pub extern fn matrix_crypto_machine_get_missing_sessions(machine: *Machine, user
 pub extern fn matrix_crypto_machine_query_keys(machine: *Machine, users: Input, out: *Bytes, err: ?*Error) Code;
 pub extern fn matrix_crypto_machine_mark_request_as_sent(machine: *Machine, id: Input, kind: u32, response: Input, err: ?*Error) Code;
 pub extern fn matrix_crypto_machine_update_tracked_users(machine: *Machine, users: Input, err: ?*Error) Code;
+pub extern fn matrix_crypto_machine_mark_all_tracked_users_as_dirty(machine: *Machine, err: ?*Error) Code;
 pub extern fn matrix_crypto_machine_has_room_keys(machine: *Machine, room: Input, out: *u8, err: ?*Error) Code;
 pub extern fn matrix_crypto_machine_is_user_outdated(machine: *Machine, user: Input, out: *u8, err: ?*Error) Code;
 pub extern fn matrix_crypto_machine_invalidate_group_session(machine: *Machine, room: Input, err: ?*Error) Code;

@@ -3,6 +3,7 @@ const std = @import("std");
 const SyncStore = @This();
 const json = @import("json.zig");
 const redaction = @import("redaction.zig");
+const sliding_sync = @import("sliding_sync.zig");
 const StickyEvent = @import("sticky.zig").StickyEvent;
 const sync = @import("sync.zig");
 const RawEvent = sync.RawEvent;
@@ -440,8 +441,9 @@ const Stage = struct {
             .new_room = .{ .membership = membership },
         };
         const target = known orelse &staged.new_room;
-        // Stripped state is a replaceable preview and never part of the real room state.
-        staged.change.resets_state = target.isStripped() or staged.new_room.isStripped();
+        // Stripped state is a replaceable preview, and rejoining a left room clears stale pre-leave state.
+        staged.change.resets_state = target.isStripped() or staged.new_room.isStripped() or
+            (known != null and target.membership == .leave and staged.new_room.membership == .join);
 
         const source = state_after orelse state;
         try target.state.ensureUnusedCapacity(gpa, source.events.len + timeline.events.len + 1);
@@ -459,10 +461,18 @@ const Stage = struct {
                 if (timeline.prev_batch) |to| staged.change.gap = .{ .from = "", .to = to };
             } else if (!known.?.isStripped()) {
                 // Copied because the commit frees the token.
-                if (self.store.next_batch) |from| staged.change.gap = .{
-                    .from = try self.arena.dupe(u8, from),
-                    .to = timeline.prev_batch,
-                };
+                if (self.store.next_batch) |from| {
+                    // Unwrap escaped `/v3/sync` tokens, and omit `from` for Sliding Sync checkpoints
+                    // because `pos` is not a `/messages` stream token.
+                    if (sliding_sync.wireV3Since(from)) |wire_from| {
+                        staged.change.gap = .{
+                            .from = try self.arena.dupe(u8, wire_from),
+                            .to = timeline.prev_batch,
+                        };
+                    } else {
+                        staged.change.gap = .{ .from = "", .to = timeline.prev_batch };
+                    }
+                }
             }
         }
 

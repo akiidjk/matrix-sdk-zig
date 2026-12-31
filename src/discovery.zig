@@ -89,6 +89,11 @@ pub const Versions = struct {
         }
         return false;
     }
+
+    /// True when the homeserver advertises Simplified Sliding Sync (MSC4186).
+    pub fn supportsSlidingSync(self: Versions) bool {
+        return self.supportsUnstableFeature(@import("sliding_sync.zig").unstable_feature);
+    }
 };
 
 pub const Homeserver = struct {
