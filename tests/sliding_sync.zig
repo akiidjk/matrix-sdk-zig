@@ -80,9 +80,10 @@ test "sliding sync request encoding, validation, and checkpoint round-trip" {
     try std.testing.expect(!ss.isCheckpoint(escaped_nul));
     try std.testing.expectEqualStrings("\x00msc4186:p=1", ss.wireV3Since(escaped_nul).?);
 
-    // Malformed checkpoints (duplicate `td` or bad percent encoding) return null without leaking `pos`.
+    // Malformed checkpoints (duplicate `td`, bad percent encoding, or invalid UTF-8) return null without leaking.
     try std.testing.expectEqual(@as(?ss.Checkpoint, null), try ss.decodeCheckpointAlloc(allocator, ss.checkpoint_prefix ++ "p=1&td=a&td=b"));
     try std.testing.expectEqual(@as(?ss.Checkpoint, null), try ss.decodeCheckpointAlloc(allocator, ss.checkpoint_prefix ++ "p=1&td=%ZZ"));
+    try std.testing.expectEqual(@as(?ss.Checkpoint, null), try ss.decodeCheckpointAlloc(allocator, ss.checkpoint_prefix ++ "p=1&td=%FF"));
 }
 
 test "Versions.supportsSlidingSync detects org.matrix.simplified_msc3575" {
@@ -205,6 +206,7 @@ const second_sliding_body =
     \\        { "type": "m.room.member", "state_key": "@alice:example.org", "sender": "@alice:example.org", "event_id": "$old_leave_pre", "origin_server_ts": 80, "content": { "membership": "leave" } },
     \\        { "type": "m.room.message", "sender": "@bob:example.org", "event_id": "$m0_older", "origin_server_ts": 90, "content": { "msgtype": "m.text", "body": "older historical" } },
     \\        { "type": "m.room.message", "sender": "@bob:example.org", "event_id": "$m1", "origin_server_ts": 100, "content": { "msgtype": "m.text", "body": "hello" } },
+    \\        { "type": "m.room.name", "state_key": "", "sender": "@alice:example.org", "event_id": "$s3_after_pivot", "origin_server_ts": 150, "content": { "name": "Stale After Pivot" } },
     \\        { "type": "m.room.message", "sender": "@bob:example.org", "event_id": "$m2", "origin_server_ts": 200, "content": { "msgtype": "m.text", "body": "second" } }
     \\      ],
     \\      "limited": true,
@@ -343,10 +345,12 @@ test "SyncClient.nextSliding handles state_after, knocks, extension-only safety,
     defer second.deinit(allocator);
     try std.testing.expect(!second.updated.connection_reset);
     try std.testing.expect(std.mem.find(u8, server.lastBody(), "\"since\":\"td_1\"") != null);
-    try std.testing.expectEqual(@as(usize, 1), second.updated.update.changes.rooms[0].timeline.len);
-    try std.testing.expectEqualStrings("$m2", second.updated.update.changes.rooms[0].timeline[0].event_id);
+    try std.testing.expectEqual(@as(usize, 2), second.updated.update.changes.rooms[0].timeline.len);
+    try std.testing.expectEqualStrings("$s3_after_pivot", second.updated.update.changes.rooms[0].timeline[0].event_id);
+    try std.testing.expectEqualStrings("$m2", second.updated.update.changes.rooms[0].timeline[1].event_id);
     try std.testing.expect(second.updated.update.changes.rooms[0].gap == null);
     try std.testing.expectEqual(matrix.SyncStore.Membership.join, client.store.room("!joined:example.org").?.membership);
+    // Even with a state event after the overlap pivot and empty `required_state`, `state_after` preserves "Current Name".
     try std.testing.expect(std.mem.find(u8, client.store.room("!joined:example.org").?.stateEvent("m.room.name", "").?.bytes, "Current Name") != null);
     try std.testing.expectEqual(@as(u64, 5), client.store.room("!joined:example.org").?.notification_count);
     try std.testing.expectEqual(@as(u64, 1), client.store.room("!joined:example.org").?.highlight_count);
@@ -512,4 +516,25 @@ test "nextSliding cleans up after every allocation failure" {
         if (!failing.has_induced_failure) break;
     }
     try std.testing.expect(fail_index > 0);
+}
+
+test "num_live prevents non-overlapping historical leave from reclassifying room and preserves prev_batch when unlimited" {
+    const allocator = std.testing.allocator;
+    const raw = try allocator.dupe(u8,
+        \\{"pos":"1","rooms":{"!r:example.org":{
+        \\"num_live":1,"limited":false,"prev_batch":"pb_keep",
+        \\"timeline":[
+        \\{"type":"m.room.member","state_key":"@alice:example.org","sender":"@alice:example.org","event_id":"$old_leave","content":{"membership":"leave"}},
+        \\{"type":"m.room.message","sender":"@bob:example.org","event_id":"$live1","content":{"msgtype":"m.text","body":"hi"}}
+        \\]}}}
+    );
+    const doc = try ss.parseBatch(allocator, raw);
+    var resp: ss.Response = .{ .body = raw, .doc = doc };
+    const cp = try ss.encodeCheckpointAlloc(allocator, "1", null);
+    defer allocator.free(cp);
+    var sync_resp = try ss.toSyncResponse(allocator, &resp, "@alice:example.org", cp, null);
+    defer sync_resp.deinit(allocator);
+    const joined = sync_resp.batch().rooms.join.map.get("!r:example.org").?;
+    try std.testing.expectEqualStrings("pb_keep", joined.timeline.prev_batch.?);
+    try std.testing.expect(!joined.timeline.limited);
 }

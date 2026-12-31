@@ -439,6 +439,10 @@ fn decodeComponentAlloc(allocator: std.mem.Allocator, encoded: []const u8) error
         out[dst] = (hexNibble(encoded[i + 1]) << 4) | hexNibble(encoded[i + 2]);
         i += 3;
     }
+    if (!std.unicode.utf8ValidateSlice(out)) {
+        allocator.free(out);
+        return error.InvalidEncoding;
+    }
     return out;
 }
 
@@ -901,9 +905,10 @@ pub fn toSyncResponse(
         const trimmed = try trimExpandedTimeline(a, room.timeline, known_room);
         // When overlap with already-known events establishes continuity, suppress creating a new
         // incremental gap between the known event and new events (the server's `prev_batch` points
-        // before the discarded older prefix, not between known and new).
+        // before the discarded older prefix, not between known and new). Otherwise preserve `prev_batch`
+        // independently of `limited`.
         const effective_limited = room.limited and !trimmed.overlapped;
-        const effective_prev_batch: ?[]const u8 = if (effective_limited)
+        const effective_prev_batch: ?[]const u8 = if (!trimmed.overlapped)
             (if (room.prev_batch) |pb| try a.dupe(u8, pb) else null)
         else
             null;
@@ -911,7 +916,12 @@ pub fn toSyncResponse(
         // never overwrite authoritative `required_state` in `SyncStore`.
         const state_after: sync.Events = .{ .events = try a.dupe(sync.RawEvent, room.required_state) };
         const known_membership: ?SyncStore.Membership = if (known_room) |kr| kr.membership else null;
-        switch (try classifyRoom(a, room, trimmed.events, self_user_id, known_membership)) {
+        // Respect `num_live` so historical events ahead of live events cannot reclassify membership.
+        const live_for_membership: []const sync.RawEvent = if (room.num_live) |n| blk: {
+            const count: usize = @intCast(@min(n, trimmed.events.len));
+            break :blk trimmed.events[trimmed.events.len - count ..];
+        } else trimmed.events;
+        switch (try classifyRoom(a, room, live_for_membership, self_user_id, known_membership)) {
             .invite => {
                 try out.rooms.invite.map.put(a, owned_id, .{
                     .invite_state = .{ .events = try a.dupe(sync.RawEvent, room.invite_state orelse room.required_state) },
