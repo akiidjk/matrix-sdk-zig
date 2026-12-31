@@ -124,6 +124,15 @@ pub const SlidingUpdate = struct {
         return null;
     }
 
+    /// Releases sliding-specific metadata (`lists`, `rooms`) and transfers ownership of `update`.
+    pub fn intoUpdate(self: *SlidingUpdate, allocator: std.mem.Allocator) Update {
+        const update = self.update;
+        freeListCounts(allocator, self.lists);
+        freeRoomMeta(allocator, self.rooms);
+        self.* = undefined;
+        return update;
+    }
+
     pub fn deinit(self: *SlidingUpdate, allocator: std.mem.Allocator) void {
         freeListCounts(allocator, self.lists);
         freeRoomMeta(allocator, self.rooms);
