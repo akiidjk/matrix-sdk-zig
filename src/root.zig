@@ -69,6 +69,7 @@ pub fn parseJson(allocator: std.mem.Allocator, input: []const u8) JsonError!std.
 
 test {
     std.testing.refAllDecls(@This());
+    _ = @import("connect.zig");
     _ = @import("retry.zig");
     _ = @import("fuzz.zig");
 }

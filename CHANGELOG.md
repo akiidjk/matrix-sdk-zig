@@ -5,6 +5,7 @@
 Fixes:
 
 - `matrix_sqlite.Store.open` no longer waits for a `save` on another connection. It takes the write lock only to create or upgrade the database, or to set its account. Before, it waited for the whole save and failed with `Busy` after 5 seconds.
+- `HttpClient` connects each socket only once on macOS. `std.Io.Threaded` of Zig 0.17.1 connects again after a signal, such as the late cancellation of an earlier call, and the request then failed, or panicked in Debug.
 
 Changes:
 

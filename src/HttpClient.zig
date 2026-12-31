@@ -1,5 +1,6 @@
 const std = @import("std");
 const HttpClient = @This();
+const connect = @import("connect.zig");
 const retry = @import("retry.zig");
 pub const RetryPolicy = @import("RetryPolicy.zig");
 
@@ -180,7 +181,7 @@ const TransferError = StreamError || StreamSendError;
 /// `allocator` must be thread-safe; it backs the underlying connection pool and TLS state.
 /// Keep the returned `HttpClient` at a stable address while in use until `deinit`.
 pub fn init(allocator: std.mem.Allocator, io: std.Io) HttpClient {
-    return .{ .client = .{ .allocator = allocator, .io = io } };
+    return .{ .client = .{ .allocator = allocator, .io = connect.wrap(io) } };
 }
 
 /// Closes pooled connections and releases client resources.
